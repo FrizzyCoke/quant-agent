@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quant-agent"
+version = "0.1.0"
+description = "Data layer and locked evaluation referee for a quant research agent (read-only, no trading)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=15",
+    "yfinance>=0.2.54",
+]
+
+[project.optional-dependencies]
+# scipy and quantstats are only used by tests that cross-check the referee's numbers.
+dev = ["pytest>=8", "ruff>=0.6", "scipy>=1.11", "quantstats>=0.0.86"]
+
+[tool.setuptools]
+packages = ["data", "referee", "baselines"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["data", "referee", "baselines", "conftest"]

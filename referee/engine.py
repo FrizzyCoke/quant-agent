@@ -1,0 +1,366 @@
+"""The scoring rules, as pure functions of (predictions, close prices).
+
+Nothing here reads files or knows about splits; ``referee.evaluate`` does that
+and then calls ``score_predictions``. Keeping the arithmetic separate makes it
+possible to check it by hand on tiny price tables (see tests/test_engine.py).
+
+Timeline for a prediction dated ``t`` (with ``EXECUTION_LAG = 1``):
+
+    close of t      last information the prediction may use
+    close of t+1    the trade happens here
+    close of t+2    the position is marked here
+
+So a prediction dated ``t`` earns the close-to-close return of day ``t+2``.
+The one-day wait is deliberate. Trading at the very close a signal was computed
+from is not possible in practice, and it lets one-day reversal noise in closing
+prices look like profit.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+
+# --- locked settings ---------------------------------------------------------
+EXECUTION_LAG = 1  # trading days between the signal's close and the trade's close
+TRADING_DAYS_PER_YEAR = 252
+DEFAULT_COST_BPS = 10.0  # cost per dollar traded, in basis points (1 bp = 0.01%)
+MODES = ("long_short", "weights")
+MAX_GROSS = 1.0  # no leverage: sum of |weights| may not exceed this
+MIN_IC_NAMES = 5  # a day needs this many scored tickers to get an IC
+
+# Look-ahead tripwires. A real daily cross-sectional rank IC is around 0.02 to
+# 0.05 and a real multi-year Sharpe above 4 before costs is unheard of on a
+# universe like this, while a leak overshoots both by a wide margin. The t-stat
+# condition keeps short or tiny samples from tripping the wire by luck.
+IC_LIMIT = 0.10
+SHARPE_LIMIT = 4.0
+SIGNIFICANCE_TSTAT = 3.0
+
+
+# --- input handling ----------------------------------------------------------
+def _as_dates(values) -> pd.DatetimeIndex:
+    try:
+        dates = pd.DatetimeIndex(pd.to_datetime(values))
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"prediction dates could not be parsed: {error}") from error
+    if dates.tz is not None:
+        dates = dates.tz_localize(None)
+    if dates.isna().any():
+        raise ValueError("prediction dates contain missing values")
+    return dates.normalize().as_unit("ns")
+
+
+def _as_floats(values: pd.Series) -> np.ndarray:
+    try:
+        return values.to_numpy(dtype="float64", na_value=np.nan)
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"predictions must be numeric: {error}") from error
+
+
+def to_wide(predictions) -> pd.DataFrame:
+    """Turn predictions into a float table: one row per date, one column per ticker.
+
+    Accepted shapes:
+
+    - a Series, or a DataFrame with exactly one column, indexed by
+      (date, ticker). If the index levels are not named ``date`` and
+      ``ticker``, the first level is taken as the date.
+    - a wide DataFrame: dates as the index, tickers as the columns.
+
+    NaN means "no opinion" and is allowed. Infinite values, non-numeric values
+    and duplicate entries are rejected.
+    """
+    if isinstance(predictions, pd.DataFrame) and not isinstance(predictions.index, pd.MultiIndex):
+        dates = _as_dates(predictions.index)
+        if dates.has_duplicates or predictions.columns.has_duplicates:
+            raise ValueError("predictions contain duplicate dates or duplicate tickers")
+        wide = pd.DataFrame(
+            {ticker: _as_floats(column) for ticker, column in predictions.items()}, index=dates
+        )
+    else:
+        if isinstance(predictions, pd.DataFrame):
+            if predictions.shape[1] != 1:
+                raise ValueError(
+                    "a (date, ticker)-indexed DataFrame must have exactly one column, "
+                    f"got {predictions.shape[1]}"
+                )
+            predictions = predictions.iloc[:, 0]
+        if not isinstance(predictions, pd.Series):
+            raise TypeError(
+                "predictions must be a pandas Series or DataFrame, "
+                f"got {type(predictions).__name__}"
+            )
+        index = predictions.index
+        if not isinstance(index, pd.MultiIndex) or index.nlevels != 2:
+            raise ValueError("predictions must be indexed by (date, ticker)")
+        names = list(index.names)
+        date_level, ticker_level = (
+            (names.index("date"), names.index("ticker"))
+            if set(names) == {"date", "ticker"}
+            else (0, 1)
+        )
+        long_index = pd.MultiIndex.from_arrays(
+            [_as_dates(index.get_level_values(date_level)), index.get_level_values(ticker_level)],
+            names=["date", "ticker"],
+        )
+        if long_index.has_duplicates:
+            raise ValueError("predictions contain more than one value for the same (date, ticker)")
+        wide = pd.Series(_as_floats(predictions), index=long_index).unstack("ticker")
+
+    if np.isinf(wide.to_numpy()).any():
+        raise ValueError("predictions contain infinite values")
+    wide.index.name, wide.columns.name = "date", "ticker"
+    return wide.sort_index()
+
+
+# --- building blocks ---------------------------------------------------------
+def long_short_weights(scores: pd.DataFrame) -> pd.DataFrame:
+    """Rank-weighted, dollar-neutral weights from scores, one row per day.
+
+    Each day the scored tickers are ranked, the ranks are centred on zero and
+    scaled so the absolute weights sum to 1 (0.5 long, 0.5 short). Using ranks
+    means only the ordering of the scores matters, not their scale or outliers.
+    Tickers without a score get weight 0. A day on which every score is equal
+    (or fewer than two tickers are scored) is flat.
+    """
+    ranks = scores.rank(axis=1)
+    centred = ranks.sub(ranks.mean(axis=1), axis=0)
+    gross = centred.abs().sum(axis=1)
+    return centred.div(gross.where(gross > 0), axis=0).fillna(0.0)
+
+
+def rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> tuple[float, float, int]:
+    """Mean daily rank IC, its t-statistic, and the number of days it is based on.
+
+    The rank IC of a day is the Spearman correlation, across tickers, between
+    that day's scores and the returns they are paired with. Days with fewer
+    than ``MIN_IC_NAMES`` paired tickers, or with all-equal scores or returns,
+    have no IC and are skipped.
+    """
+    both = scores.notna() & returns.notna()
+    a = scores.where(both).rank(axis=1)
+    b = returns.where(both).rank(axis=1)
+    a = a.sub(a.mean(axis=1), axis=0)
+    b = b.sub(b.mean(axis=1), axis=0)
+    covariance = (a * b).sum(axis=1)
+    scale = np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+    daily = (covariance / scale.where(scale > 0)).where(both.sum(axis=1) >= MIN_IC_NAMES).dropna()
+
+    n = len(daily)
+    if n == 0:
+        return math.nan, math.nan, 0
+    mean = float(daily.mean())
+    if n < 2:
+        return mean, math.nan, n
+    std = float(daily.std(ddof=1))
+    if std > 1e-12:
+        tstat = mean / (std / math.sqrt(n))
+    else:  # the same IC every single day
+        tstat = math.copysign(math.inf, mean) if mean != 0 else math.nan
+    return mean, tstat, n
+
+
+def performance(returns: pd.Series) -> dict:
+    """Sharpe, CAGR, max drawdown and volatility of a series of daily returns.
+
+    - Sharpe: mean / standard deviation of daily returns, times sqrt(252).
+      The risk-free rate is taken as zero.
+    - CAGR: the compounded growth, annualised with 252 trading days per year.
+    - Max drawdown: the worst peak-to-trough fall of the compounded equity
+      curve, which starts at 1. Reported as a negative number (-0.25 = -25%).
+    """
+    values = returns.to_numpy(dtype="float64")
+    n = len(values)
+    growth = 1.0 + values
+    if (growth <= 0).any():  # lost everything at some point
+        cagr, max_drawdown = -1.0, -1.0
+    else:
+        curve = np.concatenate([[1.0], np.cumprod(growth)])
+        cagr = float(curve[-1] ** (TRADING_DAYS_PER_YEAR / n) - 1.0)
+        max_drawdown = float((curve / np.maximum.accumulate(curve) - 1.0).min())
+    std = float(np.std(values, ddof=1)) if n > 1 else math.nan
+    annualise = math.sqrt(TRADING_DAYS_PER_YEAR)
+    sharpe = float(np.mean(values)) / std * annualise if std > 1e-12 else math.nan
+    return {
+        "sharpe": sharpe,
+        "cagr": cagr,
+        "max_drawdown": max_drawdown,
+        "annual_vol": std * annualise,
+    }
+
+
+def _implausible_ic(ic: float, tstat: float) -> bool:
+    return abs(ic) > IC_LIMIT and abs(tstat) > SIGNIFICANCE_TSTAT
+
+
+# --- the scoring function ------------------------------------------------------
+def score_predictions(
+    predictions: pd.DataFrame,
+    close: pd.DataFrame,
+    start,
+    end=None,
+    *,
+    mode: str = "long_short",
+    cost_bps: float = DEFAULT_COST_BPS,
+) -> dict:
+    """Score wide predictions against a wide table of close prices.
+
+    ``predictions`` and ``close`` are both date x ticker tables. Predictions
+    dated in [start, end] (inclusive; ``end=None`` means "to the end of the
+    prices") are scored; everything else in ``predictions`` is ignored.
+
+    How the portfolio is built from the predictions depends on ``mode``:
+
+    - ``"long_short"``: predictions are scores (higher = more attractive) and
+      become a dollar-neutral rank-weighted portfolio, see ``long_short_weights``.
+    - ``"weights"``: predictions are portfolio weights, used as given. Negative
+      weights are shorts. The absolute weights may sum to at most 1 per day.
+
+    The portfolio is rebalanced to its target every day. A day in the window
+    with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
+    traded, where the traded amount is the distance between the target weights
+    and the weights the previous day's portfolio drifted to.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    cost_bps = float(cost_bps)
+    if not (math.isfinite(cost_bps) and cost_bps >= 0):
+        raise ValueError(f"cost_bps must be a non-negative number, got {cost_bps}")
+    if not close.index.is_unique or not close.columns.is_unique:
+        raise ValueError("close prices have duplicate dates or tickers")
+
+    unknown = sorted(set(predictions.columns) - set(close.columns))
+    if unknown:
+        raise ValueError(f"predictions contain tickers that are not in the price data: {unknown}")
+
+    close = close.sort_index()
+    close.index = pd.DatetimeIndex(close.index).as_unit("ns")
+    calendar = close.index
+    start = pd.Timestamp(start)
+    end = calendar[-1] if end is None else pd.Timestamp(end)
+
+    # A prediction dated t opens at the close of t+lag and is marked one day later.
+    opened_at = close.shift(-EXECUTION_LAG)
+    holding_return = close.shift(-(EXECUTION_LAG + 1)) / opened_at - 1.0
+    has_outcome = np.arange(len(calendar)) + EXECUTION_LAG + 1 < len(calendar)
+    in_window = (calendar >= start) & (calendar <= end)
+    dates = calendar[in_window & has_outcome]
+    if len(dates) < 2:
+        raise ValueError(
+            f"fewer than 2 scoreable trading days between {start.date()} and {end.date()}"
+        )
+
+    warnings: list[str] = []
+    inside = predictions.index[(predictions.index >= start) & (predictions.index <= end)]
+    off_calendar = inside.difference(calendar)
+    if len(off_calendar):
+        warnings.append(
+            f"{len(off_calendar)} prediction dates are not trading days and were ignored "
+            f"(first: {off_calendar[0].date()})"
+        )
+
+    # Scores only count for tickers that have a price on the signal day.
+    scores = predictions.reindex(index=dates, columns=close.columns)
+    scores = scores.where(close.loc[dates].notna())
+    has_prediction = scores.notna().any(axis=1)
+    if not has_prediction.any():
+        raise ValueError(
+            f"no usable predictions between {dates[0].date()} and {dates[-1].date()}; "
+            "check the dates and tickers of your predictions"
+        )
+    coverage = float(has_prediction.mean())
+    if coverage < 1.0:
+        warnings.append(
+            f"{int((~has_prediction).sum())} of {len(dates)} trading days in the window have "
+            "no predictions; the portfolio is in cash on those days"
+        )
+
+    # Target weights.
+    if mode == "long_short":
+        weights = long_short_weights(scores)
+    else:
+        weights = scores.fillna(0.0)
+        gross = weights.abs().sum(axis=1)
+        too_big = gross > MAX_GROSS + 1e-6
+        if too_big.any():
+            worst = gross.idxmax()
+            raise ValueError(
+                f"absolute weights sum to more than {MAX_GROSS:g} on {int(too_big.sum())} days "
+                f"(largest: {gross.max():.4f} on {worst.date()}); leverage is not allowed"
+            )
+
+    # Daily returns before costs. A held ticker with no price to mark it
+    # against is counted as a 0% return and reported.
+    outcome = holding_return.loc[dates]
+    unmarked = int(((weights != 0) & outcome.isna()).to_numpy().sum())
+    if unmarked:
+        warnings.append(
+            f"{unmarked} ticker-days were held without a price to mark them; counted as 0% return"
+        )
+    outcome = outcome.fillna(0.0)
+    gross_return = (weights * outcome).sum(axis=1)
+
+    # Costs. After a day's returns the weights have drifted; the trade is the
+    # move from the drifted weights to the next target. The first day's trade
+    # is the entry from cash.
+    growth = 1.0 + gross_return
+    drifted = (weights * (1.0 + outcome)).div(growth.where(growth > 0), axis=0).fillna(0.0)
+    before_trade = drifted.shift(1, fill_value=0.0)
+    traded = (weights - before_trade).abs().sum(axis=1)
+    net_return = gross_return - traded * (cost_bps / 1e4)
+
+    net = performance(net_return)
+    gross_perf = performance(gross_return)
+    ic, ic_tstat, _ = rank_ic(scores, holding_return.loc[dates])
+
+    # Look-ahead tripwires.
+    flags: list[str] = []
+    if _implausible_ic(ic, ic_tstat):
+        flags.append(
+            f"IC of {ic:.3f} against the return the positions earn is implausibly high "
+            f"(limit {IC_LIMIT}); the predictions almost certainly use future prices"
+        )
+    for k in range(1, EXECUTION_LAG + 1):
+        # Returns of the days between the signal and the trade: not earned, but
+        # also not knowable at the close of t.
+        between = (close.shift(-k) / close.shift(-(k - 1)) - 1.0).loc[dates]
+        between_ic, between_tstat, _ = rank_ic(scores, between)
+        if _implausible_ic(between_ic, between_tstat):
+            flags.append(
+                f"predictions dated t have an IC of {between_ic:.3f} with the return of day "
+                f"t+{k}, which is not known at the close of t; the predictions almost "
+                "certainly use future prices"
+            )
+    years = len(dates) / TRADING_DAYS_PER_YEAR
+    sharpe_gross = gross_perf["sharpe"]
+    if sharpe_gross > SHARPE_LIMIT and sharpe_gross * math.sqrt(years) > SIGNIFICANCE_TSTAT:
+        flags.append(
+            f"Sharpe of {sharpe_gross:.1f} before costs is implausibly high "
+            f"(limit {SHARPE_LIMIT:g}); check the predictions for look-ahead"
+        )
+    if (1.0 + net_return <= 0).any():
+        flags.append("the portfolio lost all of its capital during the window")
+
+    return {
+        "mode": mode,
+        "start": dates[0].date().isoformat(),
+        "end": dates[-1].date().isoformat(),
+        "n_days": len(dates),
+        "valid": not flags,
+        "flags": flags,
+        "warnings": warnings,
+        "ic": ic,
+        "ic_tstat": ic_tstat,
+        "sharpe": net["sharpe"],
+        "cagr": net["cagr"],
+        "max_drawdown": net["max_drawdown"],
+        "annual_vol": net["annual_vol"],
+        "turnover": float(traded.mean() * TRADING_DAYS_PER_YEAR),
+        "sharpe_gross": sharpe_gross,
+        "cagr_gross": gross_perf["cagr"],
+        "coverage": coverage,
+        "cost_bps": cost_bps,
+    }

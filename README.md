@@ -1,1 +1,228 @@
 # quant-agent
+
+A quant research agent, built in steps. This is milestone 1: the **data layer** and the
+**referee**. The referee is the one fixed, trusted way to score a strategy. The research agent
+(a separate package) proposes ideas and trains models; the referee decides whether they are any
+good, and is built so that it is hard to fool by accident.
+
+Read-only research. Nothing here places trades.
+
+```
+data/        download, cache, check and load daily prices
+referee/     locked splits, the sealed test period, evaluate(), look-ahead checks
+baselines/   buy-and-hold, equal-weight, 12-1 momentum
+tests/       hand-calculated checks of everything above
+```
+
+## Setup
+
+Python 3.10 or newer.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+python -m pytest             # about 5 seconds, no network needed
+python -m data.download      # 50 tickers from Yahoo Finance into data/cache/, then runs the checks
+python -m baselines.run      # baseline scores on the validation split
+```
+
+## Using it
+
+```python
+from data.loader import load_prices
+from referee.evaluate import evaluate, get_split_dates
+
+prices = load_prices()  # (date, ticker) rows; open, high, low, close, volume
+get_split_dates()  # {'train': ('2010-01-01', '2019-11-26'),
+#  'validation': ('2020-01-01', '2023-11-26')}
+
+# One score per ticker per day, higher = more attractive. Here: 5-day reversal.
+close = prices["close"].unstack("ticker")
+scores = -(close / close.shift(5) - 1)
+
+result = evaluate(scores)  # validation split by default
+if result["valid"]:
+    print(
+        result["ic"], result["sharpe"], result["cagr"], result["max_drawdown"], result["turnover"]
+    )
+else:
+    print("do not trust these numbers:", result["flags"])
+```
+
+`load_prices(tickers=None, start=None, end=None)` returns a table indexed by `(date, ticker)`.
+All prices are adjusted for splits and dividends. With `end=None` it stops at the last day before
+the test period.
+
+`evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None)` returns a dict:
+
+| key | meaning |
+| --- | --- |
+| `valid`, `flags` | `valid` is False when a look-ahead tripwire fired, and `flags` says why. Do not use the numbers of an invalid result. |
+| `warnings` | Things worth knowing that do not invalidate the result, such as days without predictions. |
+| `ic`, `ic_tstat` | Mean daily rank IC and its t-statistic. |
+| `sharpe`, `cagr`, `max_drawdown`, `annual_vol` | After costs. Max drawdown is negative (-0.25 means -25%). |
+| `turnover` | Dollars traded per year per dollar of capital. Annual cost is roughly `turnover * cost_bps / 10000`. |
+| `sharpe_gross`, `cagr_gross` | Before costs. |
+| `coverage` | Share of trading days in the window that had predictions. |
+| `split`, `mode`, `cost_bps`, `start`, `end`, `n_days` | What was scored. |
+
+Metrics that cannot be computed are NaN (for example the IC of a one-ticker strategy).
+
+Predictions can be a Series or one-column DataFrame indexed by `(date, ticker)`, or a wide
+DataFrame with dates as rows and tickers as columns. NaN means "no opinion". Dates outside the
+split are ignored, so you can pass predictions for the whole history.
+
+## The rules the referee applies
+
+**Timing.** A prediction dated `t` may use anything known at the close of day `t`. The referee
+trades it at the close of `t+1` and marks it at the close of `t+2`, so it earns the return of day
+`t+2`. The one-day wait is on purpose: you cannot trade at the same close you computed a signal
+from, and without the wait, one-day noise in closing prices shows up as fake profit.
+
+**Portfolio.** Rebalanced to target every day. A day with no predictions is a day in cash.
+
+- `mode="long_short"` (default): predictions are scores. Each day the tickers are ranked, and the
+  ranks become a dollar-neutral portfolio (half the capital long the top, half short the bottom,
+  weights proportional to rank). Only the ordering of the scores matters.
+- `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
+  absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
+
+**Costs.** `cost_bps` per dollar traded, default 10 (0.10%). The amount traded each day is the
+distance between the target weights and the weights that yesterday's portfolio drifted to.
+
+**Metrics.** IC is the Spearman rank correlation, across tickers, between the day's scores and
+the returns those positions earn, averaged over days. Sharpe is mean over standard deviation of
+daily returns times sqrt(252), with a zero risk-free rate. CAGR is compounded growth annualised
+with 252 days. Max drawdown is the worst peak-to-trough fall of the equity curve. These are the
+standard definitions, and the tests check them against quantstats and scipy.
+
+## Splits and the purge gap
+
+```
+train        2010-01-01 .. 2019-11-26
+validation   2020-01-01 .. 2023-11-26
+test         2024-01-01 .. latest      (sealed)
+```
+
+Each split ends 35 calendar days before the next one starts. Those days belong to no split.
+The reason: a model trained to predict "the return over the next N days" has labels that reach N
+days forward. Without a gap, the labels of the last training days would be computed from
+validation prices. 35 calendar days always contain at least 21 trading days, so labels up to 21
+trading days ahead are safe. With a longer horizon, drop more days from the end of your own
+training window.
+
+This is the "purging" step of López de Prado's purged cross-validation. His "embargo" is a second
+buffer placed *after* a test fold, for training data that comes later in time. The splits here are
+strictly chronological, so there is no training data after a test fold and no embargo is needed.
+
+## Sealed test period
+
+Everything from 2024-01-01 on is the final exam, to be used once, at the end.
+
+- It lives in its own file (`prices_test.parquet`). `load_prices()` and
+  `evaluate(split="validation")` never open that file.
+- `load_prices(include_test=True)`, an `end` date inside the test period, and
+  `evaluate(split="test")` all raise `SealedTestError` unless the environment variable
+  `QUANT_UNSEAL_TEST=1` is set for that run:
+
+  ```bash
+  QUANT_UNSEAL_TEST=1 python -m baselines.run --split test
+  ```
+
+- The error message does not mention the variable, so an agent that only sees the error is not
+  told how to get around it.
+- Every call to `evaluate` is appended to `data/cache/evaluation_log.jsonl` with the split, the
+  time, the headline numbers and a fingerprint of the predictions:
+
+  ```python
+  from referee.evaluate import read_log
+
+  log = read_log()
+  (log["split"] == "test").sum()  # how many times the test set has been used
+  ```
+
+Be clear about what this is: a speed bump plus an audit trail, not a lock. A process that can set
+environment variables can unseal. Do not give the agent that variable, and check the log.
+
+## Look-ahead guards
+
+Look-ahead means a prediction dated `t` used prices from after `t`. It is the most common way a
+backtest lies. There are two guards.
+
+1. **Tripwires inside `evaluate`.** A result is marked `valid: False` when the IC is above 0.10
+   (real daily ICs are around 0.02 to 0.05), when the scores line up with the return of the day
+   between signal and trade, or when the Sharpe ratio before costs is above 4. These catch blatant
+   leaks. They cannot catch subtle ones, because a table of predictions does not say how it was
+   made.
+
+2. **The replay check.** Give it the function that makes the predictions. It runs the function
+   on the full prices and again on prices cut off at a few dates. Predictions dated before the cut
+   must not change. If they do, they used the future.
+
+   ```python
+   from referee.lookahead import check_no_lookahead
+
+
+   def make_predictions(prices):
+       close = prices["close"].unstack("ticker")
+       signal = close / close.shift(5) - 1
+       return (signal - signal.mean()) / signal.std()  # leak: mean and std of the whole history
+
+
+   check_no_lookahead(make_predictions)["ok"]  # False
+   ```
+
+   The function must be deterministic (fix random seeds).
+
+## Data
+
+`python -m data.download` fetches adjusted daily bars from 2010 for the 50 tickers in
+`data/universe.py` (40 large US stocks, 10 ETFs) and writes them to `data/cache/`, which is not
+committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
+
+- Every run downloads the whole history again. Adjusted prices are rescaled each time a dividend
+  is paid, so appending to an old file would mix two price bases. For the same reason scores can
+  move slightly between downloads; `meta.json` records when the cache was built.
+- Today's bar is dropped (New York time), because during the session its "close" is only the
+  latest trade.
+- After downloading, and with `python -m data.checks`, the data is checked for: missing tickers,
+  duplicate rows, missing or non-positive prices, high below low, dates where most tickers are
+  absent, holes in the calendar, tickers that start late or stop early, sessions missing for one
+  ticker, and one-day moves beyond about 29% down or 40% up, which is what an unadjusted split
+  looks like. The checks only report. Exit code 1 means something needs a look.
+
+## Baselines
+
+`python -m baselines.run` scores three reference strategies on the validation split
+(`--split train` for the training split, `--cost-bps` to change costs, `--json` for raw output).
+
+| baseline | what it is | mode |
+| --- | --- | --- |
+| `buy_and_hold_SPY` | 100% in SPY, never traded | weights |
+| `equal_weight` | an equal share of every ticker, rebalanced daily | weights |
+| `momentum_12_1` | score = return from 12 months ago to 1 month ago | long_short |
+
+A research result is interesting only if it beats these on the same split.
+
+## Limits you should know about
+
+- **Survivorship bias.** The universe was picked with hindsight: these are companies that are
+  large today. Long-only results look better than they would have in real time. Compare against
+  the baselines on the same universe, and do not read absolute returns as realistic.
+- **Validation is not a free lunch.** Every look at the validation score leaks a little of it into
+  your choices. After many experiments the best validation Sharpe is inflated (see Bailey and
+  López de Prado's deflated Sharpe ratio). The evaluation log counts the looks so this can be
+  corrected for later. The test period exists because of this.
+- **Costs are simple.** A flat cost per dollar traded. No market impact, no borrow fees on shorts,
+  no interest on cash, zero risk-free rate.
+- **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.
+
+## References
+
+- M. López de Prado, *Advances in Financial Machine Learning* (2018), chapter 7, and
+  [Purged cross-validation](https://en.wikipedia.org/wiki/Purged_cross-validation).
+- D. Bailey and M. López de Prado,
+  [The Deflated Sharpe Ratio](https://papers.ssrn.com/abstract=2460551) (2014).
+- [alphalens](https://github.com/quantopian/alphalens) for the rank IC convention, and
+  [quantstats](https://github.com/ranaroussi/quantstats) for the performance statistics.
