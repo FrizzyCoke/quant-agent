@@ -4,6 +4,12 @@ Strategy files are written by the LLM. This check rejects code that tries to
 read or write files, reach the network, start processes, or import anything
 outside a small list of numeric libraries.
 
+It also rejects fixed calendar dates. The LLM that writes these files has read
+about the years it is being scored on, so a rule such as "after 2020-02-20" or
+"in 2022" is hindsight, not research, and no replay of the code can detect it.
+A strategy may use the calendar (month, weekday, days since some event it
+computes from prices), but it may not name a point in history.
+
 It is a guardrail, not a security boundary. A denylist over Python's AST can
 be outwitted by determined code. The runner adds two more layers (restricted
 builtins and a runtime audit hook), and the strategy process is only ever
@@ -14,6 +20,7 @@ put the whole agent in a container.
 from __future__ import annotations
 
 import ast
+import re
 
 MAX_SOURCE_BYTES = 100_000
 
@@ -132,6 +139,58 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
 # The only dunder attribute strategy code needs (for ``super().__init__()``).
 ALLOWED_DUNDER_ATTRIBUTES = frozenset({"__init__"})
 
+# --- fixed calendar dates ------------------------------------------------------
+# Text that names a point in history: a year standing on its own ("2020",
+# "2020-02-20", "March 2020"), a compact date ("20200220") or a year with a
+# quarter or month code ("2020Q1"). A year glued to a name ("ret_2020d") is
+# left alone.
+_DATE_TEXT = re.compile(
+    r"(?<![\w.])(?:19|20)\d{2}(?![\w.]|,\d)"  # a year on its own
+    r"|(?<![\w.])(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])(?!\d)"  # 2020-02, 2020/2/20
+    r"|(?<!\d)\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2}(?!\d)"  # 20/02/2020
+    r"|(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"  # 20200220
+    r"|(?<!\d)(?:19|20)\d{2}[-_ ]?(?:Q[1-4]|M(?:0[1-9]|1[0-2]))(?!\d)",  # 2020Q1, 2020M03
+    re.IGNORECASE,
+)
+# Functions that build a date. A number from 1900 up, or text with a digit in
+# it, passed to one is a fixed date, however it is put together.
+DATE_CONSTRUCTORS = frozenset(
+    {
+        "Timestamp",
+        "Period",
+        "DatetimeIndex",
+        "PeriodIndex",
+        "to_datetime",
+        "to_period",
+        "date_range",
+        "bdate_range",
+        "period_range",
+        "datetime64",
+        "datetime",
+        "date",
+    }
+)
+# Attributes that turn a date into "which year is it" or into an absolute
+# number, which is all a hindsight rule needs. Month, quarter, weekday and the
+# like stay available.
+YEAR_ATTRIBUTES = frozenset(
+    {
+        "year",
+        "isocalendar",
+        "strftime",
+        "to_julian_date",
+        "toordinal",
+        "timestamp",
+        "asi8",
+        "to_period",
+    }
+)
+DATE_HELP = (
+    "Strategy code may not name a point in history, because you know what happened "
+    "after it. Use windows relative to each row (shift, rolling, expanding) and the "
+    "calendar fields month, quarter, dayofweek or day instead."
+)
+
 
 class StrategyError(Exception):
     """Strategy code was rejected. The message is shown to the LLM."""
@@ -152,6 +211,89 @@ def _check_module_path(dotted: str, lineno: int, problems: list[str]) -> None:
     banned = [part for part in parts[1:] if part in BANNED_MODULE_PARTS]
     if banned:
         problems.append(f"line {lineno}: import of '{dotted}' is not allowed ('{banned[0]}')")
+
+
+def _is_year_like(value: object) -> bool:
+    """True for an integer that reads as a year (1900 to 2099) or as YYYYMMDD."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return 1900 <= value <= 2099 or 1900_01_01 <= value <= 2099_12_31
+
+
+def _could_spell_a_date(value: object) -> bool:
+    """True for a constant that can be part of a date handed to a date function.
+
+    Any number from 1900 up (a year, YYYYMMDD, seconds or nanoseconds since
+    1970) and any text with a digit in it (which covers dates glued together
+    from pieces). Small numbers, such as ``periods=5``, and format strings
+    such as ``"%Y-%m-%d"`` or ``"D"`` pass.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value >= 1900
+    if isinstance(value, bytes):
+        value = value.decode("latin-1")
+    return isinstance(value, str) and any(char.isdigit() for char in value)
+
+
+def _docstrings(tree: ast.AST) -> set[int]:
+    """Ids of string constants that are bare statements (docstrings): they do nothing."""
+    return {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+
+
+def _call_name(func: ast.AST) -> str:
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _date_problems(tree: ast.AST) -> list[str]:
+    """Fixed calendar dates in the code: date-like text, built dates, year lookups."""
+    problems: list[str] = []
+    inert = _docstrings(tree)
+    for node in ast.walk(tree):
+        lineno = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            if id(node) in inert:
+                continue
+            text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+            if _DATE_TEXT.search(text):
+                shown = text if len(text) <= 40 else text[:37] + "..."
+                problems.append(f"line {lineno}: the text {shown!r} names a fixed calendar date")
+        elif isinstance(node, ast.Call) and _call_name(node.func) in DATE_CONSTRUCTORS:
+            arguments = list(node.args) + [keyword.value for keyword in node.keywords]
+            for argument in arguments:
+                if any(
+                    isinstance(inner, ast.Constant) and _could_spell_a_date(inner.value)
+                    for inner in ast.walk(argument)
+                ):
+                    problems.append(
+                        f"line {lineno}: {_call_name(node.func)}(...) is given a fixed date"
+                    )
+                    break
+        elif isinstance(node, ast.JoinedStr):
+            # f"{2020}-02-20": the year is a number inside an f-string.
+            if any(
+                isinstance(inner, ast.Constant) and _is_year_like(inner.value)
+                for inner in ast.walk(node)
+            ):
+                problems.append(f"line {lineno}: an f-string is given a fixed year")
+        elif isinstance(node, ast.Attribute) and node.attr in YEAR_ATTRIBUTES:
+            problems.append(
+                f"line {lineno}: use of '.{node.attr}' reads the year or the absolute date"
+            )
+    if problems:
+        problems.append(DATE_HELP)
+    return problems
 
 
 def find_problems(source: str) -> list[str]:
@@ -201,6 +343,7 @@ def find_problems(source: str) -> list[str]:
     }
     if "build_features" not in names:
         problems.append("the file must define a top-level function build_features(prices)")
+    problems += _date_problems(tree)
     # De-duplicate while keeping order.
     return list(dict.fromkeys(problems))
 

@@ -140,11 +140,14 @@ def test_sealed_test_period_is_blocked(policy, tool, tool_input):
     assert reason is not None and "seal" in reason.lower()
 
 
-def test_validation_requests_are_allowed(policy):
+def test_validation_cannot_be_requested_by_the_agent(policy):
+    reason = policy.check(mcp_tool_name("evaluate"), {"run_id": "r001", "split": "validation"})
+    assert reason is not None and "shortlist" in reason
+
+
+def test_dev_requests_are_allowed(policy):
     assert policy.check(mcp_tool_name("evaluate"), {"run_id": "r001"}) is None
-    assert (
-        policy.check(mcp_tool_name("evaluate"), {"run_id": "r001", "split": "validation"}) is None
-    )
+    assert policy.check(mcp_tool_name("evaluate"), {"run_id": "r001", "split": "dev"}) is None
     assert (
         policy.check(mcp_tool_name("load_data"), {"start": "2015-01-01", "end": "2023-12-31"})
         is None

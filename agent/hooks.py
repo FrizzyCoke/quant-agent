@@ -5,7 +5,8 @@ an allowlist:
 
 * only the five research tools and five file tools exist;
 * file tools may only touch the sandbox directory;
-* nothing may name the sealed test split or a date inside the test period;
+* nothing may name a split other than dev (validation is scored by the harness
+  for a shortlist, the test split is sealed) or a date inside the test period;
 * no new training once the run or dollar budget is used up.
 
 The research tools repeat the same checks themselves, so a mistake in one
@@ -116,10 +117,11 @@ class GuardPolicy:
             return None
         if key == "include_test" and value:
             return "The test period is sealed. Only training and validation data are available."
-        if key in SPLIT_KEYS and isinstance(value, str) and value.strip().lower() != "validation":
+        if key in SPLIT_KEYS and isinstance(value, str) and value.strip().lower() != "dev":
             return (
-                f"The split {value!r} is sealed. Only the validation split can be evaluated; "
-                "the test set is opened once, by the human, at the very end."
+                f"The split {value!r} cannot be scored from here. Your evaluations run on "
+                "dev. Validation is scored by the harness, for the shortlist, when the "
+                "session ends, and the test set stays sealed until the human opens it."
             )
         if key in DATE_KEYS and isinstance(value, str) and value.strip():
             try:
@@ -190,7 +192,7 @@ def make_stop_hook(session: Session):
                 f"You stopped with {budget.runs_left} training runs and about "
                 f"${budget.usd_left:.2f} left. Nobody is waiting to answer questions, so do "
                 "not ask any. If you have an untested idea with a reason to believe in it, "
-                "carry on. If you judge that more search would only overfit validation, "
+                "carry on. If you judge that more search would only overfit dev, "
                 "write that as a closing note with write_research_log and then stop."
             ),
         }
