@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from data import store
-from data.seal import TEST_START, require_unsealed
+from data.seal import TEST_START
 
 
 def load_prices(tickers=None, start=None, end=None, *, include_test: bool = False) -> pd.DataFrame:
@@ -35,8 +35,8 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
 
     reaches_test = any(bound is not None and bound >= TEST_START for bound in (start, end))
     if include_test or reaches_test:
-        require_unsealed("load test-period prices")
-        prices = pd.concat([store.read_open_prices(), store.read_sealed_prices()])
+        sealed = store.read_sealed_prices("load test-period prices")  # refuses while sealed
+        prices = pd.concat([store.read_open_prices(), sealed])
     else:
         prices = store.read_open_prices()
     prices = prices.sort_index()

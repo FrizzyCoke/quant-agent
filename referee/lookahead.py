@@ -50,9 +50,10 @@ def check_no_lookahead(
     spread over [start, end]. The window defaults to the validation split and
     ``prices`` to everything before the test period.
 
-    Returns ``{"ok": bool, "cuts": [...], "violations": [...]}``. Each violation
-    names the cut date, how many predictions changed, and the first date and
-    ticker that changed.
+    Returns ``{"ok": bool, "cuts": [...], "n_compared": int, "violations": [...]}``.
+    Each violation names the cut date, how many predictions changed, and the
+    first date and ticker that changed. Raises ``ValueError`` if the function
+    made no predictions in the window, because then nothing was checked.
     """
     if n_cuts < 1:
         raise ValueError("n_cuts must be at least 1")
@@ -73,6 +74,7 @@ def check_no_lookahead(
 
     full = to_wide(make_predictions(prices.copy()))
     violations = []
+    n_compared = 0
     for cut in cuts:
         replay = to_wide(make_predictions(prices[price_dates <= cut].copy()))
         from_the_future = replay.index[replay.index > cut]
@@ -91,6 +93,13 @@ def check_no_lookahead(
         close_enough = (a - b).abs() <= tolerance * np.maximum(1.0, a.abs())
         changed = ~(both_missing | close_enough)
         n_changed = int(changed.to_numpy().sum())
+        compared = int((~both_missing).to_numpy().sum())
+        if compared == 0:
+            raise ValueError(
+                f"the function made no predictions between {start.date()} and {cut.date()}, "
+                "so there is nothing to check; pass the start and end of the period it predicts"
+            )
+        n_compared += compared
         if n_changed:
             first_date = changed.index[changed.any(axis=1).to_numpy()][0]
             first_ticker = changed.columns[changed.loc[first_date].to_numpy()][0]
@@ -106,5 +115,6 @@ def check_no_lookahead(
     return {
         "ok": not violations,
         "cuts": [cut.date().isoformat() for cut in cuts],
+        "n_compared": n_compared,
         "violations": violations,
     }

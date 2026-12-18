@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from baselines.strategies import momentum_12_1
 from data.loader import load_prices
@@ -91,6 +92,7 @@ def test_replay_passes_an_honest_function(cache):
     report = check_no_lookahead(momentum_12_1)
     assert report["ok"] is True
     assert report["violations"] == []
+    assert report["n_compared"] > 0
     assert len(report["cuts"]) == 3
     assert all("2020-01-01" < cut < "2023-11-26" for cut in report["cuts"])
 
@@ -128,6 +130,15 @@ def test_replay_catches_predictions_dated_after_the_data(cache):
     report = check_no_lookahead(from_the_future)
     assert report["ok"] is False
     assert any("after the last available price" in v["problem"] for v in report["violations"])
+
+
+def test_replay_refuses_to_pass_when_there_was_nothing_to_compare(cache):
+    def only_old_predictions(prices: pd.DataFrame) -> pd.Series:
+        scores = momentum_12_1(prices)
+        return scores[scores.index.get_level_values("date") < "2019-06-01"]
+
+    with pytest.raises(ValueError, match="nothing to check"):
+        check_no_lookahead(only_old_predictions)
 
 
 def test_replay_accepts_explicit_prices_and_window(prices):

@@ -88,6 +88,11 @@ from, and without the wait, one-day noise in closing prices shows up as fake pro
 - `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
   absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
 
+**Missing prices.** A ticker needs a price on the signal day to be held. If a bar is missing
+while a position is open, the position is marked at the last known price, so the move across the
+hole is booked on the day the price comes back. Zero or negative prices are treated as missing.
+Both cases are reported in `warnings`.
+
 **Costs.** `cost_bps` per dollar traded, default 10 (0.10%). The amount traded each day is the
 distance between the target weights and the weights that yesterday's portfolio drifted to.
 
@@ -122,7 +127,7 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
 
 - It lives in its own file (`prices_test.parquet`). `load_prices()` and
   `evaluate(split="validation")` never open that file.
-- `load_prices(include_test=True)`, an `end` date inside the test period, and
+- `load_prices(include_test=True)`, a `start` or `end` date inside the test period, and
   `evaluate(split="test")` all raise `SealedTestError` unless the environment variable
   `QUANT_UNSEAL_TEST=1` is set for that run:
 
@@ -130,8 +135,10 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
   QUANT_UNSEAL_TEST=1 python -m baselines.run --split test
   ```
 
-- The error message does not mention the variable, so an agent that only sees the error is not
-  told how to get around it.
+- The error message does not say how to unseal, so an agent that only sees the error is not told
+  how to get around it. `python -m data.download` prints data-check details for the open period
+  only.
+- Every read of the sealed file is recorded in `data/cache/test_access_log.jsonl`.
 - Every call to `evaluate` is appended to `data/cache/evaluation_log.jsonl` with the split, the
   time, the headline numbers and a fingerprint of the predictions:
 
@@ -143,7 +150,8 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
   ```
 
 Be clear about what this is: a speed bump plus an audit trail, not a lock. A process that can set
-environment variables can unseal. Do not give the agent that variable, and check the log.
+environment variables, open the parquet file directly, or download prices itself can get around
+it. Do not give the agent that variable, and check the logs.
 
 ## Look-ahead guards
 
@@ -151,8 +159,9 @@ Look-ahead means a prediction dated `t` used prices from after `t`. It is the mo
 backtest lies. There are two guards.
 
 1. **Tripwires inside `evaluate`.** A result is marked `valid: False` when the IC is above 0.10
-   (real daily ICs are around 0.02 to 0.05), when the scores line up with the return of the day
-   between signal and trade, or when the Sharpe ratio before costs is above 4. These catch blatant
+   in absolute value (real daily ICs are around 0.02 to 0.05), when the scores line up with the
+   return of the day between signal and trade, or when the Sharpe ratio before costs is above 4.
+   Each wire also needs a t-statistic above 3, so a tiny sample cannot trip it by luck. These catch blatant
    leaks. They cannot catch subtle ones, because a table of predictions does not say how it was
    made.
 

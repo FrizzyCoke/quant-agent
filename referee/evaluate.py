@@ -81,7 +81,7 @@ def evaluate(
     cost_bps = DEFAULT_COST_BPS if cost_bps is None else cost_bps
 
     if split == "test":
-        require_unsealed("evaluate on the test period")
+        require_unsealed("evaluate on the test period")  # refuse before doing anything else
         prices = load_prices(include_test=True)
     else:
         # Reads only the pre-test file, so train and validation scores cannot

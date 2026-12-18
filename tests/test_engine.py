@@ -363,3 +363,38 @@ def test_ticker_without_a_price_on_the_signal_day_is_not_held():
     # Days 0 and 1: B has no price yet, so only the 0.5 in A earns +10%.
     # Day 2: both held, both earn +10%.
     assert (1 + result["cagr_gross"]) ** (3 / 252) == pytest.approx(1.05 * 1.05 * 1.10)
+
+
+# --- holes and errors in the price data ------------------------------------------------
+def test_a_move_across_a_missing_bar_is_still_booked():
+    # The price drops 10% while one bar is missing. The loss must not vanish.
+    close = table({"A": [100, 100, np.nan, 90, 90, 90, 90]})
+    weights = table({"A": [1.0] * 7})
+
+    result = score_predictions(weights, close, close.index[0], mode="weights", cost_bps=0)
+
+    # Day 0: in from close 1 to close 2. No bar on day 2, marked at the last price: 0%.
+    # Day 1: in from close 2 (last known price 100) to close 3 (90): -10%.
+    # Day 2: no price on the signal day, so in cash. Days 3 and 4: flat at 90.
+    assert result["n_days"] == 5
+    assert (1 + result["cagr_gross"]) ** (5 / 252) == pytest.approx(0.9)
+    assert result["max_drawdown"] == pytest.approx(-0.1)
+    assert any("last known price" in w for w in result["warnings"])
+
+
+def test_non_positive_prices_are_treated_as_missing():
+    good = table({"A": [100, 100, np.nan, 90, 90, 90, 90], "B": [10.0] * 7})
+    bad = table({"A": [100, 100, 0.0, 90, 90, 90, 90], "B": [10, 10, 10, -3, 10, 10, 10]})
+    weights = table({"A": [0.5] * 7, "B": [0.5] * 7})
+
+    result = score_predictions(weights, bad, bad.index[0], mode="weights", cost_bps=0)
+
+    for key in ["sharpe", "cagr", "max_drawdown", "annual_vol", "turnover", "cagr_gross"]:
+        assert math.isfinite(result[key]), key
+    assert any("2 non-positive or infinite prices" in w for w in result["warnings"])
+    # Half the capital sat in A while it fell 10%; B never really moved.
+    assert (1 + result["cagr_gross"]) ** (5 / 252) == pytest.approx(0.95)
+    # Same as if the bad A bar had simply been absent.
+    same = score_predictions(weights, good, good.index[0], mode="weights", cost_bps=0)
+    assert same["max_drawdown"] == pytest.approx(-0.05)
+    assert result["max_drawdown"] == pytest.approx(-0.05)

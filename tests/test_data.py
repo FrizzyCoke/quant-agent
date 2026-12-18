@@ -272,3 +272,21 @@ def test_checks_cli_runs_on_the_open_cache(cache, capsys):
 
     assert checks_main(["--include-test"]) == 2  # sealed: refused with a message
     assert "sealed test period" in capsys.readouterr().err
+
+
+def test_download_does_not_print_details_of_the_sealed_period(monkeypatch, tmp_path, capsys):
+    prices = make_prices(tickers=UNIVERSE)
+    dates = prices.index.get_level_values("date")
+    tickers = prices.index.get_level_values("ticker")
+    # Something dramatic happens to AAPL inside the test period.
+    spike = (tickers == "AAPL") & (dates >= "2024-03-12")
+    prices.loc[spike, ["open", "high", "low", "close"]] *= 3
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(tmp_path))
+    monkeypatch.setattr(download, "fetch", lambda tickers, start: prices)
+
+    assert download.main([]) == 1  # the problem is still signalled ...
+
+    out = capsys.readouterr().out
+    assert "sealed test period has data problems" in out
+    assert "2024-03-12" not in out and "AAPL" not in out  # ... but not described
+    assert json.loads((tmp_path / store.META_FILE).read_text())["checks_ok"] is False

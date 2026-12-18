@@ -3,7 +3,12 @@
 Everything dated on or after ``TEST_START`` is the final exam. It is stored in
 its own file and is only read when the human owner has unsealed it by setting
 an environment variable for that one run. The loader and the referee both go
-through ``require_unsealed``, so there is a single gate.
+through ``require_unsealed``, so there is a single gate, and it sits in front
+of the one function that opens the sealed file (``store.read_sealed_prices``).
+
+This is a speed bump and an audit trail, not a lock: anything that can set
+environment variables, read the parquet file directly, or download prices
+itself can get around it.
 """
 
 from __future__ import annotations
@@ -31,12 +36,11 @@ def require_unsealed(action: str) -> None:
 
     The message deliberately does not say how to unseal: an automated agent
     reads this message, and the decision to open the test set belongs to the
-    human owner (see the README).
+    human owner.
     """
     if not is_unsealed():
         raise SealedTestError(
             f"Refusing to {action}: data from {TEST_START.date()} onward is the sealed "
             "test period. Use the train and validation periods for research. Only the "
-            "human owner of the project may unseal the test period (see README, "
-            "'Sealed test period')."
+            "human owner of the project may unseal the test period."
         )

@@ -198,3 +198,28 @@ def test_every_evaluation_is_logged(cache, unseal):
     evaluate(predictions)
     log = read_log()
     assert log["predictions_sha256"].iloc[0] == log["predictions_sha256"].iloc[-1]
+
+
+def test_the_sealed_file_reader_is_itself_gated(cache):
+    with pytest.raises(SealedTestError):
+        store.read_sealed_prices()
+
+
+def test_refusal_does_not_point_to_the_unseal_instructions(cache):
+    with pytest.raises(SealedTestError) as error:
+        load_prices(include_test=True)
+    assert "README" not in str(error.value)
+
+
+def test_every_read_of_the_sealed_file_is_recorded(cache, unseal, tmp_path):
+    access_log = tmp_path / store.TEST_ACCESS_LOG
+    assert not access_log.exists()
+    load_prices()  # open period only: no record
+    assert not access_log.exists()
+
+    load_prices(include_test=True)
+    load_prices(start="2024-02-01")
+    evaluate(_noise(cache.index), split="test")
+
+    lines = access_log.read_text().splitlines()
+    assert len(lines) == 3

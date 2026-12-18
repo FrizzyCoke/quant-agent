@@ -239,12 +239,25 @@ def score_predictions(
     close = close.sort_index()
     close.index = pd.DatetimeIndex(close.index).as_unit("ns")
     calendar = close.index
+    warnings: list[str] = []
+
+    # A price that is zero, negative or infinite is a data error; treat it as missing.
+    usable = np.isfinite(close) & (close > 0)
+    n_bad = int((close.notna() & ~usable).to_numpy().sum())
+    if n_bad:
+        warnings.append(
+            f"{n_bad} non-positive or infinite prices in the data were treated as missing"
+        )
+        close = close.where(usable)
+    # Positions are marked at the last known price, so when a bar is missing
+    # the move across the hole is booked on the day the price comes back
+    # instead of disappearing.
+    marks = close.ffill()
     start = pd.Timestamp(start)
     end = calendar[-1] if end is None else pd.Timestamp(end)
 
     # A prediction dated t opens at the close of t+lag and is marked one day later.
-    opened_at = close.shift(-EXECUTION_LAG)
-    holding_return = close.shift(-(EXECUTION_LAG + 1)) / opened_at - 1.0
+    holding_return = marks.shift(-(EXECUTION_LAG + 1)) / marks.shift(-EXECUTION_LAG) - 1.0
     has_outcome = np.arange(len(calendar)) + EXECUTION_LAG + 1 < len(calendar)
     in_window = (calendar >= start) & (calendar <= end)
     dates = calendar[in_window & has_outcome]
@@ -253,7 +266,6 @@ def score_predictions(
             f"fewer than 2 scoreable trading days between {start.date()} and {end.date()}"
         )
 
-    warnings: list[str] = []
     inside = predictions.index[(predictions.index >= start) & (predictions.index <= end)]
     off_calendar = inside.difference(calendar)
     if len(off_calendar):
@@ -292,15 +304,17 @@ def score_predictions(
                 f"(largest: {gross.max():.4f} on {worst.date()}); leverage is not allowed"
             )
 
-    # Daily returns before costs. A held ticker with no price to mark it
-    # against is counted as a 0% return and reported.
-    outcome = holding_return.loc[dates]
-    unmarked = int(((weights != 0) & outcome.isna()).to_numpy().sum())
-    if unmarked:
+    # Daily returns before costs.
+    bar_missing = (
+        close.shift(-EXECUTION_LAG).isna() | close.shift(-(EXECUTION_LAG + 1)).isna()
+    ).loc[dates]
+    n_stale = int(((weights != 0) & bar_missing).to_numpy().sum())
+    if n_stale:
         warnings.append(
-            f"{unmarked} ticker-days were held without a price to mark them; counted as 0% return"
+            f"{n_stale} ticker-days were marked at the last known price because a price bar "
+            "was missing"
         )
-    outcome = outcome.fillna(0.0)
+    outcome = holding_return.loc[dates].fillna(0.0)
     gross_return = (weights * outcome).sum(axis=1)
 
     # Costs. After a day's returns the weights have drifted; the trade is the
@@ -326,7 +340,7 @@ def score_predictions(
     for k in range(1, EXECUTION_LAG + 1):
         # Returns of the days between the signal and the trade: not earned, but
         # also not knowable at the close of t.
-        between = (close.shift(-k) / close.shift(-(k - 1)) - 1.0).loc[dates]
+        between = (marks.shift(-k) / marks.shift(-(k - 1)) - 1.0).loc[dates]
         between_ic, between_tstat, _ = rank_ic(scores, between)
         if _implausible_ic(between_ic, between_tstat):
             flags.append(

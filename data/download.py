@@ -18,6 +18,7 @@ import pandas as pd
 
 from data import store
 from data.checks import check_prices, format_report
+from data.seal import TEST_START
 from data.universe import DATA_START, UNIVERSE
 
 _FIELDS = {"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "volume"}
@@ -126,10 +127,19 @@ def main(argv=None) -> int:
     store.save_prices(prices, directory)
     _write_meta(prices, report, directory)
 
-    print(format_report(report))
+    # Print details for the open period only, so that running the download
+    # does not show anyone what happened in the sealed test period.
+    open_period = prices[prices.index.get_level_values("date") < TEST_START]
+    open_report = check_prices(open_period, expected_tickers=UNIVERSE)
+    print(format_report(open_report))
     print(f"saved to {directory}")
+    if open_report["ok"] and not report["ok"]:
+        print(
+            "The sealed test period has data problems. They are not shown here; "
+            "the owner can list them with `python -m data.checks --include-test`."
+        )
     if not report["ok"]:
-        print("The cache was written, but the problems above need a look before you trust it.")
+        print("The cache was written, but the problems need a look before you trust it.")
         return 1
     return 0
 

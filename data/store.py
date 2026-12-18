@@ -7,23 +7,26 @@ separate from everything else:
     prices_test.parquet   dates from TEST_START onward (sealed)
 
 Both hold a long table indexed by (date, ticker) with adjusted
-open/high/low/close and volume.
+open/high/low/close and volume. Every read of the sealed file is recorded in
+``test_access_log.jsonl``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 import pandas as pd
 
-from data.seal import TEST_START
+from data.seal import TEST_START, require_unsealed
 
 DATA_DIR_ENV_VAR = "QUANT_DATA_DIR"
 
 PRICES_FILE = "prices.parquet"
 TEST_PRICES_FILE = "prices_test.parquet"
 META_FILE = "meta.json"
+TEST_ACCESS_LOG = "test_access_log.jsonl"
 
 COLUMNS = ["open", "high", "low", "close", "volume"]
 INDEX_NAMES = ["date", "ticker"]
@@ -78,6 +81,18 @@ def read_open_prices() -> pd.DataFrame:
     return _read(data_dir() / PRICES_FILE)
 
 
-def read_sealed_prices() -> pd.DataFrame:
-    """Read the sealed test-period file. Callers must check the seal first."""
-    return _read(data_dir() / TEST_PRICES_FILE)
+def read_sealed_prices(purpose: str = "read test-period prices") -> pd.DataFrame:
+    """Read the sealed test-period file.
+
+    Refuses unless the test period is unsealed, and appends a line to the
+    access log every time the file is read.
+    """
+    require_unsealed(purpose)
+    prices = _read(data_dir() / TEST_PRICES_FILE)
+    entry = {
+        "time_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+        "purpose": purpose,
+    }
+    with (data_dir() / TEST_ACCESS_LOG).open("a") as handle:
+        handle.write(json.dumps(entry) + "\n")
+    return prices
