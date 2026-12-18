@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Downloaded market data and the referee's evaluation log (rebuild with `python -m data.download`)
+data/cache/
