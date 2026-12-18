@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quant-agent"
 version = "0.1.0"
-description = "Data layer and locked evaluation referee for a quant research agent (read-only, no trading)."
+description = "Data layer, locked evaluation referee and LLM research agent for quant research (read-only, no trading)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -18,9 +18,17 @@ dependencies = [
 [project.optional-dependencies]
 # scipy and quantstats are only used by tests that cross-check the referee's numbers.
 dev = ["pytest>=8", "ruff>=0.6", "scipy>=1.11", "quantstats>=0.0.86"]
+# What the research agent (agent/) needs on top of the data layer and referee.
+# claude-agent-sdk bundles the Claude Code binary that runs the agent loop.
+agent = [
+    "claude-agent-sdk>=0.2.199",
+    "anyio>=4",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.0",
+]
 
 [tool.setuptools]
-packages = ["data", "referee", "baselines"]
+packages = ["data", "referee", "baselines", "agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -33,4 +41,4 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["data", "referee", "baselines", "conftest"]
+known-first-party = ["data", "referee", "baselines", "agent", "agent_tests", "conftest"]

@@ -1,9 +1,9 @@
 # quant-agent
 
-A quant research agent, built in steps. This is milestone 1: the **data layer** and the
-**referee**. The referee is the one fixed, trusted way to score a strategy. The research agent
-(a separate package) proposes ideas and trains models; the referee decides whether they are any
-good, and is built so that it is hard to fool by accident.
+A quant research agent, built in steps. Milestone 1 is the **data layer** and the **referee**.
+The referee is the one fixed, trusted way to score a strategy. Milestone 2 is the **research
+agent** (`agent/`): an LLM that proposes ideas and trains small models on its own. The referee
+decides whether they are any good, and is built so that it is hard to fool by accident.
 
 Read-only research. Nothing here places trades.
 
@@ -11,6 +11,7 @@ Read-only research. Nothing here places trades.
 data/        download, cache, check and load daily prices
 referee/     locked splits, the sealed test period, evaluate(), look-ahead checks
 baselines/   buy-and-hold, equal-weight, 12-1 momentum
+agent/       the LLM researcher: tools, guard hooks, budget, ranked report
 tests/       hand-calculated checks of everything above
 ```
 
@@ -22,12 +23,45 @@ Python 3.10 or newer.
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pytest             # about 5 seconds, no network needed
+python -m pytest             # no network needed; add ".[agent]" to run the agent's tests too
 python -m data.download      # 50 tickers from Yahoo Finance into data/cache/, then runs the checks
 python -m baselines.run      # baseline scores on the validation split
 ```
 
-## Using it
+## Research agent
+
+An LLM, run through the Claude Agent SDK, that does the research loop unattended: it writes a
+feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
+harness train it and score it with `evaluate` on the validation split, reads the result and
+decides what to try next. When the budget is used up, the harness writes a ranked report of every
+configuration tried.
+
+```bash
+pip install -e ".[dev,agent]"
+python -m data.download                    # once
+export ANTHROPIC_API_KEY=sk-ant-...
+
+python -m agent.run --goal "beat 12-1 momentum on validation" --budget 2
+python -m agent.run --goal "beat 12-1 momentum on validation" --budget 0.5 --demo   # simulated prices
+```
+
+`--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
+model is Claude Haiku (`--model` changes it). The report lands in `agent_workspace/report.md`.
+
+What the agent can and cannot do:
+
+- It has five research tools (describe the data, train, evaluate, read and write the research
+  log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
+- It can only score on validation. The training process is handed prices that stop at the end of
+  validation, a guard hook refuses any call that names the test split or a test date, and the
+  agent refuses to start at all when `QUANT_UNSEAL_TEST` is set.
+- Every run is replayed on truncated history, with the agent's own check and with
+  `referee.lookahead.check_no_lookahead`, before it can be scored.
+- Numbers in the report come from the harness's log, never from what the LLM writes.
+
+Details, the full list of guards and their limits: [agent/README.md](agent/README.md).
+
+## Using the referee directly
 
 ```python
 from data.loader import load_prices

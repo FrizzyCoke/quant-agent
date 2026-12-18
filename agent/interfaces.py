@@ -1,0 +1,199 @@
+"""The only place that knows the shape of the data layer and the referee.
+
+Everything else in the agent goes through :class:`Backend`, so if
+``data.loader`` or ``referee.evaluate`` change, this is the file to edit.
+
+What it relies on:
+
+* ``data.loader.load_prices(tickers=None, start=None, end=None)`` returns a
+  DataFrame indexed by (date, ticker) with at least a ``close`` column, and
+  refuses dates in the sealed test period.
+* ``referee.evaluate.evaluate(predictions, split="validation")`` takes a Series
+  of scores indexed by (date, ticker), higher is better, and returns a flat
+  dict of metrics including ``valid`` and ``flags``.
+* ``referee.splits`` exports ``get_split_dates()`` and ``TEST_START``.
+* ``data.store.data_dir()`` is where the price cache lives, and
+  ``data.seal.UNSEAL_ENV_VAR`` names the variable that opens the test period.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+# One exception class for "that is the sealed test period", shared with the
+# data layer, so a refusal from either side is handled the same way.
+from data.seal import SealedTestError
+
+from .config import Splits
+
+
+class BackendError(RuntimeError):
+    """The data layer or referee is missing or returned something unexpected."""
+
+
+def validate_prices(prices: Any) -> pd.DataFrame:
+    """Check the price panel has the agreed shape and return it sorted."""
+    if not isinstance(prices, pd.DataFrame):
+        raise BackendError(f"load_prices returned {type(prices).__name__}, expected a DataFrame")
+    index = prices.index
+    if not isinstance(index, pd.MultiIndex) or list(index.names) != ["date", "ticker"]:
+        raise BackendError("load_prices must return a MultiIndex named (date, ticker)")
+    if "close" not in prices.columns:
+        raise BackendError("load_prices must return a 'close' column")
+    if not pd.api.types.is_datetime64_any_dtype(index.levels[0]):
+        raise BackendError("the date level of the price index must be datetime64")
+    if index.has_duplicates:
+        raise BackendError("the price index has duplicate (date, ticker) rows")
+    return prices.sort_index()
+
+
+def _clean_metric(value: Any) -> Any:
+    """Turn numpy scalars into plain Python values so metrics serialise as JSON."""
+    if isinstance(value, (list, tuple)):
+        return [_clean_metric(v) for v in value]
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        try:
+            value = value.item()
+        except (ValueError, AttributeError):
+            return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    return str(value)
+
+
+@dataclass
+class Backend:
+    """Sealed-test-safe access to prices and to the referee."""
+
+    name: str
+    synthetic: bool
+    splits: Splits
+    load_fn: Callable[..., pd.DataFrame]
+    evaluate_fn: Callable[..., dict[str, Any]]
+    protected_dirs: list[Path] = field(default_factory=list)
+
+    def check_date(self, value: str | None, what: str) -> pd.Timestamp | None:
+        """Parse a user-supplied date and refuse anything in the test period."""
+        if value is None:
+            return None
+        try:
+            stamp = pd.Timestamp(value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{what} is not a valid date: {value!r}") from exc
+        if pd.isna(stamp):
+            raise ValueError(f"{what} is not a valid date: {value!r}")
+        if stamp >= pd.Timestamp(self.splits.test_start):
+            raise SealedTestError(
+                f"{what}={value} is in the sealed test period, "
+                f"which starts {self.splits.test_start}"
+            )
+        return stamp
+
+    def load_prices(
+        self,
+        tickers: list[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> pd.DataFrame:
+        """Prices up to the end of validation. Never returns test-period rows."""
+        self.check_date(start, "start")
+        self.check_date(end, "end")
+        last = pd.Timestamp(self.splits.validation_end)
+        end_stamp = min(pd.Timestamp(end), last) if end is not None else last
+        prices = self.load_fn(tickers=tickers, start=start, end=end_stamp.date().isoformat())
+        prices = validate_prices(prices)
+        # Belt and braces: cut again here in case the loader returned more.
+        dates = prices.index.get_level_values("date")
+        return prices[dates <= end_stamp]
+
+    def evaluate_validation(self, predictions: pd.Series) -> dict[str, Any]:
+        """Score predictions on the validation split. There is no other split here."""
+        if not isinstance(predictions, pd.Series):
+            raise TypeError("predictions must be a Series indexed by (date, ticker)")
+        dates = predictions.index.get_level_values("date")
+        window = (dates >= pd.Timestamp(self.splits.validation_start)) & (
+            dates <= pd.Timestamp(self.splits.validation_end)
+        )
+        predictions = predictions[window]
+        if predictions.empty:
+            raise BackendError("no predictions fall inside the validation window")
+        raw = self.evaluate_fn(predictions.rename("score"), split="validation")
+        if not isinstance(raw, dict):
+            raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
+        return {str(key).lower(): _clean_metric(value) for key, value in raw.items()}
+
+
+def _iso(value: Any) -> str:
+    return pd.Timestamp(value).date().isoformat()
+
+
+def load_backend(demo_cache: Path | None = None) -> Backend:
+    """Wire up the data layer and the referee.
+
+    With ``demo_cache`` set, simulated prices are written there and the data
+    layer is pointed at them for this process. The loader and the referee are
+    the real ones either way.
+    """
+    try:
+        import data.loader as loader
+        import data.seal as seal
+        import data.store as store
+        import referee.evaluate as referee_evaluate
+        import referee.splits as referee_splits
+    except ImportError as exc:
+        raise BackendError(
+            f"The data layer and referee are not importable ({exc}). Run from the repository root."
+        ) from exc
+
+    # The agent must never run with the test period open. The seal is lifted by
+    # an environment variable; refuse to start if it is set.
+    unseal_var = getattr(seal, "UNSEAL_ENV_VAR", "QUANT_UNSEAL_TEST")
+    if os.environ.get(unseal_var):
+        raise BackendError(
+            f"{unseal_var} is set, which opens the sealed test period. The research agent "
+            "does not run that way. Unset it and start again."
+        )
+
+    if demo_cache is not None:
+        from .demo_data import write_demo_cache
+
+        os.environ[store.DATA_DIR_ENV_VAR] = str(write_demo_cache(demo_cache))
+
+    try:
+        dates = referee_splits.get_split_dates()
+        splits = Splits(
+            train_start=_iso(dates["train"][0]),
+            train_end=_iso(dates["train"][1]),
+            validation_start=_iso(dates["validation"][0]),
+            validation_end=_iso(dates["validation"][1]),
+            test_start=_iso(referee_splits.TEST_START),
+        )
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
+
+    # Places strategy code must never read: the price cache (which holds the
+    # sealed test file) and the referee's own code and logs.
+    protected = [Path(store.data_dir()).resolve()]
+    for module in (loader, referee_evaluate):
+        module_file = getattr(module, "__file__", None)
+        if module_file:
+            protected.append(Path(module_file).resolve().parent)
+    return Backend(
+        name="simulated demo prices (not real market data)"
+        if demo_cache is not None
+        else f"price cache at {store.data_dir()}",
+        synthetic=demo_cache is not None,
+        splits=splits,
+        load_fn=loader.load_prices,
+        evaluate_fn=referee_evaluate.evaluate,
+        protected_dirs=protected,
+    )
