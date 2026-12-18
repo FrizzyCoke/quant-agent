@@ -1,0 +1,249 @@
+"""The research log: an append-only record of what was tried and how it did.
+
+The harness writes every training run and every evaluation here itself, so
+the numbers in the final report never pass through the LLM. The LLM adds
+free-text notes through a tool. The file survives across sessions, which is
+how a new session knows what earlier ones already tried.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def fingerprint(
+    source: str,
+    model: str,
+    params: dict[str, Any],
+    target: str,
+    horizon: int,
+    smooth_halflife: float,
+    data_tag: str = "",
+) -> str:
+    """Identity of a configuration on a given dataset, used to spot exact repeats."""
+    payload = json.dumps(
+        {
+            "data": data_tag,
+            "source": source,
+            "model": model,
+            "params": params,
+            "target": target,
+            "horizon": horizon,
+            "smooth_halflife": smooth_halflife,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class RunRecord:
+    run_id: str
+    status: str  # "trained" or "failed"
+    session: str = ""
+    ts: str = ""
+    strategy_file: str = ""
+    fingerprint: str = ""
+    data_tag: str = ""
+    model: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    target: str = ""
+    horizon: int = 0
+    smooth_halflife: float = 0.0
+    hypothesis: str = ""
+    baseline: bool = False
+    error: str | None = None
+    train: dict[str, Any] = field(default_factory=dict)
+    metrics: dict[str, Any] | None = None
+
+    @property
+    def evaluated(self) -> bool:
+        return self.metrics is not None
+
+    @property
+    def valid(self) -> bool:
+        """False when the referee flagged the run (for example suspected look-ahead)."""
+        return self.evaluated and self.metrics.get("valid") is not False
+
+    def metric(self, name: str) -> float | None:
+        if not self.metrics:
+            return None
+        value = self.metrics.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) else None
+
+
+class ResearchLog:
+    def __init__(self, path: Path, session: str = "") -> None:
+        self.path = Path(path)
+        self.session = session
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def append(self, kind: str, **fields: Any) -> dict[str, Any]:
+        event = {
+            "kind": kind,
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "session": self.session,
+            **fields,
+        }
+        line = json.dumps(event, default=str)
+        with self.path.open("a", encoding="utf-8") as handle:
+            if self._ends_mid_line():
+                handle.write("\n")  # a crash left a half-written line; start a fresh one
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return event
+
+    def _ends_mid_line(self) -> bool:
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    return False
+                handle.seek(-1, os.SEEK_END)
+                return handle.read(1) != b"\n"
+        except OSError:
+            return False
+
+    def events(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        out = []
+        with self.path.open(encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # a half-written line from a crash; skip it
+                if isinstance(event, dict) and "kind" in event:
+                    out.append(event)
+        return out
+
+    def runs(self) -> dict[str, RunRecord]:
+        """Fold the event stream into one record per run, in order of creation."""
+        records: dict[str, RunRecord] = {}
+        known = set(RunRecord.__dataclass_fields__)
+        for event in self.events():
+            if event["kind"] == "run" and event.get("run_id"):
+                data = {k: v for k, v in event.items() if k in known}
+                records[event["run_id"]] = RunRecord(**data)
+            elif event["kind"] == "eval" and event.get("run_id") in records:
+                metrics = event.get("metrics")
+                if isinstance(metrics, dict):
+                    records[event["run_id"]].metrics = metrics
+        return records
+
+    def notes(self) -> list[dict[str, Any]]:
+        return [e for e in self.events() if e["kind"] == "note"]
+
+    def blocked(self) -> list[dict[str, Any]]:
+        return [e for e in self.events() if e["kind"] == "blocked"]
+
+    def next_run_id(self) -> str:
+        numbers = [
+            int(run_id[1:])
+            for run_id in self.runs()
+            if run_id.startswith("r") and run_id[1:].isdigit()
+        ]
+        return f"r{max(numbers, default=0) + 1:03d}"
+
+    def find_fingerprint(self, value: str) -> RunRecord | None:
+        """The most recent successfully trained run with this exact configuration."""
+        match = None
+        for record in self.runs().values():
+            if record.fingerprint == value and record.status == "trained":
+                match = record
+        return match
+
+
+def on_data(runs: dict[str, RunRecord], data_tag: str | None) -> dict[str, RunRecord]:
+    """Only the runs made on this dataset. Results on other data are not comparable."""
+    if data_tag is None:
+        return dict(runs)
+    return {run_id: r for run_id, r in runs.items() if r.data_tag == data_tag}
+
+
+def ranked(runs: dict[str, RunRecord], metric: str) -> list[RunRecord]:
+    """Valid evaluated runs, best first. Runs without the metric are left out."""
+    scored = [r for r in runs.values() if r.valid and r.metric(metric) is not None]
+    return sorted(scored, key=lambda r: r.metric(metric), reverse=True)
+
+
+def _fmt(value: float | None, digits: int = 3) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
+    """Compact text view of the log for the LLM."""
+    all_runs = log.runs()
+    runs = on_data(all_runs, data_tag)
+    notes = log.notes()
+    if not runs and not notes:
+        return "The research log is empty. Nothing has been tried yet."
+    lines = [f"Runs so far: {len(runs)}. Ranked by validation {metric}, best first:"]
+    if len(all_runs) > len(runs):
+        lines.insert(
+            0,
+            f"({len(all_runs) - len(runs)} older runs used a different dataset and are "
+            "not comparable; they are left out.)",
+        )
+    order = ranked(runs, metric)
+    for record in order[:limit]:
+        tag = " [baseline]" if record.baseline else ""
+        lines.append(
+            f"- {record.run_id}{tag}: {record.model} on {record.strategy_file} "
+            f"(target {record.target}, horizon {record.horizon}, "
+            f"smooth {record.smooth_halflife:g}) "
+            f"sharpe {_fmt(record.metric('sharpe'))}, ic {_fmt(record.metric('ic'), 4)}, "
+            f"cagr {_fmt(record.metric('cagr'))}, maxdd {_fmt(record.metric('max_drawdown'))}, "
+            f"turnover {_fmt(record.metric('turnover'), 1)}, "
+            f"train_ic {_fmt(record.train.get('train_ic'), 4)}"
+            + (f" | {record.hypothesis[:120]}" if record.hypothesis else "")
+        )
+    if len(order) > limit:
+        lines.append(f"(and {len(order) - limit} lower-ranked runs)")
+
+    ranked_ids = {r.run_id for r in order}
+    flagged = [r for r in runs.values() if r.evaluated and not r.valid]
+    if flagged:
+        lines.append("Flagged invalid by the referee (not ranked):")
+        for record in flagged[-10:]:
+            flags = (record.metrics or {}).get("flags") or []
+            lines.append(f"- {record.run_id}: {record.strategy_file} flags={flags}")
+    unranked = [r for r in runs.values() if r.valid and r.run_id not in ranked_ids]
+    if unranked:
+        lines.append(
+            f"Evaluated, but the referee returned no usable {metric} (not ranked): "
+            + ", ".join(r.run_id for r in unranked[-15:])
+        )
+    pending = [r for r in runs.values() if r.status == "trained" and not r.evaluated]
+    if pending:
+        lines.append("Trained but not evaluated: " + ", ".join(r.run_id for r in pending[-15:]))
+    failed = [r for r in runs.values() if r.status == "failed"]
+    if failed:
+        lines.append(f"Failed runs ({len(failed)}), most recent last:")
+        for record in failed[-8:]:
+            reason = (record.error or "").strip().splitlines()[0][:160] if record.error else ""
+            lines.append(f"- {record.run_id}: {record.model} on {record.strategy_file}: {reason}")
+
+    if notes:
+        lines.append(f"Notes ({len(notes)}), most recent last:")
+        for note in notes[-12:]:
+            ref = f" [{note['run_id']}]" if note.get("run_id") else ""
+            if note.get("verdict"):
+                ref += f" hypothesis {note['verdict']}"
+            lines.append(f"- {note['ts'][:16]}{ref}: {str(note.get('text', ''))[:400]}")
+    return "\n".join(lines)

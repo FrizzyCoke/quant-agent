@@ -1,0 +1,474 @@
+"""The research tools the LLM calls, served as an in-process MCP server.
+
+Each handler is a thin layer: it checks the request, calls the harness, and
+returns a short text result. The handlers are plain async methods so tests
+can call them without Claude.
+"""
+
+from __future__ import annotations
+
+import threading
+import traceback
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import anyio
+import numpy as np
+from claude_agent_sdk import create_sdk_mcp_server, tool
+
+from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
+from .interfaces import BackendError, SealedTestError
+from .modelspec import ALLOWED_PARAMS
+from .research_log import RunRecord, on_data, ranked, summarize
+from .session import Session
+from .strategy_check import StrategyError
+from .training import (
+    MAX_SMOOTH_HALFLIFE,
+    RequestError,
+    TrainRequest,
+    evaluate_run,
+    prediction_similarity,
+    train,
+)
+
+MAX_NOTE_CHARS = 2000
+VERDICTS = ("supported", "refuted", "inconclusive")
+MAX_PREVIEW_ROWS = 20
+
+LOAD_DATA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tickers": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional subset of tickers to describe.",
+        },
+        "start": {"type": "string", "description": "Optional first date, YYYY-MM-DD."},
+        "end": {
+            "type": "string",
+            "description": "Optional last date, YYYY-MM-DD. Must be before the test period.",
+        },
+        "preview_rows": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": MAX_PREVIEW_ROWS,
+            "description": "How many of the most recent rows to show. Default 5.",
+        },
+    },
+    "additionalProperties": False,
+}
+
+TRAIN_MODEL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "strategy_file": {
+            "type": "string",
+            "description": (
+                "Path of the strategy file inside the sandbox, e.g. strategies/my_idea.py."
+            ),
+        },
+        "model": {
+            "type": "string",
+            "enum": list(MODEL_CHOICES),
+            "description": (
+                "signal = weighted average of z-scored features, no fitting. "
+                "linear/ridge/lasso/elasticnet = linear models on standardised features. "
+                "lightgbm = small gradient-boosted trees. mlp = small neural net. "
+                "custom = use build_model(params) from the strategy file."
+            ),
+        },
+        "params": {
+            "type": "object",
+            "description": "Model parameters. Omit for sensible defaults.",
+        },
+        "target": {
+            "type": "string",
+            "enum": list(TARGET_CHOICES),
+            "description": (
+                "What the model is fitted to: the forward return minus the same-day "
+                "cross-sectional mean (xs_demean, default), its cross-sectional rank "
+                "(xs_rank), or the raw forward return (raw)."
+            ),
+        },
+        "horizon": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_HORIZON,
+            "description": "Label horizon in trading days.",
+        },
+        "smooth_halflife": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": MAX_SMOOTH_HALFLIFE,
+            "description": (
+                "Half-life in days of an exponential average applied to each ticker's "
+                "scores over time. 0 (default) means none. Smoothing lowers turnover."
+            ),
+        },
+        "hypothesis": {
+            "type": "string",
+            "description": "One or two sentences: what you expect and why. Recorded in the log.",
+        },
+    },
+    "required": ["strategy_file", "model", "hypothesis"],
+    "additionalProperties": False,
+}
+
+EVALUATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "run_id": {"type": "string", "description": "A run id returned by train_model, e.g. r003."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": False,
+}
+
+READ_LOG_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "How many ranked runs to show. Default 30.",
+        }
+    },
+    "additionalProperties": False,
+}
+
+WRITE_LOG_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "note": {
+            "type": "string",
+            "description": "What you learned, concluded or plan next. Plain text.",
+        },
+        "run_id": {"type": "string", "description": "Optional run this note is about."},
+        "verdict": {
+            "type": "string",
+            "enum": list(VERDICTS),
+            "description": (
+                "Optional, with run_id: did the result support the hypothesis you gave "
+                "when training that run?"
+            ),
+        },
+    },
+    "required": ["note"],
+    "additionalProperties": False,
+}
+
+
+def _result(text: str, is_error: bool = False) -> dict[str, Any]:
+    out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        out["is_error"] = True
+    return out
+
+
+def _pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:.1f}%"
+
+
+def _num(value: float | None, digits: int = 3) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def format_metrics(record: RunRecord) -> str:
+    return (
+        f"sharpe {_num(record.metric('sharpe'))}, "
+        f"ic {_num(record.metric('ic'), 4)} (t {_num(record.metric('ic_tstat'), 1)}), "
+        f"cagr {_pct(record.metric('cagr'))}, "
+        f"max drawdown {_pct(record.metric('max_drawdown'))}, "
+        f"turnover {_num(record.metric('turnover'), 1)}x per year, "
+        f"sharpe before costs {_num(record.metric('sharpe_gross'))}"
+    )
+
+
+class ResearchTools:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        # One training or evaluation at a time, even if the LLM calls in parallel.
+        self._lock = threading.Lock()
+
+    def _budget(self) -> str:
+        return "\n" + self.session.budget.status_line()
+
+    async def _guarded(self, work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """Turn expected failures into error results the LLM can read."""
+        try:
+            return await work()
+        except SealedTestError as exc:
+            self.session.log.append("blocked", tool="(tool layer)", reason=str(exc), input="")
+            return _result(f"Blocked: {exc}", is_error=True)
+        except (RequestError, StrategyError, BackendError, ValueError, FileNotFoundError) as exc:
+            return _result(f"Error: {exc}" + self._budget(), is_error=True)
+        except Exception as exc:
+            # A bug or a full disk must not kill the session: report it and let
+            # the researcher carry on, with a trace in the log for the human.
+            self.session.log.append(
+                "tool_error",
+                error=f"{type(exc).__name__}: {exc}",
+                trace=traceback.format_exc()[-2000:],
+            )
+            return _result(
+                f"Internal error in the harness ({type(exc).__name__}: {exc}). "
+                "This is not your code's fault. Try a different step." + self._budget(),
+                is_error=True,
+            )
+
+    # ------------------------------------------------------------------
+    async def load_data(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._describe_data, args)
+
+        return await self._guarded(work)
+
+    def _describe_data(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        backend, splits = session.backend, session.splits
+        start = backend.check_date(args.get("start"), "start")
+        end = backend.check_date(args.get("end"), "end")
+        prices = session.prices()
+        dates = prices.index.get_level_values("date")
+        mask = np.ones(len(prices), dtype=bool)
+        if start is not None:
+            mask &= dates >= start
+        if end is not None:
+            mask &= dates <= end
+        tickers = args.get("tickers")
+        if tickers:
+            mask &= prices.index.get_level_values("ticker").isin([str(t) for t in tickers])
+        view = prices[mask]
+        if view.empty:
+            raise ValueError("no rows match that selection")
+
+        view_dates = view.index.get_level_values("date")
+        names = sorted(view.index.get_level_values("ticker").unique())
+        shown = ", ".join(names[:40]) + (
+            f", ... ({len(names)} in total)" if len(names) > 40 else ""
+        )
+        daily = view["close"].groupby(level="ticker").pct_change()
+        missing = {col: int(view[col].isna().sum()) for col in view.columns}
+        lines = [
+            f"Source: {backend.name}",
+            f"Splits: {splits.describe()}",
+            f"This selection: {view_dates.min().date()} to {view_dates.max().date()}, "
+            f"{view_dates.nunique()} trading days, {len(names)} tickers, {len(view)} rows",
+            f"Tickers: {shown}",
+            f"Columns: {', '.join(map(str, view.columns))} (index: date, ticker)",
+            f"Missing values per column: {missing}",
+            "Daily close-to-close returns: "
+            f"mean {daily.mean():.5f}, std {daily.std():.4f}, "
+            f"1st pct {daily.quantile(0.01):.4f}, 99th pct {daily.quantile(0.99):.4f}",
+        ]
+        rows = args.get("preview_rows", 5)
+        rows = 5 if not isinstance(rows, int) or isinstance(rows, bool) else rows
+        rows = max(0, min(MAX_PREVIEW_ROWS, rows))
+        if rows:
+            lines.append(f"Last {rows} rows:")
+            lines.append(view.tail(rows).round(4).to_string())
+        lines.append(
+            "Strategy code receives this panel (all tickers, from the first date to the end "
+            "of validation) as the `prices` argument of build_features."
+        )
+        return _result("\n".join(lines))
+
+    # ------------------------------------------------------------------
+    async def train_model(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._train, args)
+
+        return await self._guarded(work)
+
+    def _train(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        request = TrainRequest(
+            strategy_file=args.get("strategy_file", ""),
+            model=args.get("model", ""),
+            params=args.get("params") or {},
+            target=args.get("target", "xs_demean"),
+            horizon=args.get("horizon", session.config.horizon),
+            smooth_halflife=args.get("smooth_halflife", 0.0),
+            hypothesis=str(args.get("hypothesis", "")),
+        )
+        with self._lock:
+            outcome = train(session, request)
+        record = outcome.record
+        if not outcome.ok or record is None:
+            hint = ""
+            if request.model in ALLOWED_PARAMS and "does not accept" in outcome.message:
+                hint = f"\nAllowed parameters: {sorted(ALLOWED_PARAMS[request.model])}"
+            return _result(outcome.message + hint + self._budget(), is_error=True)
+
+        info = record.train
+        lines = [outcome.message]
+        if outcome.reused:
+            if record.evaluated:
+                lines.append(f"Its validation result: {format_metrics(record)}")
+            else:
+                lines.append(
+                    f'It has not been evaluated yet: call evaluate with run_id="{record.run_id}".'
+                )
+            return _result("\n".join(lines) + self._budget())
+        lines += [
+            f"Model: {record.model} on {record.strategy_file}; target {record.target}, "
+            f"horizon {record.horizon} days, smoothing half-life {record.smooth_halflife:g}",
+            f"Features ({info.get('n_features')}): {', '.join(info.get('features', [])[:30])}",
+            f"Share missing in training, per feature: {info.get('feature_nan_frac_train')}",
+            f"Training rows: {info.get('n_train_rows')} over {info.get('n_train_days')} days",
+            f"In-sample rank IC against the {record.horizon}-day forward return: "
+            f"{info.get('train_ic')} over {info.get('train_ic_days')} days "
+            "(in-sample, so it flatters the model)",
+        ]
+        if info.get("importance"):
+            lines.append(f"Importance or coefficients: {info['importance']}")
+        lines += [
+            f"Predictions: {info.get('n_pred_rows')} scores on {info.get('pred_days')} of "
+            f"{info.get('validation_days')} validation days, coverage {info.get('pred_coverage')}",
+            f"Look-ahead check: {info.get('lookahead_check')}",
+            f'Next: call evaluate with run_id="{record.run_id}" to score it on validation.',
+        ]
+        return _result("\n".join(lines) + self._budget())
+
+    # ------------------------------------------------------------------
+    async def evaluate(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._evaluate, args)
+
+        return await self._guarded(work)
+
+    def _evaluate(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        run_id = str(args.get("run_id", "")).strip()
+        with self._lock:
+            record, cached = evaluate_run(session, run_id)
+        metrics = record.metrics or {}
+        splits = session.splits
+        lines = [
+            f"{record.run_id} on validation ({splits.validation_start} to "
+            f"{splits.validation_end}){' (already evaluated)' if cached else ''}: "
+            f"{format_metrics(record)}"
+        ]
+        if not record.valid:
+            lines.append(
+                "THE REFEREE FLAGGED THIS RUN AS INVALID "
+                f"(flags: {metrics.get('flags') or 'none given'}). It is excluded from the "
+                "ranking. Find and fix the cause, usually look-ahead, before building on it."
+            )
+        for key in ("flags", "warnings"):
+            if metrics.get(key) and (key == "warnings" or record.valid):
+                lines.append(f"Referee {key}: {metrics[key]}")
+
+        runs = on_data(session.log.runs(), session.data_tag())
+        metric = session.config.rank_by
+        order = ranked(runs, metric)
+        baseline = next((r for r in reversed(list(runs.values())) if r.baseline and r.valid), None)
+        if baseline is not None and baseline.run_id != record.run_id:
+            lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
+        others = {r.run_id: r for r in ([baseline] if baseline else []) + order[:1]}
+        others.pop(record.run_id, None)
+        for other in others.values():
+            similarity = prediction_similarity(session, record.run_id, other.run_id)
+            if similarity is not None:
+                label = "the baseline" if other.baseline else "the best run so far"
+                lines.append(
+                    f"Daily rank correlation of these scores with {label} ({other.run_id}): "
+                    f"{similarity:.2f}" + (" (nearly the same bet)" if similarity > 0.9 else "")
+                )
+        if order:
+            best = order[0]
+            position = next((i for i, r in enumerate(order, 1) if r.run_id == record.run_id), None)
+            where = f"This run ranks {position} of {len(order)} by {metric}. " if position else ""
+            lines.append(
+                f"{where}Best so far: {best.run_id} ({metric} {_num(best.metric(metric))})."
+            )
+        lines.append(
+            f"{len(order)} configurations have now been scored on the same validation data; "
+            "the more you try, the more the best one is flattered by luck."
+        )
+        return _result("\n".join(lines) + self._budget())
+
+    # ------------------------------------------------------------------
+    async def read_research_log(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            limit = args.get("limit", 30)
+            limit = (
+                30
+                if not isinstance(limit, int) or isinstance(limit, bool)
+                else max(1, min(100, limit))
+            )
+            session = self.session
+            text = summarize(session.log, session.config.rank_by, limit, session.data_tag())
+            return _result(text + self._budget())
+
+        return await self._guarded(work)
+
+    async def write_research_log(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            note = str(args.get("note", "")).strip()
+            if not note:
+                raise ValueError("note must not be empty")
+            fields: dict[str, Any] = {"text": note[:MAX_NOTE_CHARS]}
+            run_id = args.get("run_id")
+            if run_id:
+                fields["run_id"] = str(run_id)[:20]
+            verdict = args.get("verdict")
+            if verdict is not None:
+                if verdict not in VERDICTS:
+                    raise ValueError(f"verdict must be one of {', '.join(VERDICTS)}")
+                if not run_id:
+                    raise ValueError("a verdict needs the run_id it is about")
+                fields["verdict"] = verdict
+            self.session.log.append("note", **fields)
+            cut = " (truncated to 2000 characters)" if len(note) > MAX_NOTE_CHARS else ""
+            return _result(f"Noted{cut}.")
+
+        return await self._guarded(work)
+
+
+def build_server(session: Session):
+    """Create the in-process MCP server and return (server config, tools object)."""
+    tools = ResearchTools(session)
+    splits = session.splits
+
+    definitions = [
+        tool(
+            "load_data",
+            "Describe the price data you can use: date range, tickers, columns, missing "
+            "values, return statistics and a few rows. It does not return the full panel; "
+            "your strategy code receives that as an argument. Data stops at the end of "
+            f"validation ({splits.validation_end}); the test period is sealed.",
+            LOAD_DATA_SCHEMA,
+        )(tools.load_data),
+        tool(
+            "train_model",
+            "Train one configuration: run build_features from a strategy file in the "
+            "sandbox, check it for look-ahead, fit the chosen model on the training "
+            f"window ({splits.train_start} to {splits.train_end}) and store its scores "
+            "for the validation window. Uses one training run from the budget. Returns "
+            "a run_id plus in-sample diagnostics; it does not return validation results.",
+            TRAIN_MODEL_SCHEMA,
+        )(tools.train_model),
+        tool(
+            "evaluate",
+            "Score a trained run on the validation split with the referee's backtest and "
+            "return IC, Sharpe, CAGR, max drawdown and turnover after costs. Validation "
+            "only: there is no way to score the test split from here.",
+            EVALUATE_SCHEMA,
+        )(tools.evaluate),
+        tool(
+            "read_research_log",
+            "Read the research log: every configuration tried so far (including in earlier "
+            "sessions) ranked by validation result, failures, and your notes. Read it "
+            "before deciding what to try.",
+            READ_LOG_SCHEMA,
+        )(tools.read_research_log),
+        tool(
+            "write_research_log",
+            "Add a note to the research log: what a result taught you, a conclusion, or "
+            "the plan. Runs and scores are recorded automatically; notes are for reasoning.",
+            WRITE_LOG_SCHEMA,
+        )(tools.write_research_log),
+    ]
+    server = create_sdk_mcp_server(name=MCP_SERVER, version="0.1.0", tools=definitions)
+    return server, tools
