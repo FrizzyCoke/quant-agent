@@ -1,21 +1,34 @@
 """Runs one strategy in its own process: ``python -m agent.runner job.json``.
 
 The parent (``agent.training``) writes a job file and a snapshot of the
-strategy code, starts this module, and reads back ``result.json`` and
-``predictions.parquet``. Nothing the strategy code returns is unpickled by
-the parent.
+strategy code, starts this module, and reads back ``result.json`` and a file
+of scores. Nothing the strategy code returns is unpickled by the parent.
+
+One training run is two of these processes, on the same code and settings:
+
+* phase ``dev``: fitted on ``fit`` and scored on ``dev``. This is what the
+  researcher iterates on, and its result and errors are shown to it.
+* phase ``validation``: fitted on all of ``train`` and scored on
+  ``validation``. The scores are kept by the harness and only looked at if
+  the run makes the shortlist. Nothing from this process is shown to the
+  researcher, because strategy code holds validation-period prices in it and
+  could put what it sees there into an error message.
 
 What this process enforces:
 
-* It is handed prices that stop at the end of validation. Test-period data is
-  never in its memory.
-* Labels are built here, from training-window prices only, so the LLM cannot
-  define a leaky label.
+* It is handed prices that stop at the end of validation, and in the dev
+  phase drops everything after dev before any strategy code runs. Test-period
+  data is never in its memory.
+* Strategy code never sees a real ticker. Tickers are relabelled with opaque
+  ids before ``build_features`` runs and put back when the scores are stored,
+  so code cannot favour names its author remembers doing well.
+* Labels are built here, from the prices of the window being fitted only, so
+  the LLM cannot define a leaky label.
 * Features are re-computed on truncated history and compared. A feature whose
   past values change when the future is removed is rejected as look-ahead.
   Each re-computation executes the strategy file afresh, so nothing cached in
   the first pass can be handed back.
-* The finished predictions go through the referee's own replay check
+* The finished scores go through the referee's own replay check
   (``referee.lookahead``) as well, which covers the model and the smoothing.
 * Strategy code runs with restricted builtins, a limited import list, and an
   audit hook that blocks network, process creation, writes outside the run
@@ -31,6 +44,7 @@ import site
 import sys
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +62,19 @@ from .strategy_check import (
 
 MAX_FEATURES = 100
 MIN_TRAIN_ROWS = 200
+# A training run has two phases, each in a process of its own.
+#
+# "dev": the model is fitted on fit and scored on dev. The process is given no
+# price from after dev. Its result, errors included, goes back to the LLM.
+#
+# "validation": the model is refitted on all of train and scored on
+# validation. Strategy code handles validation-period prices here, so nothing
+# this process says is ever passed on to the LLM: its scores are kept for the
+# shortlist, and its errors go to the human's report only.
+PHASES = ("dev", "validation")
+DEV_PREDICTIONS = "dev_predictions.parquet"
+VALIDATION_PREDICTIONS = "validation_predictions.parquet"
+PREDICTION_FILES = {"dev": DEV_PREDICTIONS, "validation": VALIDATION_PREDICTIONS}
 # Early cut points catch leaks that only touch the start of the history, such
 # as back-filling a warm-up period.
 LOOKAHEAD_EARLY_CUTS = (40, 150)
@@ -271,10 +298,15 @@ def to_feature_frame(raw: Any, index: pd.MultiIndex) -> pd.DataFrame:
     return raw.replace([np.inf, -np.inf], np.nan).reindex(index)
 
 
-def lookahead_cut_dates(days: pd.Index, train_days: pd.Index, val_days: pd.Index) -> list[Any]:
-    """Dates at which history is cut for the look-ahead check."""
+def lookahead_cut_dates(days: pd.Index, fit_days: pd.Index, scored_days: pd.Index) -> list[Any]:
+    """Dates at which history is cut for the look-ahead check.
+
+    Two early ones, then the end of the window the model is fitted on (so
+    nothing from the window it is scored on reaches the fit) and the middle
+    of the window that is scored.
+    """
     cuts = [days[i] for i in LOOKAHEAD_EARLY_CUTS if i < len(days) - 1]
-    cuts += [train_days[len(train_days) // 2], train_days[-1], val_days[len(val_days) // 2]]
+    cuts += [fit_days[-1], scored_days[len(scored_days) // 2]]
     return sorted(set(cuts))
 
 
@@ -449,9 +481,45 @@ def smooth_scores(scores: pd.Series, halflife: float) -> pd.Series:
     return smoothed.reindex(scores.index).where(scores.notna())
 
 
-def run_job(job: dict[str, Any]) -> dict[str, Any]:
+def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Relabel tickers with opaque ids. Returns the panel and the way back.
+
+    Which ticker gets which id is a shuffle decided by ``seed``, which the
+    parent derives from a secret and the strategy source. The same file always
+    sees the same labels (so a run can be repeated), an edited file sees new
+    ones, and no file can know them in advance.
+    """
+    tickers = sorted(prices.index.get_level_values("ticker").unique())
+    order = np.random.default_rng(seed).permutation(len(tickers))
+    width = max(3, len(str(len(tickers))))
+    alias = {
+        ticker: f"id{position:0{width}d}" for ticker, position in zip(tickers, order, strict=True)
+    }
+    hidden = prices.rename(index=alias, level="ticker").sort_index()
+    return hidden, {hidden_id: ticker for ticker, hidden_id in alias.items()}
+
+
+@dataclass
+class Fitted:
+    """A model fitted on one window, with what is needed to describe the fit."""
+
+    estimator: Any  # None for the signal model, which is not fitted
+    x_all: pd.DataFrame  # every feature row of the window
+    x_used: pd.DataFrame  # the rows that had a label and at least one feature
+    outcome: pd.Series  # raw forward returns over the window
+
+
+def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
+    """Fit one configuration and store its scores for one window.
+
+    A training run is two of these, in two processes (see ``PHASES``). The
+    first is all the researcher ever hears about.
+    """
     out_dir = Path(job["out_dir"])
     splits = job["splits"]
+    phase = job.get("phase", "dev")
+    if phase not in PHASES:
+        raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
     model = job["model"]
     horizon = int(job["horizon"])
     target = job["target"]
@@ -460,7 +528,25 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     halflife = float(job.get("smooth_halflife") or 0)
     params = with_defaults(model, validate_params(model, job.get("params")))
 
-    prices = pd.read_parquet(job["prices_path"])
+    train_start, fit_end = pd.Timestamp(splits["train_start"]), pd.Timestamp(splits["fit_end"])
+    dev_start, train_end = pd.Timestamp(splits["dev_start"]), pd.Timestamp(splits["train_end"])
+    val_start, val_end = (
+        pd.Timestamp(splits["validation_start"]),
+        pd.Timestamp(splits["validation_end"]),
+    )
+
+    # From here on every ticker is an opaque id; the real names come back
+    # only when the scores are written, after the strategy code has finished.
+    prices, real_ticker = hide_tickers(pd.read_parquet(job["prices_path"]), ticker_seed)
+    if phase == "dev":
+        # Fitted on fit, scored on dev. Everything after dev is dropped before
+        # any strategy code runs: whatever this process reports, an error
+        # message included, cannot carry anything from the validation period.
+        fit_until, score_start, score_end = fit_end, dev_start, train_end
+        prices = prices[prices.index.get_level_values("date") <= train_end]
+    else:
+        # Fitted on all of train (fit and dev together), scored on validation.
+        fit_until, score_start, score_end = train_end, val_start, val_end
     source = Path(job["strategy_path"]).read_text(encoding="utf-8")
 
     # Import everything heavy before the guard goes on, so the libraries' own
@@ -495,107 +581,98 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
 
     dates = prices.index.get_level_values("date")
     days = dates.unique().sort_values()
-    train_start, train_end = pd.Timestamp(splits["train_start"]), pd.Timestamp(splits["train_end"])
-    val_start, val_end = (
-        pd.Timestamp(splits["validation_start"]),
-        pd.Timestamp(splits["validation_end"]),
-    )
-    train_days = days[(days >= train_start) & (days <= train_end)]
-    val_days = days[(days >= val_start) & (days <= val_end)]
-    if len(train_days) < 60 or len(val_days) < 20:
+    fit_days = days[(days >= train_start) & (days <= fit_until)]
+    scored_days = days[(days >= score_start) & (days <= score_end)]
+    if len(fit_days) < 60 or len(scored_days) < 20:
         raise RuntimeError(
-            f"not enough data: {len(train_days)} training days, {len(val_days)} validation days"
+            f"not enough data: {len(fit_days)} days to fit on, {len(scored_days)} {phase} days"
         )
 
-    cuts = lookahead_cut_dates(days, train_days, val_days)
+    cuts = lookahead_cut_dates(days, fit_days, scored_days)
     n_cuts = check_no_lookahead(build, prices, features, cuts)
-
-    train_mask = (dates >= train_start) & (dates <= train_end)
-
-    # Labels come from training-window prices only, so the last days of the
-    # window have no label and nothing from validation leaks into the fit.
-    train_prices = prices[train_mask]
-    fwd = forward_returns(train_prices, horizon)
-    label = wide_to_long(transform_target(fwd, target), train_prices.index, "label")
-    raw_outcome = wide_to_long(fwd, train_prices.index, "fwd")
-
-    x_train_all = features[train_mask]
-    usable = label.notna() & x_train_all.notna().any(axis=1)
-    x_train, y_train = x_train_all[usable], label[usable]
-
-    nan_frac = {name: round(float(x_train_all[name].isna().mean()), 4) for name in names}
-    result: dict[str, Any] = {
-        "features": names,
-        "n_features": len(names),
-        "feature_nan_frac_train": nan_frac,
-        "n_train_rows": len(x_train),
-        "n_train_days": int(x_train.index.get_level_values("date").nunique()),
-    }
 
     tree = model == "lightgbm"
     custom = model == "custom"
-    estimator = None
-    importance: dict[str, float] = {}
-    if model == "signal":
-        if params.get("weights"):
-            importance = {k: float(v) for k, v in params["weights"].items()}
-    else:
-        if len(x_train) < MIN_TRAIN_ROWS:
-            raise StrategyError(
-                f"only {len(x_train)} usable training rows (need {MIN_TRAIN_ROWS}); "
-                "the features are mostly missing in the training window"
-            )
-        if custom:
-            # Built from its own fresh namespace: it has never seen the prices.
-            builder = exec_strategy(code).get("build_model")
-            if not callable(builder):
-                raise StrategyError(
-                    "model 'custom' needs a function build_model(params) in the strategy file"
-                )
-            estimator = builder(dict(params))
-            if not (hasattr(estimator, "fit") and hasattr(estimator, "predict")):
-                raise StrategyError("build_model must return an object with fit and predict")
-        else:
-            estimator = make_estimator(model, params, n_jobs, seed)
-        fit_x = x_train if tree else xs_impute(x_train)
-        # Custom models get plain arrays: no dates or tickers to look things up by.
-        estimator.fit(fit_x.to_numpy() if custom else fit_x, y_train.to_numpy())
-        importance = feature_importance(estimator, names)
 
-    def scores_from(feature_rows: pd.DataFrame) -> pd.Series:
+    def new_estimator() -> Any:
+        if not custom:
+            return make_estimator(model, params, n_jobs, seed)
+        # Built from its own fresh namespace: it has never seen the prices.
+        builder = exec_strategy(code).get("build_model")
+        if not callable(builder):
+            raise StrategyError(
+                "model 'custom' needs a function build_model(params) in the strategy file"
+            )
+        estimator = builder(dict(params))
+        if not (hasattr(estimator, "fit") and hasattr(estimator, "predict")):
+            raise StrategyError("build_model must return an object with fit and predict")
+        return estimator
+
+    def model_input(rows: pd.DataFrame) -> Any:
+        x = rows if tree else xs_impute(rows)
+        # Custom models get plain arrays: no dates or tickers to look things up by.
+        return x.to_numpy() if custom else x
+
+    def fit_model() -> Fitted:
+        """Fit on train_start..fit_until, with labels from that window only.
+
+        The last days of the window have no label (their forward return would
+        need later prices), so nothing from the period that is scored next
+        leaks into the fit.
+        """
+        mask = (dates >= train_start) & (dates <= fit_until)
+        window_prices = prices[mask]
+        fwd = forward_returns(window_prices, horizon)
+        label = wide_to_long(transform_target(fwd, target), window_prices.index, "label")
+        outcome = wide_to_long(fwd, window_prices.index, "fwd")
+        x_all = features[mask]
+        usable = label.notna() & x_all.notna().any(axis=1)
+        x_used, y = x_all[usable], label[usable]
+        estimator = None
+        if model != "signal":
+            if len(x_used) < MIN_TRAIN_ROWS:
+                raise StrategyError(
+                    f"only {len(x_used)} usable training rows (need {MIN_TRAIN_ROWS}); "
+                    "the features are mostly missing in the training window"
+                )
+            estimator = new_estimator()
+            estimator.fit(model_input(x_used), y.to_numpy())
+        return Fitted(estimator, x_all, x_used, outcome)
+
+    def scores_from(estimator: Any, feature_rows: pd.DataFrame) -> pd.Series:
         """Scores for a block of feature rows, exactly as they will be stored."""
         if estimator is None:
             scores = signal_scores(feature_rows, params)
         else:
-            x = feature_rows if tree else xs_impute(feature_rows)
-            predicted = np.asarray(estimator.predict(x.to_numpy() if custom else x), dtype=float)
-            if predicted.ravel().shape[0] != len(x):
+            predicted = np.asarray(estimator.predict(model_input(feature_rows)), dtype=float)
+            if predicted.ravel().shape[0] != len(feature_rows):
                 raise StrategyError("predict must return one value per row")
             # No features that day for that ticker means no opinion, not a guess.
-            scores = pd.Series(predicted.ravel(), index=x.index, name="score").where(
+            scores = pd.Series(predicted.ravel(), index=feature_rows.index, name="score").where(
                 feature_rows.notna().any(axis=1)
             )
         scores = scores.replace([np.inf, -np.inf], np.nan)
         return smooth_scores(scores, halflife).rename("score")
 
-    def in_validation(frame: pd.DataFrame) -> pd.DataFrame:
+    def scored_rows(frame: pd.DataFrame) -> pd.DataFrame:
         frame_dates = frame.index.get_level_values("date")
-        return frame[(frame_dates >= val_start) & (frame_dates <= val_end)]
+        return frame[(frame_dates >= score_start) & (frame_dates <= score_end)]
+
+    fitted = fit_model()
+    scores = scores_from(fitted.estimator, scored_rows(features))
+    if scores.notna().sum() == 0:
+        raise StrategyError(f"the strategy produced no predictions in the {phase} window")
 
     def make_predictions(history: pd.DataFrame) -> pd.Series:
         """Features and scores from a price history: the unit the referee replays."""
         rebuilt = to_feature_frame(build(history.copy()), history.index)
-        return scores_from(in_validation(rebuilt))
-
-    val_scores = scores_from(in_validation(features))
-    if val_scores.notna().sum() == 0:
-        raise StrategyError("the strategy produced no predictions in the validation window")
+        return scores_from(fitted.estimator, scored_rows(rebuilt))
 
     # Second, independent check, on the finished predictions: the referee
-    # replays the whole pipeline on prices cut inside the validation window.
+    # replays the whole pipeline on prices cut inside the scored window.
     try:
         replay = referee_replay_check(
-            make_predictions, prices, start=val_start, end=val_end, n_cuts=2
+            make_predictions, prices, start=score_start, end=score_end, n_cuts=2
         )
     except ValueError as exc:
         raise StrategyError(
@@ -603,43 +680,66 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         ) from exc
     if not replay["ok"]:
         raise StrategyError(
-            "Look-ahead detected in the predictions: scores for past days change when later "
-            f"prices are hidden. {replay['violations'][:2]}. The features passed their own "
-            "check, so the cause is in the model or in how scores are produced: a predict "
-            "method must score each day using only that day's rows."
+            "Look-ahead detected in the finished predictions: scores for past days change "
+            f"when later prices are hidden. {replay['violations'][:2]}. The features passed "
+            "their own check, so the cause is in the model or in how scores are produced: "
+            "a predict method must score each day using only that day's rows."
         )
-    result["lookahead_check"] = (
-        f"passed (features at {n_cuts} cut dates, predictions at {len(replay['cuts'])})"
-    )
 
     if model == "signal":
-        train_scores = signal_scores(x_train_all, params)
+        fit_scores = signal_scores(fitted.x_all, params)
+        importance = {k: float(v) for k, v in (params.get("weights") or {}).items()}
     else:
-        fit_x = x_train if tree else xs_impute(x_train)
-        train_pred = np.asarray(
-            estimator.predict(fit_x.to_numpy() if custom else fit_x), dtype=float
+        fitted_values = np.asarray(
+            fitted.estimator.predict(model_input(fitted.x_used)), dtype=float
         ).ravel()
-        train_scores = pd.Series(train_pred, index=fit_x.index, name="score")
+        fit_scores = pd.Series(fitted_values, index=fitted.x_used.index, name="score")
+        importance = feature_importance(fitted.estimator, names)
+    train_ic, ic_days = daily_rank_ic(fit_scores, fitted.outcome)
 
-    train_ic, ic_days = daily_rank_ic(train_scores, raw_outcome)
-    result.update(
-        {
-            "train_ic": None if train_ic is None else round(train_ic, 5),
-            "train_ic_days": ic_days,
-            "importance": importance,
-            "n_pred_rows": int(val_scores.notna().sum()),
-            "pred_days": int(val_scores.dropna().index.get_level_values("date").nunique()),
-            "validation_days": len(val_days),
-            "pred_coverage": round(float(val_scores.notna().mean()), 4),
-            "fit_seconds": round(time.monotonic() - started, 2),
-            "params_used": params,
-        }
-    )
-
-    frame = val_scores.rename("score").reset_index()
-    frame.to_parquet(out_dir / "predictions.parquet", index=False)
+    result: dict[str, Any] = {
+        "phase": phase,
+        "features": names,
+        "n_features": len(names),
+        "feature_nan_frac_train": {
+            name: round(float(fitted.x_all[name].isna().mean()), 4) for name in names
+        },
+        "n_train_rows": len(fitted.x_used),
+        "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
+        "lookahead_check": (
+            f"passed (features at {n_cuts} cut dates, finished scores at {len(replay['cuts'])})"
+        ),
+        "train_ic": None if train_ic is None else round(train_ic, 5),
+        "train_ic_days": ic_days,
+        "importance": importance,
+        "n_pred_rows": int(scores.notna().sum()),
+        "pred_days": int(scores.dropna().index.get_level_values("date").nunique()),
+        f"{phase}_days": len(scored_days),
+        "pred_coverage": round(float(scores.notna().mean()), 4),
+        "fit_seconds": round(time.monotonic() - started, 2),
+        "params_used": params,
+    }
+    stored = scores.rename("score").reset_index()
+    stored["ticker"] = stored["ticker"].map(real_ticker)
+    stored = stored.sort_values(["date", "ticker"], ignore_index=True)
+    stored.to_parquet(out_dir / PREDICTION_FILES[phase], index=False)
     result["ok"] = True
     return result
+
+
+def read_ticker_seed() -> int:
+    """The relabelling seed, sent by the parent on standard input.
+
+    It does not travel in the job file, because that file sits in the run
+    directory, which strategy code can reach.
+    """
+    if sys.stdin is None or sys.stdin.isatty():
+        return 0
+    try:
+        value = json.loads(sys.stdin.read() or "{}").get("ticker_seed", 0)
+    except (json.JSONDecodeError, AttributeError, OSError):
+        return 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def main(argv: list[str]) -> int:
@@ -648,8 +748,9 @@ def main(argv: list[str]) -> int:
         return 2
     job = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
     out_dir = Path(job["out_dir"])
+    ticker_seed = read_ticker_seed()
     try:
-        result = run_job(job)
+        result = run_job(job, ticker_seed)
     except StrategyError as exc:
         result = {"ok": False, "error_type": "rejected", "error": str(exc)}
     except Exception as exc:

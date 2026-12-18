@@ -32,17 +32,18 @@ python -m baselines.run      # baseline scores on the validation split
 
 An LLM, run through the Claude Agent SDK, that does the research loop unattended: it writes a
 feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
-harness train it and score it with `evaluate` on the validation split, reads the result and
-decides what to try next. When the budget is used up, the harness writes a ranked report of every
-configuration tried.
+harness train it and score it with `evaluate` on the **dev** period (the last three years of
+train), reads the result and decides what to try next. When the budget is used up, the harness
+scores the best few configurations on validation, once each, and writes a report: that shortlist,
+how much of it luck could explain, and every configuration tried.
 
 ```bash
 pip install -e ".[dev,agent]"
 python -m data.download                    # once
 export ANTHROPIC_API_KEY=sk-ant-...
 
-python -m agent.run --goal "beat 12-1 momentum on validation" --budget 2
-python -m agent.run --goal "beat 12-1 momentum on validation" --budget 0.5 --demo   # simulated prices
+python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
+python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --demo   # simulated prices
 ```
 
 `--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
@@ -52,9 +53,14 @@ What the agent can and cannot do:
 
 - It has five research tools (describe the data, train, evaluate, read and write the research
   log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
-- It can only score on validation. The training process is handed prices that stop at the end of
-  validation, a guard hook refuses any call that names the test split or a test date, and the
-  agent refuses to start at all when `QUANT_UNSEAL_TEST` is set.
+- It can only score on dev, and never sees a validation result. A score it can see is a score it
+  can tune to, so validation is scored by the harness, for a shortlist chosen on dev, after the
+  agent has stopped. The training process is handed prices that stop at the end of validation, a
+  guard hook refuses any call that names another split or a test date, and the agent refuses to
+  start at all when `QUANT_UNSEAL_TEST` is set.
+- Its code cannot use what the LLM remembers about the market. Strategy code sees tickers as
+  shuffled ids (`id017`), not names, and code that names a calendar date or reads the year is
+  rejected. See "LLM hindsight" under the limits below for what this does not cover.
 - Every run is replayed on truncated history, with the agent's own check and with
   `referee.lookahead.check_no_lookahead`, before it can be scored.
 - Numbers in the report come from the harness's log, never from what the LLM writes.
@@ -69,6 +75,7 @@ from referee.evaluate import evaluate, get_split_dates
 
 prices = load_prices()  # (date, ticker) rows; open, high, low, close, volume
 get_split_dates()  # {'train': ('2010-01-01', '2019-11-26'),
+#  'fit': ('2010-01-01', '2016-11-26'), 'dev': ('2017-01-01', '2019-11-26'),
 #  'validation': ('2020-01-01', '2023-11-26')}
 
 # One score per ticker per day, higher = more attractive. Here: 5-day reversal.
@@ -88,7 +95,9 @@ else:
 All prices are adjusted for splits and dividends. With `end=None` it stops at the last day before
 the test period.
 
-`evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None)` returns a dict:
+`evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None)` returns a dict.
+`split` is `"train"`, `"validation"` or `"test"` (sealed), or one of the two parts of train,
+`"fit"` and `"dev"`:
 
 | key | meaning |
 | --- | --- |
@@ -140,11 +149,17 @@ standard definitions, and the tests check them against quantstats and scipy.
 
 ```
 train        2010-01-01 .. 2019-11-26
-validation   2020-01-01 .. 2023-11-26
-test         2024-01-01 .. latest      (sealed)
+  fit        2010-01-01 .. 2016-11-26      what a model is fitted on while ideas are compared
+  dev        2017-01-01 .. 2019-11-26      where ideas are compared, as often as you like
+validation   2020-01-01 .. 2023-11-26      for a few finished candidates, as few times as possible
+test         2024-01-01 .. latest          (sealed)
 ```
 
-Each split ends 35 calendar days before the next one starts. Those days belong to no split.
+Train is cut in two because a score you look at while choosing is a score you tune to. Compare
+ideas on dev. Keep validation for the few candidates that came out on top, refitted on all of
+train. The research agent is held to this: it only ever sees dev.
+
+Each window ends 35 calendar days before the next one starts. Those days belong to no window.
 The reason: a model trained to predict "the return over the next N days" has labels that reach N
 days forward. Without a gap, the labels of the last training days would be computed from
 validation prices. 35 calendar days always contain at least 21 trading days, so labels up to 21
@@ -238,7 +253,8 @@ committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
 ## Baselines
 
 `python -m baselines.run` scores three reference strategies on the validation split
-(`--split train` for the training split, `--cost-bps` to change costs, `--json` for raw output).
+(`--split dev`, `fit` or `train` for the other windows, `--cost-bps` to change costs, `--json`
+for raw output).
 
 | baseline | what it is | mode |
 | --- | --- | --- |
@@ -255,8 +271,19 @@ A research result is interesting only if it beats these on the same split.
   the baselines on the same universe, and do not read absolute returns as realistic.
 - **Validation is not a free lunch.** Every look at the validation score leaks a little of it into
   your choices. After many experiments the best validation Sharpe is inflated (see Bailey and
-  López de Prado's deflated Sharpe ratio). The evaluation log counts the looks so this can be
-  corrected for later. The test period exists because of this.
+  López de Prado's deflated Sharpe ratio). A Sharpe ratio measured on four years has a standard
+  error of about 0.5, and the best of twenty strategies with no edge at all sits about 0.9 above
+  the typical one. The agent therefore iterates on dev and its report says how many looks
+  validation has had and what luck alone would give. If you use `evaluate` by hand, the
+  evaluation log counts your looks. The test period exists because of this.
+- **LLM hindsight.** The model that writes the strategies has read about these years. It knows
+  which companies did well and when the crashes came, for validation and for the sealed test
+  period alike. Hiding ticker names and refusing fixed dates stops the obvious routes (a table of
+  remembered winners, a rule tied to a date). It is not watertight. The LLM can still prefer ideas
+  it has read worked in this period, and code written to get around the check could recognise a
+  stock from its price history or work out the date by counting days from the start of the data.
+  Only data from after the model's training cutoff is free of this. Until a result has held up on
+  such data, treat it as a hypothesis.
 - **Costs are simple.** A flat cost per dollar traded. No market impact, no borrow fees on shorts,
   no interest on cash, zero risk-free rate.
 - **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.
@@ -267,5 +294,7 @@ A research result is interesting only if it beats these on the same split.
   [Purged cross-validation](https://en.wikipedia.org/wiki/Purged_cross-validation).
 - D. Bailey and M. López de Prado,
   [The Deflated Sharpe Ratio](https://papers.ssrn.com/abstract=2460551) (2014).
+- A. Lo, "The Statistics of Sharpe Ratios", *Financial Analysts Journal* (2002), for the standard
+  error of a Sharpe ratio.
 - [alphalens](https://github.com/quantopian/alphalens) for the rank IC convention, and
   [quantstats](https://github.com/ranaroussi/quantstats) for the performance statistics.

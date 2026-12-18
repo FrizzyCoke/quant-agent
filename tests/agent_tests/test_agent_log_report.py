@@ -8,42 +8,7 @@ from agent.report import build_report, write_report
 from agent.research_log import ResearchLog, fingerprint, on_data, ranked, summarize
 from agent.run import main
 from agent.session import Session
-from agent_tests.helpers import make_config
-
-
-def add_run(log, run_id, sharpe=None, *, status="trained", data_tag="d1", valid=True, **extra):
-    log.append(
-        "run",
-        run_id=run_id,
-        status=status,
-        strategy_file=f"strategies/{run_id}.py",
-        fingerprint=run_id,
-        data_tag=data_tag,
-        model="ridge",
-        params={"alpha": 1.0},
-        target="xs_demean",
-        horizon=21,
-        smooth_halflife=0.0,
-        hypothesis=f"idea | {run_id}",
-        baseline=extra.pop("baseline", False),
-        error=extra.pop("error", None),
-        train={"train_ic": 0.03, "features": ["a", "b"]},
-    )
-    if sharpe is not None:
-        log.append(
-            "eval",
-            run_id=run_id,
-            metrics={
-                "sharpe": sharpe,
-                "ic": 0.01,
-                "cagr": 0.02,
-                "max_drawdown": -0.1,
-                "turnover": 12.0,
-                "valid": valid,
-                "flags": [] if valid else ["suspected look-ahead"],
-                **extra,
-            },
-        )
+from agent_tests.helpers import add_run, make_config
 
 
 @pytest.fixture
@@ -62,6 +27,7 @@ def test_log_round_trip_and_ranking(log):
     runs = log.runs()
     assert list(runs) == [f"r00{i}" for i in range(1, 8)]
     assert runs["r002"].evaluated and not runs["r003"].evaluated
+    assert not runs["r002"].validated and runs["r002"].metric("sharpe", "validation") is None
     assert runs["r005"].evaluated and not runs["r005"].valid
     assert runs["r006"].metric("sharpe") is None
 
@@ -81,6 +47,24 @@ def test_log_round_trip_and_ranking(log):
         "Look-ahead detected" in text and "more" not in text.split("Failed runs")[1].split("\n")[1]
     )
     assert "1 older runs used a different dataset" in text
+
+
+def test_dev_and_validation_results_are_kept_apart(log):
+    add_run(log, "r001", 0.9, validation=0.2)
+    add_run(log, "r002", 0.5)
+    # A log line from before the dev period existed: no split, and it was validation.
+    log.append("eval", run_id="r002", metrics={"sharpe": 1.7, "valid": True})
+    runs = log.runs()
+    assert runs["r001"].metric("sharpe") == 0.9
+    assert runs["r001"].metric("sharpe", "validation") == 0.2
+    assert runs["r001"].validated and runs["r001"].validation_valid
+    assert runs["r002"].metric("sharpe") == 0.5
+    assert runs["r002"].metric("sharpe", "validation") == 1.7
+    # Ranking, and everything the LLM reads, goes by dev alone.
+    assert [r.run_id for r in ranked(runs, "sharpe")] == ["r001", "r002"]
+    text = summarize(log, "sharpe")
+    assert "Ranked by dev sharpe" in text
+    assert "0.200" not in text and "1.700" not in text and "validation" not in text.lower()
 
 
 def test_log_survives_a_torn_line(log):
@@ -129,26 +113,50 @@ def make_session(tmp_path, **overrides):
     return session
 
 
+def section(report: str, title: str) -> str:
+    """The text of one '## ' section of the report."""
+    return report.split(f"## {title}")[1].split("\n## ")[0]
+
+
+def rows(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith("| ")]
+
+
 def test_report_contents(tmp_path):
     session = make_session(tmp_path)
     log = session.log
-    add_run(log, "r001", 0.3, baseline=True)
-    add_run(log, "r002", 0.9)
+    add_run(log, "r001", 0.3, validation=0.5, baseline=True)
+    add_run(log, "r002", 0.9, validation=0.7)
     add_run(log, "r003", None, status="failed", error="Look-ahead detected: ['x']")
     add_run(log, "r004", 7.0, valid=False)
     add_run(log, "r005", 9.0, data_tag="other")
+    add_run(log, "r006", 0.6)  # scored on dev, never shortlisted
     log.append("note", text="momentum | works\nsecond line", run_id="r002", verdict="supported")
     log.append("blocked", tool="Read", reason="Access outside the sandbox is blocked: /etc/passwd")
     session.budget.use_run()
     session.budget.record_reported_cost(0.1234)
 
     report = build_report(session, {"stop_reason": "the agent finished", "final_text": "All done."})
-    table = [line for line in report.splitlines() if line.startswith("| ")]
-    assert table[1].startswith("| 1 | r002 |") and "+0.600" in table[1]
-    assert table[2].startswith("| 2 | r001 |") and "baseline" in table[2]
-    assert len(table) == 3  # header + two ranked rows only
-    assert "idea \\| r002" in table[1]  # pipes cannot break the table
-    assert "Best: **r002** with sharpe 0.900, against 0.300" in report
+
+    # The shortlist: runs with a validation result, in dev order, then the baseline.
+    shortlist = section(report, "Shortlist on validation")
+    table = rows(shortlist)
+    assert len(table) == 3  # header, r002, baseline
+    assert table[1].startswith("| 1 | r002 |") and "| 0.900 | 0.700 |" in table[1]
+    assert table[1].rstrip().endswith("| +0.200 |")
+    assert table[2].startswith("| 3 | r001 (baseline) |") and "| 0.300 | 0.500 |" in table[2]
+    assert "The pick is **r002**" in shortlist and "0.700, against 0.500" in shortlist
+    assert "r006" not in shortlist
+
+    # Everything, ranked on dev.
+    dev_table = rows(section(report, "All configurations, ranked on dev by sharpe"))
+    assert dev_table[1].startswith("| 1 | r002 |") and "+0.600" in dev_table[1]
+    assert dev_table[2].startswith("| 2 | r006 |")
+    assert dev_table[3].startswith("| 3 | r001 |") and "baseline" in dev_table[3]
+    assert len(dev_table) == 4  # header + three ranked rows only
+    assert "idea \\| r002" in dev_table[1]  # pipes cannot break the table
+    assert "Best on dev: **r002** with sharpe 0.900, against 0.300" in report
+
     assert "## Flagged invalid by the referee" in report and "- r004" in report
     assert "## Failed or rejected runs" in report and "Look-ahead detected" in report
     assert "The guard refused 1 tool call(s)" in report
@@ -158,7 +166,99 @@ def test_report_contents(tmp_path):
     assert "1 run(s) in the log used a different dataset" in report
     assert "r005" not in report
     assert "Demo run on synthetic prices" in report
-    assert "2 configuration(s) were scored" in report
+    details = section(report, "Run details")
+    assert "- Dev: " in details and "- Validation: " in details
+
+
+def test_report_says_how_much_luck_could_explain(tmp_path):
+    session = make_session(tmp_path)
+    add_run(session.log, "r001", 0.3, validation=0.5, baseline=True)
+    for number, dev in enumerate([0.9, 0.8, 0.7, 0.6, 0.5], start=2):
+        add_run(session.log, f"r00{number}", dev, validation=0.4 if number <= 3 else None)
+    trust = section(build_report(session), "How much to trust this")
+
+    # Validation: 2 looks on 1000 days. SE = sqrt(252 / 1000) = 0.50; best of 2 = 0.56 SE.
+    assert "2 configuration(s) have been scored there" in trust
+    assert "(1000 trading days) has a standard error of about 0.50" in trust
+    assert "luck alone lifts the best of 2 by about 0.28" in trust
+    # Dev: 5 tries on 750 days. SE = sqrt(252 / 750) = 0.58; best of 5 = 1.16 SE.
+    assert "5 configuration(s) were scored there" in trust
+    assert "(750 trading days) a Sharpe has a standard error of about 0.58" in trust
+    assert "about 0.67 above the typical one" in trust
+    assert "Hindsight" in trust and "has not been touched" in trust
+
+
+def test_report_when_nothing_reached_validation(tmp_path):
+    session = make_session(tmp_path)
+    add_run(session.log, "r001", 0.3, baseline=True)
+    add_run(session.log, "r002", 0.1)
+    report = build_report(session)
+    assert "Nothing was scored on validation: no configuration beat the baseline on dev." in report
+    assert "Validation: nothing has been scored there yet." in report
+    assert "Nothing tried so far beats the 12-1 momentum baseline on dev." in report
+
+    off = make_session(tmp_path / "off", shortlist=0)
+    add_run(off.log, "r001", 0.3)
+    assert "switched off (`--shortlist 0`)" in build_report(off)
+
+
+def test_report_shows_a_run_the_referee_flagged_on_validation(tmp_path):
+    session = make_session(tmp_path)
+    add_run(session.log, "r001", 0.3, validation=0.5, baseline=True)
+    add_run(session.log, "r002", 0.9)
+    session.log.append(
+        "eval",
+        run_id="r002",
+        split="validation",
+        metrics={"sharpe": 9.0, "valid": False, "flags": ["too good | to be true"]},
+    )
+    shortlist = section(build_report(session), "Shortlist on validation")
+    assert "flagged invalid" in shortlist and "too good \\| to be true" in shortlist
+    assert "9.000" not in shortlist
+    assert "was flagged invalid by the referee on validation" in shortlist
+
+
+def test_report_says_when_the_dev_leader_has_no_validation_result(tmp_path):
+    session = make_session(tmp_path)
+    add_run(session.log, "r001", 0.3, validation=0.5, baseline=True)
+    add_run(session.log, "r002", 0.9, validation=0.7)
+    add_run(session.log, "r003", 1.2)  # found later, by a session that did not end normally
+    add_run(session.log, "r004", 1.5, refit_error="ValueError: boom | bang")
+    add_run(session.log, "r005", 0.6)  # behind the pick: not worth a line
+    shortlist = section(build_report(session), "Shortlist on validation")
+    assert "The pick is" not in shortlist
+    assert "Of the configurations scored on validation, **r002** is the best on dev." in shortlist
+    assert (
+        "- r003: it has not been scored yet (`python -m agent.run --score-shortlist`" in shortlist
+    )
+    assert "- r004: its refit on all of train failed (ValueError: boom \\| bang)." in shortlist
+    assert "r005" not in shortlist
+    details = build_report(session).split("### r004")[1].split("###")[0]
+    assert "Refit on all of train (for validation) failed" in details
+
+
+def test_report_explains_why_nothing_reached_validation(tmp_path):
+    # No baseline result, although the baseline is switched on.
+    missing = make_session(tmp_path / "missing")
+    add_run(missing.log, "r001", 0.9)
+    text = section(build_report(missing), "Shortlist on validation")
+    assert "Nothing was scored on validation: the baseline has no valid dev result" in text
+
+    # Runs that qualify, not scored yet.
+    waiting = make_session(tmp_path / "waiting")
+    add_run(waiting.log, "r001", 0.3, baseline=True)
+    add_run(waiting.log, "r002", 0.9)
+    add_run(waiting.log, "r003", 0.8, refit_error="timed out")
+    text = section(build_report(waiting), "Shortlist on validation")
+    assert "No configuration has been scored on validation yet." in text
+    assert "- r002: it has not been scored yet" in text
+    assert "- r003: its refit on all of train failed (timed out)." in text
+
+    # Nothing with a dev result at all.
+    empty = make_session(tmp_path / "empty")
+    add_run(empty.log, "r001", None)
+    text = section(build_report(empty), "Shortlist on validation")
+    assert "Nothing was scored on validation: no configuration has a valid dev result." in text
 
 
 def test_report_with_nothing_run(tmp_path):
@@ -174,7 +274,7 @@ def test_report_ranks_by_the_chosen_metric(tmp_path):
     add_run(session.log, "r001", 0.9, ic=0.01)
     add_run(session.log, "r002", 0.1, ic=0.05)
     report = build_report(session)
-    assert "by ic" in report
+    assert "ranked on dev by ic" in report
     assert report.index("| 1 | r002 |") < report.index("| 2 | r001 |")
 
 
