@@ -3,7 +3,8 @@
 No API key and no network: the binary bundled with claude-agent-sdk is pointed
 at a local server that replays a script. This is what shows that the hooks,
 the tool list and the budget cap hold in the real agent loop, not just in
-unit tests. Set AGENT_SKIP_E2E=1 to skip (each session takes 10 to 30 seconds).
+unit tests, for the researcher and for the auditor that follows it. Set
+AGENT_SKIP_E2E=1 to skip (each session takes 10 to 30 seconds).
 """
 
 import json
@@ -135,7 +136,55 @@ def test_full_session_with_guards(tmp_path):
     assert len(summary["validation_sharpes"]) == 2
     assert not any(number in seen for number in summary["validation_sharpes"])
 
+    # --- the auditor: a second session, started by the harness afterwards ---
+    audit = summary["audit"]
+    offered = [t for t in audit["tools_offered"] if t != "DeferredToolPlaceholder"]
+    assert offered == ["mcp__audit__submit_verdict"]  # one tool, nothing else
+    assert audit["model"] == "claude-opus-5-5"
+
+    # What it was sent, system prompt and every message: the code and the
+    # referee's results, validation included, and none of the researcher's words.
+    sent = audit["seen"]
+    assert "close.shift(skip) / close.shift(look) - 1" in sent
+    assert all(number in sent for number in summary["validation_sharpes"])
+    for words in (
+        "steadier than over one",  # the hypothesis
+        "beat the baseline on dev",  # the note
+        "one idea tried",  # the closing summary
+        "checked by hand",  # the comment and the docstring in the strategy file
+        "idea.py",  # the name it gave the file
+    ):
+        assert words not in sent
+
+    told = [r[0] if r else None for r in audit["tool_results"]]
+    assert told[0] is None and told[1] is None  # it stopped without a verdict and was sent back
+    assert told[2]["is_error"] and "Read" in told[2]["text"]  # no file tools
+    assert told[3]["is_error"] and "snooping" in told[3]["text"]  # half a verdict is refused
+    assert told[4]["text"].startswith("Verdict recorded") and not told[4]["is_error"]
+    assert told[5]["is_error"] and "already recorded" in told[5]["text"]  # and cannot be changed
+    assert audit["n_requests"] == 6
+
+    assert list(audit["records"]) == ["r002"]  # the baseline is not audited
+    recorded = audit["records"]["r002"]
+    assert recorded["status"] == "done" and recorded["tries"] == 1
+    assert {name: c["result"] for name, c in recorded["checks"].items()} == {
+        "leakage": "ok",
+        "snooping": "concern",
+        "bugs": "ok",
+    }
+    assert audit["case_files"] == ["audits/r002/case.md", "audits/r002/code.py"]
+    done = summary["outcome"]["audit"]
+    assert done["audited"] == ["r002"] and done["errors"] == {}
+    # Six responses of 1000 tokens in and 200 out, at Opus 5.5 prices.
+    assert done["spent_usd"] == pytest.approx(6 * (1000 * 4 + 200 * 20) / 1e6, rel=0.02)
+    # It added no look at validation, and the researcher was shown none of it.
+    assert len(summary["evals"]) == 4
+    assert "One of five lookbacks" not in seen and "caution" not in seen
+
     report = summary["report"]
+    assert "## Independent audit" in report
+    assert "| r002 | **caution** | ok | concern | ok |" in report
+    assert "- Snooping, concern: One of five lookbacks was picked after seeing dev." in report
     assert "## Shortlist on validation" in report and "The pick is **r002**" in report
     assert "## How much to trust this" in report
     assert "| 1 | r002 |" in report and "| 2 | r001 |" in report
@@ -153,3 +202,5 @@ def test_dollar_budget_stops_the_session(tmp_path):
     assert 1.0 <= summary["reported_usd"] < 1.0 + 0.16
     assert summary["n_requests"] <= 8
     assert "the dollar budget was reached" in summary["report"]
+    # Nothing was shortlisted, so the auditor was never started.
+    assert summary["audit"]["n_requests"] == 0 and summary["outcome"]["audit"]["targets"] == []

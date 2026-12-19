@@ -1,8 +1,9 @@
-"""The final report: the shortlist on validation, then everything tried, ranked on dev.
+"""The final report: the shortlist on validation, the audit, then everything tried.
 
 Built from the research log, which the harness writes. The LLM's own notes
-appear in their own section and are labelled as such. The report also says
-how much of each headline number luck alone could account for.
+appear in their own section and are labelled as such, and so does what the
+auditor wrote. The report also says how much of each headline number luck
+alone could account for.
 """
 
 from __future__ import annotations
@@ -10,6 +11,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from .audit import (
+    CHECK_TITLES,
+    CHECKS,
+    VERDICT_RULE,
+    check_result,
+    noise_check,
+    overall_verdict,
+)
 from .noise import luck_allowance, sharpe_standard_error
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .session import Session
@@ -167,6 +176,106 @@ def _validation_section(
     return lines
 
 
+def _not_audited_reason(record: RunRecord, errors: dict[str, str]) -> str:
+    """Why a shortlisted run has no review."""
+    error = errors.get(record.run_id) or (record.audit or {}).get("error")
+    if error:
+        return f"the review did not finish: {_cell(error, 300)}"
+    return "it has not been reviewed yet (`python -m agent.run --audit-shortlist` does that)"
+
+
+def _audit_section(
+    order: list[RunRecord],
+    baseline: RunRecord | None,
+    audit_on: bool,
+    audit_outcome: dict[str, Any],
+) -> list[str]:
+    """One verdict per shortlisted configuration, with the auditor's reasons.
+
+    The verdict word is worked out here from the auditor's three checks and
+    the harness's noise check, by ``agent.audit.overall_verdict``.
+    """
+    lines = ["## Independent audit", ""]
+    picks = [r for r in order if r.validated and not r.baseline]
+    if not picks:
+        lines += ["Nothing was audited: no configuration has been scored on validation.", ""]
+        return lines
+    errors = dict(audit_outcome.get("errors") or {})
+    if errors.get("audit"):
+        lines += [f"The audit could not be run: {_cell(errors['audit'], 300)}", ""]
+    reviewed = [r for r in picks if r.audited]
+    if not reviewed and not audit_on and not errors:
+        lines += [
+            "The audit is switched off (`--no-audit`). `python -m agent.run --audit-shortlist` "
+            "reviews the shortlist without running the researcher.",
+            "",
+        ]
+        return lines
+
+    models = sorted({str(r.audit.get("model")) for r in reviewed if r.audit.get("model")})
+    lines += [
+        "Each shortlisted configuration was reviewed by a second model"
+        + (f" ({', '.join(models)})" if models else "")
+        + " that works apart from the researcher. It was given the code as run with the "
+        "comments removed, the settings, the harness's training figures, the referee's "
+        "results and a record of the search. It was not given the researcher's hypotheses, "
+        "notes or summary, and it had no access to prices or to the referee. What it was "
+        "shown is kept in `state/audits/<run>/case.md`.",
+        "",
+        "| Run | Verdict | " + " | ".join(CHECK_TITLES[n] for n in CHECKS) + " | Noise |",
+        "|---|---|" + "---|" * len(CHECKS) + "---|",
+    ]
+    tries = sum(1 for r in order if not r.baseline)
+    verdicts: dict[str, str] = {}
+    noises = {}
+    for record in picks:
+        noise = noises[record.run_id] = noise_check(record, baseline)
+        verdict = verdicts[record.run_id] = overall_verdict(record, noise)
+        cells = " | ".join(check_result(record, name) or "n/a" for name in CHECKS)
+        lines.append(f"| {record.run_id} | **{verdict}** | {cells} | {noise.label} |")
+    lines += [
+        "",
+        f"How the verdict is formed: {VERDICT_RULE}. Leakage, snooping and bugs are the "
+        "auditor's reading of the code and the results: an LLM's judgement, not a proof, "
+        "and a pass means it found nothing, not that nothing is there. The noise column is "
+        "arithmetic done by the harness (see the next section for the yardstick).",
+        "",
+    ]
+    pick = picks[0]
+    if verdicts[pick.run_id] == "reject":
+        lines += [
+            f"**The pick, {pick.run_id}, was rejected by the audit. Read the findings below "
+            "before using it.**",
+            "",
+        ]
+    for record in picks:
+        lines += [f"### Audit of {record.run_id}: {verdicts[record.run_id]}", ""]
+        if record.validated and not record.validation_valid:
+            flags = (record.validation or {}).get("flags") or []
+            lines.append(f"- The referee flagged its validation result: {_cell(flags, 300)}")
+        if record.audited:
+            checks = record.audit.get("checks") or {}
+            for name in CHECKS:
+                entry = checks.get(name) or {}
+                lines.append(
+                    f"- {CHECK_TITLES[name]}, {check_result(record, name)}: "
+                    f"{_cell(entry.get('why'), 900)}"
+                )
+            lines.append(f"- Auditor's summary: {_cell(record.audit.get('summary'), 900)}")
+            seen = record.audit.get("tries")
+            if isinstance(seen, int) and tries > seen:
+                lines.append(
+                    f"- This review was written when {seen} configuration(s) had been tried "
+                    f"on dev. {tries} have been now, and it does not take the later ones "
+                    "into account."
+                )
+        else:
+            lines.append(f"- Not audited: {_not_audited_reason(record, errors)}.")
+        lines.append(f"- Noise (harness): {noises[record.run_id].text}.")
+        lines.append("")
+    return lines
+
+
 def _trust_section(
     order: list[RunRecord], baseline: RunRecord | None, test_start: str
 ) -> list[str]:
@@ -260,6 +369,14 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             f"- Spend this session: about ${budget.estimated_usd:.4f} of ${cfg.budget_usd:.2f} "
             "(estimated from token usage)"
         )
+    audit_outcome = outcome.get("audit") or {}
+    if audit_outcome.get("audited") or audit_outcome.get("spent_usd"):
+        lines.append(
+            f"- Audit this session: {len(audit_outcome.get('audited') or [])} configuration(s) "
+            f"reviewed by {audit_outcome.get('model') or cfg.audit_model}, about "
+            f"${float(audit_outcome.get('spent_usd') or 0.0):.4f} of "
+            f"${cfg.audit_budget_usd:.2f}"
+        )
     if outcome.get("stop_reason"):
         lines.append(f"- Session ended: {outcome['stop_reason']}")
     lines.append("")
@@ -268,6 +385,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     lines += _validation_section(order, baseline, metric, cfg.shortlist, qualified, none_qualified)
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
+    lines += _audit_section(order, baseline, cfg.audit, audit_outcome)
     lines += _trust_section(order, baseline, splits.test_start)
 
     lines += [f"## All configurations, ranked on dev by {metric}", ""]
@@ -346,7 +464,10 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append(f"The guard refused {len(blocked)} tool call(s):")
         lines.append("")
         for event in blocked[:30]:
-            lines.append(f"- `{_cell(event.get('tool'), 60)}`: {_cell(event.get('reason'), 240)}")
+            who = "the auditor, " if event.get("agent") == "auditor" else ""
+            lines.append(
+                f"- {who}`{_cell(event.get('tool'), 60)}`: {_cell(event.get('reason'), 240)}"
+            )
         if len(blocked) > 30:
             lines.append(f"- (and {len(blocked) - 30} more in the log)")
     else:

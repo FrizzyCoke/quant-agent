@@ -4,7 +4,8 @@ An LLM that does quant research on its own. It proposes a feature set and a
 small model, the harness trains it and scores it on the dev period, the LLM
 reads the result and decides what to try next. It keeps going until a budget
 runs out. Then the harness scores the best few configurations on validation,
-which the LLM never sees, and writes a report of everything that was tried.
+which the LLM never sees, has a second, independent model audit them, and
+writes a report of everything that was tried.
 
 The LLM is the outer loop only. Python does all the maths, and every number in
 the report is recorded by the harness, never typed by the LLM.
@@ -35,7 +36,8 @@ python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --max-r
 The exit code is 0 when the session ran, including when it stopped at a budget
 or turn limit, 1 when it could not run (bad key, API failure), and 2 for a
 setup problem such as a missing price cache. The report is written in every
-case.
+case. An audit that fails after a good session does not change the exit code;
+the report says which configurations were not reviewed.
 
 The agent does not start if `QUANT_UNSEAL_TEST` is set. It has no business
 running with the test period open.
@@ -48,6 +50,7 @@ While it runs it prints each tool call and the budget left. At the end you get:
 | `agent_workspace/sandbox/strategies/` | Strategy files the agent wrote. |
 | `agent_workspace/state/research_log.jsonl` | Every run, score, note and blocked call. Kept across sessions. |
 | `agent_workspace/state/runs/r007/` | Per run: the exact code as run, the job, the dev and validation scores, result. |
+| `agent_workspace/state/audits/r007/` | Per audited run: `case.md`, exactly what the auditor was shown, and `code.py`, the code in it. |
 
 Run it again with the same `--workdir` and the agent reads the log first, so it
 builds on earlier sessions instead of repeating them.
@@ -75,6 +78,10 @@ the shortlist, so start a fresh `--workdir` or expect the agent to begin again.
 | `--no-baseline` | off | Skip the 12-1 momentum baseline. |
 | `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
+| `--no-audit` | off | Skip the audit of the shortlist when the session ends. |
+| `--audit-model` | `claude-opus-5-5` | The auditor. A stronger model than the researcher's, and a different one, on purpose: it reads a few short case files, so it costs little, and it is less likely to share the researcher's blind spots. |
+| `--audit-budget` | `1` | Hard cap on the auditor's spend, in US dollars. Separate from `--budget`. |
+| `--audit-shortlist` | off | Have the auditor review the configurations already scored on validation, rebuild the report and exit, without running the agent. Combine with `--score-shortlist` to do both after a session that was cut short. Exits 1 if a review could not be completed. |
 | `--demo` | off | Simulated prices instead of the downloaded cache. Real loader, real referee. |
 
 ## How it works
@@ -95,6 +102,12 @@ python -m agent.run
   |
   |-- scores the shortlist (best on dev, default 3) and the baseline on
   |   validation, once each; the agent is no longer running and never sees it
+  |
+  |-- starts the auditor, a fresh session on another model, once per
+  |   shortlisted configuration
+  |     - given: the code as run without comments, settings, results
+  |     - not given: the researcher's hypotheses, notes or summary
+  |     - one tool: the one that records its verdict
   |
   `-- writes report.md from the research log
 ```
@@ -134,6 +147,80 @@ result, nothing is scored and validation stays unused. (With `--no-baseline`
 there is no bar, and the best on dev are taken.) A session that failed (bad
 key, API error) or was interrupted with Ctrl-C scores nothing either;
 `--score-shortlist` does it afterwards if you want it.
+
+### The auditor
+
+The researcher grades its own ideas as it goes, and a model that has argued
+itself into an idea is a poor judge of it. So each shortlisted configuration
+is reviewed once more by a model that starts from nothing.
+
+What it is given, per configuration (the case file, kept in
+`state/audits/<run>/case.md`):
+
+- the strategy code as the run executed it, minus the text in it that does
+  nothing: comments, docstrings, bare strings and f-strings are removed and
+  the words inside type annotations are blanked. Lines are numbered;
+- the model and its settings, and the harness's own training figures (rows,
+  missing values, in-sample IC, importances, the look-ahead replays);
+- the referee's results on dev and on validation, for the run and for the
+  baseline;
+- the noise yardsticks, worked out by the harness;
+- a record of the search: how many configurations were tried, which other
+  runs are the same bet (dev scores ranking the tickers almost identically)
+  or the same code under other settings (comments aside), and a table of
+  every run with the settings the researcher chose and its dev Sharpe.
+
+What it is not given: the hypothesis the researcher attached to the run, its
+notes, its closing summary, the name it gave the strategy file, error text
+from its failed runs, and the comments in its code. Comments are where a
+model explains itself, and the easiest place to put words aimed at a reviewer,
+so they are stripped before the code is shown.
+
+It answers three questions, each with `ok`, `concern` or `fail` and a reason
+that points at lines and figures:
+
+| Check | The question |
+|---|---|
+| Leakage | Does any score depend on information from after the day it is dated, or on knowledge of what happened in the periods it is scored on? This covers look-ahead the replay checks cannot see and hindsight: anchoring on a position in history by counting rows, recognising a stock from its data. |
+| Snooping | Is the result better explained by the search than by an edge? Many near-identical runs, constants with no natural value, a dev lead smaller than what luck gives that many tries, a result that fades from dev to validation. |
+| Bugs | Does the code do what it appears to, or does the result rest on a mistake? An operation that mixes tickers, a feature that is not what its name says, a column that is constant or empty. |
+
+A fourth check is not the auditor's: whether the lead over the baseline on
+validation is larger than the noise band (the standard error of a Sharpe
+ratio on that window, about 0.5 on four years). That is arithmetic, so the
+harness does it. If the baseline has no valid validation result the lead is
+reported as not measurable, which counts against the run. Only a workspace
+with no baseline at all (`--no-baseline`) holds the result against zero.
+
+The report then gives one verdict per configuration, by a fixed rule:
+
+- **reject** if one of the auditor's checks failed, or the referee flagged
+  the validation result;
+- **caution** if a check raised a concern, or the lead over the baseline is
+  not clear of the noise band;
+- **pass** otherwise.
+
+Expect `caution` most of the time. On four years of validation almost no lead
+over the baseline clears the band, and the verdict says so.
+
+The auditor is a separate session started by the harness, not a sub-agent the
+researcher can call. A sub-agent's answer returns into the caller's context,
+and this verdict is written with the validation results in view, which the
+researcher must never see. The researcher would also be the one writing its
+brief. Reviews go to the research log as `audit` events and into the report;
+the researcher's view of the log (`read_research_log`, and the summary a new
+session starts with) leaves them out.
+
+It is advisory. A verdict does not change which configurations are
+shortlisted or scored, and the pick is still the best on dev; if the pick is
+rejected, the report says so in bold. A configuration is reviewed once: the
+review is kept in the log and not repeated in later sessions, and the report
+notes when later sessions have added tries the review did not see. A review
+that failed (API error, no verdict) is tried again the next time.
+
+Its limits are the limits of a model reading code. It does not run anything,
+so it cannot test a suspicion, and a `pass` means it found nothing, not that
+nothing is there. It has also read about these years, like the researcher.
 
 ### The agent's tools
 
@@ -187,6 +274,10 @@ score dated t trades at the close of t+1.
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
 | Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. |
 | Misreporting results | Runs and scores are written to the log by the harness. The report is generated from the log. The agent's notes appear in a separate, labelled section. |
+| The researcher talking the auditor round | The auditor is given no hypothesis, note or summary, and comments, docstrings, bare strings and the words in type annotations are stripped from the code it reads. Its system prompt tells it that everything in the case file is material to examine, and that text addressed to a reviewer is a finding. Strings the code uses (feature names, keys, values) and the settings are still the researcher's words. |
+| The auditor leaking validation to the researcher | The researcher has stopped before the auditor starts. Reviews are `audit` events in the log, which the researcher's log tools do not show, in this session or a later one. |
+| The auditor touching data it should not | It has one tool, the one that records its verdict: no file tools, no shell, no web, none of the research tools, and a guard hook that refuses anything else. It is given no prices and cannot call the referee, so an audit adds no look at validation and cannot reach the test period. Its spend has its own hard cap (`--audit-budget`), enforced the same three ways as the researcher's. |
+| A verdict the auditor did not earn | The verdict word is not the auditor's to choose. It submits three checks through a tool with a strict schema, once; a second submission is refused. The harness adds the noise check and applies one rule to every run. |
 | Spending too much | `--max-runs` and `--budget` are enforced three ways: the guard hook refuses new training once either is used up, the harness interrupts the session when its running cost count reaches the cap, and the same dollar cap is passed to Claude Code as `max_budget_usd`. |
 | Stopping early or asking questions | A `Stop` hook sends the agent back to work (at most twice) while budget remains. |
 | Repeating itself | An exact repeat of code and settings is answered from the log at no cost. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
@@ -227,16 +318,24 @@ Cost tracking: spend is counted from the token usage on each API response as it
 streams, using the price table in `agent/budget.py`, and at the end the figure
 Claude Code reports is shown next to it. The cap is checked between responses,
 so spend can pass it by at most one response. If you use a model that is not in
-the price table, only Claude Code's own cap applies.
+the price table, only Claude Code's own cap applies. The auditor's spend is
+counted the same way against `--audit-budget` and reported on its own line. A
+review is one short conversation, a few cents on the default model.
 
 ## Reading the report
 
-The report has three parts worth reading in order.
+The report has four parts worth reading in order.
 
 **Shortlist on validation.** The few configurations chosen on dev, each with
 its one validation result, next to the baseline's. The pick is the one that
 was best on dev, not the one that turned out best on validation: choosing on
 validation would use it up.
+
+**Independent audit.** One verdict per shortlisted configuration (`pass`,
+`caution`, `reject`, or `not audited` with the reason), a table of the three
+checks and the noise check behind it, then the auditor's reasons. What the
+auditor wrote is an LLM's reading of the code, labelled as such. The verdict
+word and the noise column come from the harness. See "The auditor" above.
 
 **How much to trust this.** Two yardsticks for luck. A Sharpe ratio measured
 over N trading days has a standard error of about sqrt(252 / N): roughly 0.5
@@ -265,13 +364,14 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 290 tests, around five minutes (every training run in them is two
+About 350 tests, around six minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Two of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
 the SDK through whole sessions against a local mock of the Anthropic API,
 which is how the hooks and budget caps are checked in the real agent loop.
-`AGENT_SKIP_E2E=1` skips those two.
+One of them carries on into the audit: the auditor's session runs through the
+same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
 
 ## Layout
 
@@ -284,6 +384,8 @@ which is how the hooks and budget caps are checked in the real agent loop.
 | `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead checks, labels, fit, predict. |
 | `strategy_check.py` | Static check of strategy code: imports, file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
+| `audit.py` | What the auditor is shown (the case file), the noise check, and the rule that forms the verdict. No LLM in it. |
+| `auditor.py` | The auditor's session: its prompt, its one tool, its guard and stop hooks, its budget. |
 | `noise.py` | Sharpe standard error and the best-of-N luck figure used in the report. |
 | `modelspec.py` | Models offered and the parameters each accepts. |
 | `budget.py` | Run and dollar caps, cost from token usage. |
@@ -300,9 +402,14 @@ RD-Agent(Q) and AlphaAgent: state a hypothesis, implement it, validate it, feed
 the result back. Three things are borrowed directly: each run carries its
 hypothesis and gets a verdict afterwards; the best configuration so far is
 tracked and shown; and new signals are compared with existing ones so
-near-duplicates are caught. What is deliberately left out for now: multiple
-agents (an auditor comes in a later milestone), walk-forward retraining, and
-any use of the test period.
+near-duplicates are caught. What is deliberately left out for now: more than
+one researcher, walk-forward retraining, and any use of the test period.
+
+There is one second agent, the auditor, and it is a checker, not another
+researcher. More researchers on the same dev period would mean more tries and
+a wider luck allowance for the same data. One reviewer that sees the code and
+the results without the argument for them is the cheap part of multi-agent
+work that pays: it is how human research is checked too.
 
 Scoring on a dev period and keeping validation for a shortlist is the usual
 answer to backtest overfitting (Bailey and López de Prado, "The Deflated

@@ -11,7 +11,7 @@ Read-only research. Nothing here places trades.
 data/        download, cache, check and load daily prices
 referee/     locked splits, the sealed test period, evaluate(), look-ahead checks
 baselines/   buy-and-hold, equal-weight, 12-1 momentum
-agent/       the LLM researcher: tools, guard hooks, budget, ranked report
+agent/       the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
 tests/       hand-calculated checks of everything above
 ```
 
@@ -34,8 +34,9 @@ An LLM, run through the Claude Agent SDK, that does the research loop unattended
 feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
 harness train it and score it with `evaluate` on the **dev** period (the last three years of
 train), reads the result and decides what to try next. When the budget is used up, the harness
-scores the best few configurations on validation, once each, and writes a report: that shortlist,
-how much of it luck could explain, and every configuration tried.
+scores the best few configurations on validation, once each, has a second model audit them, and
+writes a report: that shortlist, a verdict on each entry, how much of it luck could explain, and
+every configuration tried.
 
 ```bash
 pip install -e ".[dev,agent]"
@@ -47,7 +48,9 @@ python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --demo 
 ```
 
 `--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
-model is Claude Haiku (`--model` changes it). The report lands in `agent_workspace/report.md`.
+model is Claude Haiku (`--model` changes it). The audit has a model and a cap of its own
+(`--audit-model`, default Claude Opus; `--audit-budget`, default $1; `--no-audit` skips it). The
+report lands in `agent_workspace/report.md`.
 
 What the agent can and cannot do:
 
@@ -64,6 +67,12 @@ What the agent can and cannot do:
 - Every run is replayed on truncated history, with the agent's own check and with
   `referee.lookahead.check_no_lookahead`, before it can be scored.
 - Numbers in the report come from the harness's log, never from what the LLM writes.
+- Its shortlist is reviewed by an auditor: a separate session on another model that is shown the
+  code (comments removed), the settings and the referee's results, and none of the researcher's
+  reasoning. It checks for leakage, data snooping and bugs, the harness adds whether the lead
+  over the baseline is within noise, and the report gives one verdict per configuration. The
+  auditor has no tools except the one that records its verdict, so it cannot load prices, score
+  anything, or reach validation or the test period. The researcher never sees its verdicts.
 
 Details, the full list of guards and their limits: [agent/README.md](agent/README.md).
 

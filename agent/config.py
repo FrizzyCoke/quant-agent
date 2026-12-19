@@ -18,6 +18,12 @@ DEFAULT_SHORTLIST = 3
 
 RANK_METRICS = ("sharpe", "ic", "cagr")
 
+# The auditor reviews the shortlist after the researcher has stopped. It reads
+# a few short case files, so a stronger model than the researcher's costs
+# little here, and a different model is less likely to share its blind spots.
+DEFAULT_AUDIT_MODEL = "claude-opus-5-5"
+DEFAULT_AUDIT_BUDGET_USD = 1.0
+
 # Tools the LLM can call. Anything else is refused by the guard hook.
 MCP_SERVER = "quant"
 RESEARCH_TOOLS = ("load_data", "train_model", "evaluate", "read_research_log", "write_research_log")
@@ -30,6 +36,25 @@ def mcp_tool_name(tool: str) -> str:
 
 
 ALLOWED_TOOLS = FILE_TOOLS + tuple(mcp_tool_name(t) for t in RESEARCH_TOOLS)
+
+# Built-in tools that must never be available to any agent here, even if a
+# default changes.
+NEVER_TOOLS = (
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "WebFetch",
+    "WebSearch",
+    "Task",
+    "Agent",
+    "NotebookEdit",
+    "Skill",
+)
+
+# The auditor has a server of its own with a single tool: the one that
+# records its verdict. It gets no file tools and none of the research tools.
+AUDIT_SERVER = "audit"
+AUDIT_TOOL = f"mcp__{AUDIT_SERVER}__submit_verdict"
 
 MODEL_CHOICES = ("signal", "linear", "ridge", "lasso", "elasticnet", "lightgbm", "mlp", "custom")
 TARGET_CHOICES = ("xs_demean", "xs_rank", "raw")
@@ -83,6 +108,10 @@ class AgentConfig:
     baseline: bool = True
     demo: bool = False
     quiet: bool = False
+    # The independent audit of the shortlist (see agent/auditor.py).
+    audit: bool = True
+    audit_model: str = DEFAULT_AUDIT_MODEL
+    audit_budget_usd: float = DEFAULT_AUDIT_BUDGET_USD
     # Extra directories the strategy subprocess must never read.
     protected_dirs: list[Path] = field(default_factory=list)
 
@@ -98,6 +127,8 @@ class AgentConfig:
             raise ValueError(f"rank_by must be one of {RANK_METRICS}")
         if self.shortlist < 0:
             raise ValueError("shortlist must be 0 or more")
+        if self.audit_budget_usd <= 0:
+            raise ValueError("audit_budget_usd must be positive")
 
     # The agent may read and write here, and nowhere else.
     @property
@@ -113,6 +144,11 @@ class AgentConfig:
     @property
     def runs_dir(self) -> Path:
         return self.state_dir / "runs"
+
+    # What the auditor was shown for each run it reviewed, kept for the human.
+    @property
+    def audits_dir(self) -> Path:
+        return self.state_dir / "audits"
 
     @property
     def log_path(self) -> Path:
