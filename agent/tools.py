@@ -7,6 +7,7 @@ can call them without Claude.
 
 from __future__ import annotations
 
+import secrets
 import threading
 import traceback
 from collections.abc import Awaitable, Callable
@@ -19,7 +20,9 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .modelspec import ALLOWED_PARAMS
-from .research_log import RunRecord, on_data, ranked, summarize
+from .noise import luck_allowance
+from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
+from .runner import hide_tickers
 from .session import Session
 from .strategy_check import StrategyError
 from .training import (
@@ -38,11 +41,6 @@ MAX_PREVIEW_ROWS = 20
 LOAD_DATA_SCHEMA = {
     "type": "object",
     "properties": {
-        "tickers": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Optional subset of tickers to describe.",
-        },
         "start": {"type": "string", "description": "Optional first date, YYYY-MM-DD."},
         "end": {
             "type": "string",
@@ -189,6 +187,9 @@ class ResearchTools:
         self.session = session
         # One training or evaluation at a time, even if the LLM calls in parallel.
         self._lock = threading.Lock()
+        # Ticker names are never shown to the LLM. Previews use throwaway
+        # labels, shuffled differently in every session.
+        self._preview_seed = secrets.randbelow(2**32)
 
     def _budget(self) -> str:
         return "\n" + self.session.budget.status_line()
@@ -235,26 +236,22 @@ class ResearchTools:
             mask &= dates >= start
         if end is not None:
             mask &= dates <= end
-        tickers = args.get("tickers")
-        if tickers:
-            mask &= prices.index.get_level_values("ticker").isin([str(t) for t in tickers])
         view = prices[mask]
         if view.empty:
             raise ValueError("no rows match that selection")
 
         view_dates = view.index.get_level_values("date")
-        names = sorted(view.index.get_level_values("ticker").unique())
-        shown = ", ".join(names[:40]) + (
-            f", ... ({len(names)} in total)" if len(names) > 40 else ""
-        )
+        n_tickers = view.index.get_level_values("ticker").nunique()
         daily = view["close"].groupby(level="ticker").pct_change()
         missing = {col: int(view[col].isna().sum()) for col in view.columns}
         lines = [
             f"Source: {backend.name}",
             f"Splits: {splits.describe()}",
             f"This selection: {view_dates.min().date()} to {view_dates.max().date()}, "
-            f"{view_dates.nunique()} trading days, {len(names)} tickers, {len(view)} rows",
-            f"Tickers: {shown}",
+            f"{view_dates.nunique()} trading days, {n_tickers} tickers, {len(view)} rows",
+            "Tickers: names are hidden. Strategy code sees opaque ids (id000, id001, ...) "
+            "that are reshuffled for every strategy file, so nothing can be keyed on which "
+            "company a row belongs to.",
             f"Columns: {', '.join(map(str, view.columns))} (index: date, ticker)",
             f"Missing values per column: {missing}",
             "Daily close-to-close returns: "
@@ -265,8 +262,10 @@ class ResearchTools:
         rows = 5 if not isinstance(rows, int) or isinstance(rows, bool) else rows
         rows = max(0, min(MAX_PREVIEW_ROWS, rows))
         if rows:
-            lines.append(f"Last {rows} rows:")
-            lines.append(view.tail(rows).round(4).to_string())
+            last_day = view[view_dates == view_dates.max()]
+            hidden, _ = hide_tickers(last_day, self._preview_seed)
+            lines.append(f"First {min(rows, len(hidden))} rows of the last day (ids are examples):")
+            lines.append(hidden.head(rows).round(4).to_string())
         lines.append(
             "Strategy code receives this panel (all tickers, from the first date to the end "
             "of validation) as the `prices` argument of build_features."
@@ -304,7 +303,7 @@ class ResearchTools:
         lines = [outcome.message]
         if outcome.reused:
             if record.evaluated:
-                lines.append(f"Its validation result: {format_metrics(record)}")
+                lines.append(f"Its dev result: {format_metrics(record)}")
             else:
                 lines.append(
                     f'It has not been evaluated yet: call evaluate with run_id="{record.run_id}".'
@@ -318,15 +317,15 @@ class ResearchTools:
             f"Training rows: {info.get('n_train_rows')} over {info.get('n_train_days')} days",
             f"In-sample rank IC against the {record.horizon}-day forward return: "
             f"{info.get('train_ic')} over {info.get('train_ic_days')} days "
-            "(in-sample, so it flatters the model)",
+            "(in-sample, on the fit window, so it flatters the model)",
         ]
         if info.get("importance"):
             lines.append(f"Importance or coefficients: {info['importance']}")
         lines += [
-            f"Predictions: {info.get('n_pred_rows')} scores on {info.get('pred_days')} of "
-            f"{info.get('validation_days')} validation days, coverage {info.get('pred_coverage')}",
+            f"Dev predictions: {info.get('n_pred_rows')} scores on {info.get('pred_days')} of "
+            f"{info.get('dev_days')} dev days, coverage {info.get('pred_coverage')}",
             f"Look-ahead check: {info.get('lookahead_check')}",
-            f'Next: call evaluate with run_id="{record.run_id}" to score it on validation.',
+            f'Next: call evaluate with run_id="{record.run_id}" to score it on dev.',
         ]
         return _result("\n".join(lines) + self._budget())
 
@@ -345,8 +344,8 @@ class ResearchTools:
         metrics = record.metrics or {}
         splits = session.splits
         lines = [
-            f"{record.run_id} on validation ({splits.validation_start} to "
-            f"{splits.validation_end}){' (already evaluated)' if cached else ''}: "
+            f"{record.run_id} on dev ({splits.dev_start} to "
+            f"{splits.dev_end}){' (already evaluated)' if cached else ''}: "
             f"{format_metrics(record)}"
         ]
         if not record.valid:
@@ -362,7 +361,7 @@ class ResearchTools:
         runs = on_data(session.log.runs(), session.data_tag())
         metric = session.config.rank_by
         order = ranked(runs, metric)
-        baseline = next((r for r in reversed(list(runs.values())) if r.baseline and r.valid), None)
+        baseline = latest_baseline(runs)
         if baseline is not None and baseline.run_id != record.run_id:
             lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
         others = {r.run_id: r for r in ([baseline] if baseline else []) + order[:1]}
@@ -382,10 +381,23 @@ class ResearchTools:
             lines.append(
                 f"{where}Best so far: {best.run_id} ({metric} {_num(best.metric(metric))})."
             )
-        lines.append(
-            f"{len(order)} configurations have now been scored on the same validation data; "
-            "the more you try, the more the best one is flattered by luck."
+        allowance = luck_allowance(len(order), metrics.get("n_days"))
+        luck = (
+            f" With this many tries on this much data, a Sharpe lead of about {allowance:.2f} "
+            "over the baseline or over your other runs is what luck alone produces."
+            if allowance
+            else ""
         )
+        lines.append(
+            f"{len(order)} configurations have now been scored on the same dev data; the more "
+            f"you try, the more the best one is flattered by luck.{luck}"
+        )
+        if session.config.shortlist:
+            lines.append(
+                f"When the session ends, the harness takes the best {session.config.shortlist} "
+                "distinct configurations that beat the baseline on dev and scores them on "
+                "validation. You will not see those results."
+            )
         return _result("\n".join(lines) + self._budget())
 
     # ------------------------------------------------------------------
@@ -436,30 +448,33 @@ def build_server(session: Session):
             "load_data",
             "Describe the price data you can use: date range, tickers, columns, missing "
             "values, return statistics and a few rows. It does not return the full panel; "
-            "your strategy code receives that as an argument. Data stops at the end of "
-            f"validation ({splits.validation_end}); the test period is sealed.",
+            "your strategy code receives that as an argument. Ticker names are hidden. "
+            f"Data stops at the end of validation ({splits.validation_end}); the test "
+            "period is sealed.",
             LOAD_DATA_SCHEMA,
         )(tools.load_data),
         tool(
             "train_model",
             "Train one configuration: run build_features from a strategy file in the "
-            "sandbox, check it for look-ahead, fit the chosen model on the training "
-            f"window ({splits.train_start} to {splits.train_end}) and store its scores "
-            "for the validation window. Uses one training run from the budget. Returns "
-            "a run_id plus in-sample diagnostics; it does not return validation results.",
+            "sandbox, check it for look-ahead, fit the chosen model on the fit window "
+            f"({splits.train_start} to {splits.fit_end}) and store its scores for the dev "
+            f"window ({splits.dev_start} to {splits.dev_end}). Uses one training run from "
+            "the budget. Returns a run_id plus in-sample diagnostics; call evaluate for "
+            "the dev result.",
             TRAIN_MODEL_SCHEMA,
         )(tools.train_model),
         tool(
             "evaluate",
-            "Score a trained run on the validation split with the referee's backtest and "
-            "return IC, Sharpe, CAGR, max drawdown and turnover after costs. Validation "
-            "only: there is no way to score the test split from here.",
+            "Score a trained run on the dev window with the referee's backtest and return "
+            "IC, Sharpe, CAGR, max drawdown and turnover after costs. Dev only: validation "
+            "is scored by the harness for a shortlist when the session ends, and the test "
+            "split cannot be scored from here at all.",
             EVALUATE_SCHEMA,
         )(tools.evaluate),
         tool(
             "read_research_log",
             "Read the research log: every configuration tried so far (including in earlier "
-            "sessions) ranked by validation result, failures, and your notes. Read it "
+            "sessions) ranked by dev result, failures, and your notes. Read it "
             "before deciding what to try.",
             READ_LOG_SCHEMA,
         )(tools.read_research_log),

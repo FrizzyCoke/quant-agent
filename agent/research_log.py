@@ -4,6 +4,10 @@ The harness writes every training run and every evaluation here itself, so
 the numbers in the final report never pass through the LLM. The LLM adds
 free-text notes through a tool. The file survives across sessions, which is
 how a new session knows what earlier ones already tried.
+
+A run can carry two results from the referee: one on dev, which the LLM sees
+and steers by, and, if it made the shortlist, one on validation, which only
+the human's report shows.
 """
 
 from __future__ import annotations
@@ -62,21 +66,36 @@ class RunRecord:
     baseline: bool = False
     error: str | None = None
     train: dict[str, Any] = field(default_factory=dict)
+    # The referee's result on dev: what the researcher sees and ranks by.
     metrics: dict[str, Any] | None = None
+    # The referee's result on validation. Only shortlisted runs have one, the
+    # harness records it when a session ends, and the researcher never sees it.
+    validation: dict[str, Any] | None = None
 
     @property
     def evaluated(self) -> bool:
+        """Scored on dev."""
         return self.metrics is not None
 
     @property
     def valid(self) -> bool:
-        """False when the referee flagged the run (for example suspected look-ahead)."""
+        """False when the referee flagged the dev result (for example suspected look-ahead)."""
         return self.evaluated and self.metrics.get("valid") is not False
 
-    def metric(self, name: str) -> float | None:
-        if not self.metrics:
+    @property
+    def validated(self) -> bool:
+        """Scored on validation."""
+        return self.validation is not None
+
+    @property
+    def validation_valid(self) -> bool:
+        return self.validated and self.validation.get("valid") is not False
+
+    def metric(self, name: str, split: str = "dev") -> float | None:
+        metrics = self.metrics if split == "dev" else self.validation
+        if not metrics:
             return None
-        value = self.metrics.get(name)
+        value = metrics.get(name)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
         return float(value) if math.isfinite(value) else None
@@ -142,8 +161,14 @@ class ResearchLog:
                 records[event["run_id"]] = RunRecord(**data)
             elif event["kind"] == "eval" and event.get("run_id") in records:
                 metrics = event.get("metrics")
-                if isinstance(metrics, dict):
+                if not isinstance(metrics, dict):
+                    continue
+                # Logs written before the dev period existed have no split
+                # field; everything they scored was validation.
+                if event.get("split", "validation") == "dev":
                     records[event["run_id"]].metrics = metrics
+                else:
+                    records[event["run_id"]].validation = metrics
         return records
 
     def notes(self) -> list[dict[str, Any]]:
@@ -177,9 +202,14 @@ def on_data(runs: dict[str, RunRecord], data_tag: str | None) -> dict[str, RunRe
 
 
 def ranked(runs: dict[str, RunRecord], metric: str) -> list[RunRecord]:
-    """Valid evaluated runs, best first. Runs without the metric are left out."""
+    """Runs with a valid dev result, best on dev first. Runs without the metric are left out."""
     scored = [r for r in runs.values() if r.valid and r.metric(metric) is not None]
     return sorted(scored, key=lambda r: r.metric(metric), reverse=True)
+
+
+def latest_baseline(runs: dict[str, RunRecord]) -> RunRecord | None:
+    """The most recent baseline run with a valid dev result."""
+    return next((r for r in reversed(list(runs.values())) if r.baseline and r.valid), None)
 
 
 def _fmt(value: float | None, digits: int = 3) -> str:
@@ -187,13 +217,13 @@ def _fmt(value: float | None, digits: int = 3) -> str:
 
 
 def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
-    """Compact text view of the log for the LLM."""
+    """Compact text view of the log for the LLM. Dev results only, never validation."""
     all_runs = log.runs()
     runs = on_data(all_runs, data_tag)
     notes = log.notes()
     if not runs and not notes:
         return "The research log is empty. Nothing has been tried yet."
-    lines = [f"Runs so far: {len(runs)}. Ranked by validation {metric}, best first:"]
+    lines = [f"Runs so far: {len(runs)}. Ranked by dev {metric}, best first:"]
     if len(all_runs) > len(runs):
         lines.insert(
             0,

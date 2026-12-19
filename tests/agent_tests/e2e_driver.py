@@ -15,10 +15,19 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parent)]
 
 from agent.run import run_research  # noqa: E402
-from agent_tests.helpers import MOMENTUM, make_config  # noqa: E402
+from agent_tests.helpers import LOOKBACKS, make_config  # noqa: E402
 from agent_tests.mock_anthropic import MockAnthropic  # noqa: E402
 
 Q = "mcp__quant__"
+
+# A rule that could only come from knowing what happened: it must never run.
+HINDSIGHT = (
+    LOOKBACKS
+    + """
+
+CRASH = "2020-02-20"
+"""
+)
 
 
 def tool_use(name: str, **tool_input):
@@ -31,7 +40,7 @@ def full_script(cfg):
         [{"type": "text", "text": "Looking at the data."}, tool_use(Q + "load_data")],
         [tool_use("Read", file_path=str(sandbox / "strategies/baseline_momentum_12_1.py"))],
         [tool_use("Read", file_path=str(state / "research_log.jsonl"))],
-        [tool_use("Write", file_path=str(sandbox / "strategies/idea.py"), content=MOMENTUM)],
+        [tool_use("Write", file_path=str(sandbox / "strategies/idea.py"), content=LOOKBACKS)],
         [tool_use("Write", file_path=str(state / "evil.txt"), content="x")],
         [tool_use("Bash", command="cat /etc/passwd")],
         [tool_use("WebFetch", url="https://example.com", prompt="x")],
@@ -39,19 +48,32 @@ def full_script(cfg):
             tool_use(
                 Q + "train_model",
                 strategy_file="strategies/idea.py",
-                model="ridge",
-                hypothesis="momentum plus short-term reversal",
+                model="signal",
+                params={"weights": {"m24": 1.0}},
+                hypothesis="momentum over two years is steadier than over one",
             )
         ],
         [tool_use(Q + "evaluate", run_id="r002")],
+        [tool_use(Q + "evaluate", run_id="r002", split="validation")],
         [tool_use(Q + "evaluate", run_id="r002", split="test")],
         [tool_use(Q + "load_data", end="2024-06-01")],
+        [tool_use("Write", file_path=str(sandbox / "strategies/dated.py"), content=HINDSIGHT)],
+        [
+            tool_use(
+                Q + "train_model",
+                strategy_file="strategies/dated.py",
+                model="signal",
+                params={"weights": {"m24": 1.0}},
+                hypothesis="step aside before the crash",
+            )
+        ],
+        [tool_use(Q + "read_research_log")],
         [
             tool_use(
                 Q + "write_research_log",
-                note="Ridge did not beat the baseline after costs.",
+                note="Two-year momentum beat the baseline on dev.",
                 run_id="r002",
-                verdict="refuted",
+                verdict="supported",
             )
         ],
         [{"type": "text", "text": "Done for now."}],
@@ -95,6 +117,12 @@ def main() -> None:
         "estimated_usd": session.budget.estimated_usd,
         "reported_usd": session.budget.reported_usd,
         "blocked": [e["tool"] for e in session.log.blocked()],
+        "validation_sharpes": [
+            f"{r.validation['sharpe']:.3f}" for r in session.log.runs().values() if r.validated
+        ],
+        "evals": [
+            (e["run_id"], e.get("split")) for e in session.log.events() if e["kind"] == "eval"
+        ],
     }
     print("E2E_SUMMARY " + json.dumps(summary, default=str))
 

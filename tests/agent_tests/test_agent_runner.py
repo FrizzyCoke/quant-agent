@@ -37,13 +37,46 @@ HONEST = """
 
 def cuts(prices):
     days = prices.index.get_level_values("date").unique()
-    return runner.lookahead_cut_dates(days, days[:600], days[600:])
+    return runner.lookahead_cut_dates(days, days[:400], days[400:600])
+
+
+def test_cut_dates_cover_the_end_of_the_fit_and_the_middle_of_the_scored_window(prices):
+    days = prices.index.get_level_values("date").unique()
+    assert cuts(prices) == [
+        days[40],
+        days[150],
+        days[399],  # last day the model is fitted on
+        days[500],  # middle of the window that is scored
+    ]
+
+
+def test_tickers_are_hidden_and_can_be_put_back(prices):
+    hidden, back = runner.hide_tickers(prices, seed=1)
+    real = sorted(prices.index.get_level_values("ticker").unique())
+    shown = sorted(hidden.index.get_level_values("ticker").unique())
+    assert shown == [f"id{i:03d}" for i in range(len(real))]
+    assert not set(shown) & set(real)
+    assert sorted(back.values()) == real and hidden.index.is_monotonic_increasing
+
+    # Same rows, same numbers, only the labels moved.
+    restored = hidden.rename(index=back, level="ticker").sort_index()
+    pd.testing.assert_frame_equal(restored, prices.sort_index())
+
+    # The same seed always gives the same labels; another seed gives others.
+    assert runner.hide_tickers(prices, seed=1)[1] == back
+    assert runner.hide_tickers(prices, seed=2)[1] != back
+    # The labels do not follow the alphabet, which would give the names away.
+    orders = set()
+    for seed in range(20):
+        mapping = runner.hide_tickers(prices, seed=seed)[1]
+        orders.add(tuple(mapping[hidden_id] for hidden_id in sorted(mapping)))
+    assert len(orders) > 15 and tuple(real) not in orders
 
 
 def test_honest_features_pass_the_lookahead_check(prices):
     fn = build(HONEST)
     features = runner.to_feature_frame(fn(prices.copy()), prices.index)
-    assert runner.check_no_lookahead(fn, prices, features, cuts(prices)) == 5
+    assert runner.check_no_lookahead(fn, prices, features, cuts(prices)) == 4
 
 
 @pytest.mark.parametrize(
@@ -83,7 +116,7 @@ def test_same_day_cross_sectional_ops_are_not_lookahead(prices):
             return rank.to_frame().join(z)
     """)
     features = runner.to_feature_frame(fn(prices.copy()), prices.index)
-    assert runner.check_no_lookahead(fn, prices, features, cuts(prices)) == 5
+    assert runner.check_no_lookahead(fn, prices, features, cuts(prices)) == 4
 
 
 def test_random_features_are_rejected(prices):

@@ -12,7 +12,14 @@ from data import store
 from data.loader import load_prices
 from data.seal import TEST_START, UNSEAL_ENV_VAR, SealedTestError
 from referee.evaluate import evaluate, get_split_dates, read_log
-from referee.splits import PURGE_DAYS, TRAIN_START, VALIDATION_START, split_bounds
+from referee.splits import (
+    DEV_START,
+    PURGE_DAYS,
+    TRAIN_START,
+    VALIDATION_START,
+    WINDOWS,
+    split_bounds,
+)
 
 # US federal holidays include every NYSE holiday that falls in the purge gaps
 # (Thanksgiving, Christmas), plus a few days the exchange stays open, so this
@@ -29,17 +36,37 @@ def _noise(index: pd.MultiIndex, seed: int = 0) -> pd.Series:
 def test_split_dates_are_locked():
     assert get_split_dates() == {
         "train": ("2010-01-01", "2019-11-26"),
+        "fit": ("2010-01-01", "2016-11-26"),
+        "dev": ("2017-01-01", "2019-11-26"),
         "validation": ("2020-01-01", "2023-11-26"),
     }
     assert split_bounds("test") == (pd.Timestamp("2024-01-01"), None)
     assert TRAIN_START == pd.Timestamp("2010-01-01")
+    assert DEV_START == pd.Timestamp("2017-01-01")
     assert VALIDATION_START == pd.Timestamp("2020-01-01")
     assert TEST_START == pd.Timestamp("2024-01-01")
     with pytest.raises(ValueError):
         split_bounds("holdout")
 
 
-@pytest.mark.parametrize("earlier, later", [("train", "validation"), ("validation", "test")])
+def test_fit_and_dev_are_the_two_parts_of_train():
+    train_start, train_end = split_bounds("train")
+    fit_start, fit_end = split_bounds("fit")
+    dev_start, dev_end = split_bounds("dev")
+    assert fit_start == train_start and dev_end == train_end
+    assert fit_end < dev_start
+    assert set(WINDOWS) == {"train", "fit", "dev", "validation", "test"}
+
+
+CONSECUTIVE = [
+    ("fit", "dev"),
+    ("dev", "validation"),
+    ("train", "validation"),
+    ("validation", "test"),
+]
+
+
+@pytest.mark.parametrize("earlier, later", CONSECUTIVE)
 def test_purge_gap_between_splits(earlier, later):
     _, earlier_end = split_bounds(earlier)
     later_start, _ = split_bounds(later)
@@ -54,7 +81,7 @@ def test_purge_gap_between_splits(earlier, later):
     assert len(in_gap) >= 21
 
 
-@pytest.mark.parametrize("earlier, later", [("train", "validation"), ("validation", "test")])
+@pytest.mark.parametrize("earlier, later", CONSECUTIVE)
 def test_a_21_day_label_on_the_last_day_of_a_split_stays_out_of_the_next(earlier, later):
     _, earlier_end = split_bounds(earlier)
     later_start, _ = split_bounds(later)
@@ -93,6 +120,24 @@ def test_train_split_is_scored_separately(cache):
     assert train["split"] == "train" and validation["split"] == "validation"
     assert train["end"] <= "2019-11-26"
     assert validation["start"] >= "2020-01-01"
+
+
+def test_dev_is_scored_as_its_own_window(cache):
+    predictions = _noise(load_prices().index)
+    dev = evaluate(predictions, split="dev")
+    assert dev["split"] == "dev"
+    assert dev["start"] >= "2017-01-01" and dev["end"] <= "2019-11-26"
+
+    # The synthetic prices start in 2018, inside dev, so on this cache dev and
+    # train cover the same days and must score the same.
+    train = evaluate(predictions, split="train")
+    assert {k: v for k, v in dev.items() if k != "split"} == {
+        k: v for k, v in train.items() if k != "split"
+    }
+    # Nothing from before dev is scored: fit ends before these prices begin.
+    with pytest.raises(ValueError, match="fewer than 2 scoreable trading days"):
+        evaluate(predictions, split="fit")
+    assert list(read_log()["split"]) == ["dev", "train"]
 
 
 def test_validation_score_does_not_depend_on_test_period_prices(cache, tmp_path):

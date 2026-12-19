@@ -1,7 +1,7 @@
 """Score the baselines with the referee and print a table.
 
 Run:  python -m baselines.run                 (validation split)
-      python -m baselines.run --split train
+      python -m baselines.run --split dev
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from data.loader import load_prices
 from data.seal import SealedTestError
 from referee.engine import DEFAULT_COST_BPS
 from referee.evaluate import evaluate
-from referee.splits import SPLITS
+from referee.splits import WINDOWS
 
 
 def run_baselines(split: str = "validation", cost_bps: float | None = None) -> dict[str, dict]:
@@ -51,7 +51,7 @@ def format_table(results: dict[str, dict]) -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Score the baseline strategies.")
-    parser.add_argument("--split", default="validation", choices=SPLITS)
+    parser.add_argument("--split", default="validation", choices=WINDOWS)
     parser.add_argument(
         "--cost-bps", type=float, default=None, help=f"default {DEFAULT_COST_BPS:g}"
     )

@@ -15,7 +15,9 @@ from agent.training import (
     load_predictions,
     prediction_similarity,
     resolve_in_sandbox,
+    ticker_seed,
     train,
+    validate_run,
 )
 from agent_tests.helpers import MOMENTUM, make_config, write_strategy
 
@@ -34,6 +36,11 @@ def test_train_then_evaluate_records_everything(session):
     assert record.train["features"] == ["mom", "rev"]
     assert record.train["lookahead_check"].startswith("passed")
     assert record.train["n_train_rows"] > 1000
+    # The model the researcher is shown was fitted on fit alone; the one kept
+    # for the shortlist was refitted on fit and dev together.
+    refit = record.train["validation_fit"]
+    assert refit["ok"] and refit["n_train_rows"] > record.train["n_train_rows"] + 5000
+    assert refit["lookahead_check"].startswith("passed") and refit["validation_days"] > 900
     assert set(record.train["importance"]) == {"mom", "rev"}
     assert session.budget.runs_used == 1
 
@@ -41,22 +48,45 @@ def test_train_then_evaluate_records_everything(session):
     assert (run_dir / "strategy.py").read_text() == MOMENTUM
     job = json.loads((run_dir / "job.json").read_text())
     assert "test_start" not in job["splits"]
+    # How tickers were relabelled is not written where strategy code could read it.
+    assert "ticker_seed" not in json.dumps(job)
 
-    # Predictions cover validation only, and never the test period.
-    scores = load_predictions(session, "r001")
-    dates = scores.index.get_level_values("date")
-    assert dates.min() >= pd.Timestamp(session.splits.validation_start)
-    assert dates.max() <= pd.Timestamp(session.splits.validation_end)
-    assert scores.notna().mean() > 0.95
+    # One file of scores per window, each inside its window, with the real tickers back.
+    splits = session.splits
+    real = set(session.prices().index.get_level_values("ticker"))
+    for split, start, end in (
+        ("dev", splits.dev_start, splits.dev_end),
+        ("validation", splits.validation_start, splits.validation_end),
+    ):
+        scores = load_predictions(session, "r001", split)
+        dates = scores.index.get_level_values("date")
+        assert dates.min() >= pd.Timestamp(start) and dates.max() <= pd.Timestamp(end)
+        assert dates.max() < pd.Timestamp(splits.test_start)
+        assert scores.notna().mean() > 0.95
+        assert set(scores.index.get_level_values("ticker")) == real
 
     record, cached = evaluate_run(session, "r001")
     assert not cached and record.evaluated and record.valid
+    assert record.metrics["split"] == "dev" and not record.validated
     assert {"ic", "sharpe", "cagr", "max_drawdown", "turnover"} <= set(record.metrics)
     again, cached = evaluate_run(session, "r001")
     assert cached and again.metrics == record.metrics
-    # The log on disk has exactly one run and one evaluation.
-    kinds = [e["kind"] for e in session.log.events()]
+    # The log on disk has exactly one run and one evaluation, on dev.
+    events = session.log.events()
+    kinds = [e["kind"] for e in events]
     assert kinds.count("run") == 1 and kinds.count("eval") == 1
+    assert [e["split"] for e in events if e["kind"] == "eval"] == ["dev"]
+
+    # Validation is a separate, explicit step, taken once.
+    record, cached = validate_run(session, "r001")
+    assert not cached and record.validated and record.validation["split"] == "validation"
+    assert record.metrics["split"] == "dev"  # the dev result is untouched
+    _, cached = validate_run(session, "r001")
+    assert cached
+    assert [e["split"] for e in session.log.events() if e["kind"] == "eval"] == [
+        "dev",
+        "validation",
+    ]
 
 
 def test_the_training_process_never_sees_test_data(session):
@@ -103,9 +133,11 @@ def build_features(prices):
     assert not outcome.ok and "Look-ahead" in outcome.message
     record = session.log.runs()[outcome.record.run_id]
     assert record.status == "failed" and "Look-ahead" in record.error
-    assert not (session.config.runs_dir / record.run_id / "predictions.parquet").exists()
+    assert not list((session.config.runs_dir / record.run_id).glob("*.parquet"))
     with pytest.raises(RequestError):
         evaluate_run(session, record.run_id)
+    with pytest.raises(RequestError):
+        validate_run(session, record.run_id)
     # A failed run still used a training slot: it ran.
     assert session.budget.runs_used == 1
 
@@ -256,7 +288,7 @@ def build_model(params):
     )
     outcome = train(session, request(session, source, "batch.py", model="custom", target="raw"))
     assert not outcome.ok
-    assert "Look-ahead detected in the predictions" in outcome.message
+    assert "Look-ahead detected in the finished predictions" in outcome.message
 
 
 def test_custom_models_get_arrays_not_dates(session):
@@ -289,3 +321,200 @@ def test_the_private_temp_folder_is_cleaned_up(session):
     assert not (run_dir / "tmp").exists()
     job = json.loads((run_dir / "job.json").read_text())
     assert job["private_dirs"] and job["protected_dirs"]
+
+
+# --- hindsight guards ---------------------------------------------------------------
+SEES_ONLY_IDS = """
+import pandas as pd
+
+def build_features(prices):
+    names = prices.index.get_level_values("ticker").unique()
+    assert len(names) == 12 and all(n.startswith("id") and n[2:].isdigit() for n in names), names
+    assert prices.index.is_monotonic_increasing
+    close = prices["close"].groupby(level="ticker")
+    return (close.shift(21) / close.shift(252) - 1).rename("mom").to_frame()
+"""
+
+
+def test_strategy_code_sees_ids_not_tickers(session):
+    outcome = train(session, request(session, SEES_ONLY_IDS, "ids.py", model="signal"))
+    assert outcome.ok, outcome.message
+    stored = load_predictions(session, outcome.record.run_id)
+    assert set(stored.index.get_level_values("ticker")) == {f"S{i:02d}" for i in range(12)}
+
+
+def test_a_table_of_remembered_winners_cannot_be_used(session):
+    """The hindsight strategy from the review: one hard-coded number per ticker."""
+    table = {f"S{i:02d}": float(i) for i in range(12)}
+    source = f"""
+import pandas as pd
+
+KNOWN = {table!r}
+
+def build_features(prices):
+    names = prices.index.get_level_values("ticker")
+    return pd.Series([KNOWN[n] for n in names], index=prices.index, name="tilt").to_frame()
+"""
+    outcome = train(session, request(session, source, "winners.py", model="signal"))
+    assert not outcome.ok and "KeyError" in outcome.message and "'id0" in outcome.message
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'crash = dates >= "2020-02-20"',
+        "crash = dates >= pd.Timestamp(2020, 2, 20)",
+        "crash = dates.year == 2022",
+        'crash = prices.loc["2021":].index',
+    ],
+)
+def test_strategies_that_name_a_date_are_rejected_before_they_run(session, line):
+    source = f"""
+import pandas as pd
+
+def build_features(prices):
+    dates = prices.index.get_level_values("date")
+    {line}
+    close = prices["close"].groupby(level="ticker")
+    return (close.shift(21) / close.shift(252) - 1).rename("mom").to_frame()
+"""
+    with pytest.raises(StrategyError, match="point in history"):
+        train(session, request(session, source, "dates.py", model="signal"))
+    assert session.budget.runs_used == 0 and session.log.runs() == {}
+
+
+def test_ticker_labels_depend_on_a_secret_and_on_the_source(session, tmp_path):
+    from agent.session import Session
+
+    first = ticker_seed(session, MOMENTUM)
+    assert first == ticker_seed(session, MOMENTUM)  # same file, same labels: repeatable
+    assert first != ticker_seed(session, MOMENTUM + "# edited\n")
+    other = Session.create(make_config(tmp_path / "other"))
+    assert first != ticker_seed(other, MOMENTUM)  # another workspace, another secret
+    salt = session.config.ticker_salt_path
+    assert salt.is_file() and session.config.state_dir in salt.parents  # out of the sandbox
+
+
+def test_relabelling_does_not_change_the_scores(session, tmp_path):
+    """Two workspaces label the tickers differently and must store the same scores."""
+    from agent.session import Session
+
+    other = Session.create(make_config(tmp_path / "other"))
+    assert ticker_seed(session, MOMENTUM) != ticker_seed(other, MOMENTUM)
+    weights = {"weights": {"mom": 1.0, "rev": 0.5}}
+    one = train(session, request(session, model="signal", params=weights, smooth_halflife=5))
+    two = train(other, request(other, model="signal", params=weights, smooth_halflife=5))
+    assert one.ok and two.ok
+    for split in ("dev", "validation"):
+        pd.testing.assert_series_equal(
+            load_predictions(session, one.record.run_id, split),
+            load_predictions(other, two.record.run_id, split),
+            rtol=1e-9,
+        )
+
+
+def test_the_dev_model_is_fitted_before_dev_starts(session):
+    outcome = train(session, request(session, horizon=21))
+    assert outcome.ok, outcome.message
+    info = outcome.record.train
+    days = session.prices().index.get_level_values("date").unique()
+    fit_days = days[days <= pd.Timestamp(session.splits.fit_end)]
+    # Labels come from fit-window prices only, so the last horizon + 1 days
+    # of the window cannot be trained on.
+    assert info["n_train_days"] <= len(fit_days) - 22
+    assert info["dev_days"] == len(
+        days[
+            (days >= pd.Timestamp(session.splits.dev_start))
+            & (days <= pd.Timestamp(session.splits.dev_end))
+        ]
+    )
+
+
+# --- nothing from the validation period can get back to the researcher ---
+
+
+def test_the_process_the_researcher_hears_from_has_no_prices_after_dev(session):
+    """An error message is a way out for whatever strategy code can see, so the
+    process whose errors are shown is not given the validation period at all."""
+    source = """
+def build_features(prices):
+    last = prices.index.get_level_values("date").max()
+    raise ValueError("last day seen: " + str(last.date()))
+"""
+    outcome = train(session, request(session, source, "tell.py"))
+    assert not outcome.ok and "last day seen: " in outcome.message
+    last_seen = outcome.message.split("last day seen: ")[1][:10]
+    assert last_seen <= session.splits.dev_end < session.splits.validation_start
+    assert last_seen > session.splits.dev_start
+
+
+def test_a_failure_in_the_validation_refit_never_reaches_the_researcher(session):
+    """Code that misbehaves only once it holds validation-period prices. The
+    researcher is told the run trained; the human's report says what happened."""
+    import asyncio
+
+    from agent.report import build_report
+    from agent.research_log import summarize
+    from agent.shortlist import score_shortlist
+    from agent.tools import ResearchTools
+
+    days = session.prices().index.get_level_values("date").unique()
+    dev_days_and_before = int((days <= pd.Timestamp(session.splits.dev_end)).sum())
+    source = MOMENTUM.replace(
+        '    close = prices["close"]',
+        f"    if prices.index.get_level_values('date').nunique() > {dev_days_and_before}:\n"
+        "        raise ValueError('LEAK-OF-WHAT-VALIDATION-LOOKED-LIKE')\n"
+        '    close = prices["close"]',
+    )
+    ensure_baseline(session)
+    file = write_strategy(session, "late.py", source)
+    tools = ResearchTools(session)
+    args = {"strategy_file": file, "model": "signal", "hypothesis": "x", "params": {}}
+    reply = asyncio.run(tools.train_model(args))
+    shown = reply["content"][0]["text"]
+    assert "is_error" not in reply and "Trained r002" in shown
+    assert "LEAK" not in shown and "validation_fit" not in shown
+
+    record = session.log.runs()["r002"]
+    refit = record.train["validation_fit"]
+    assert record.status == "trained" and refit["ok"] is False
+    assert "LEAK-OF-WHAT-VALIDATION-LOOKED-LIKE" in refit["error"]
+    run_dir = session.config.runs_dir / "r002"
+    assert (run_dir / "dev_predictions.parquet").is_file()
+    assert not (run_dir / "validation_predictions.parquet").exists()
+    assert not (run_dir / "validation_fit").exists()
+
+    # Dev scoring works as for any run, and still says nothing.
+    shown = asyncio.run(tools.evaluate({"run_id": "r002"}))["content"][0]["text"]
+    assert "r002 on dev" in shown and "LEAK" not in shown
+    assert "LEAK" not in summarize(session.log, "sharpe", data_tag=session.data_tag())
+    assert "LEAK" not in asyncio.run(tools.read_research_log({}))["content"][0]["text"]
+
+    # It cannot be shortlisted, and the human is told why.
+    assert "r002" not in score_shortlist(session)["shortlist"]
+    with pytest.raises(FileNotFoundError):
+        validate_run(session, "r002")
+    report = build_report(session, {"stop_reason": "test"})
+    assert "Refit on all of train (for validation) failed" in report
+    assert "LEAK-OF-WHAT-VALIDATION-LOOKED-LIKE" in report
+
+
+def test_the_validation_refit_cannot_be_fed_by_the_dev_phase(session, monkeypatch):
+    """Whatever sits where the validation scores go before the refit starts is removed."""
+    import agent.training as training_module
+
+    real = training_module._validation_phase
+
+    def planted(dev_job, source, timeout_s, seed):
+        run_dir = session.config.runs_dir / "r001"
+        (run_dir / "validation_predictions.parquet").write_bytes(b"planted")
+        (run_dir / "validation_fit").mkdir()
+        (run_dir / "validation_fit" / "strategy.py").write_text("raise SystemExit")
+        (run_dir / "strategy.py").write_text("raise SystemExit")  # the dev copy, tampered with
+        return real(dev_job, source, timeout_s, seed)
+
+    monkeypatch.setattr(training_module, "_validation_phase", planted)
+    outcome = train(session, request(session))
+    assert outcome.ok and outcome.record.train["validation_fit"]["ok"]
+    scores = load_predictions(session, "r001", "validation")
+    assert len(scores) > 1000

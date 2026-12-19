@@ -1,7 +1,8 @@
-"""The final report: a ranked markdown table of every configuration tried.
+"""The final report: the shortlist on validation, then everything tried, ranked on dev.
 
 Built from the research log, which the harness writes. The LLM's own notes
-appear in their own section and are labelled as such.
+appear in their own section and are labelled as such. The report also says
+how much of each headline number luck alone could account for.
 """
 
 from __future__ import annotations
@@ -9,8 +10,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from .research_log import RunRecord, on_data, ranked
+from .noise import luck_allowance, sharpe_standard_error
+from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .session import Session
+from .shortlist import contenders
 
 
 def _num(value: float | None, digits: int = 3) -> str:
@@ -35,6 +38,191 @@ def _params(record: RunRecord) -> str:
     return ", ".join(bits) or "defaults"
 
 
+def _versus(record: RunRecord, baseline: RunRecord | None, metric: str, split: str) -> str:
+    """A run's lead over the baseline on one metric, as a table cell."""
+    if record.baseline:
+        return "baseline"
+    value = record.metric(metric, split)
+    base = baseline.metric(metric, split) if baseline is not None else None
+    if value is None or base is None:
+        return "n/a"
+    return f"{value - base:+.3f}"
+
+
+def _days(records: list[RunRecord], split: str) -> int | None:
+    """Trading days the referee scored on ``split``, taken from any result that has it."""
+    for record in records:
+        value = record.metric("n_days", split)
+        if value:
+            return int(value)
+    return None
+
+
+def _unscored_reason(record: RunRecord) -> str:
+    """Why a run that qualified on dev has no validation result."""
+    refit = record.train.get("validation_fit") or {}
+    if refit.get("ok") is False:
+        return f"its refit on all of train failed ({_cell(refit.get('error'), 300)})"
+    return "it has not been scored yet (`python -m agent.run --score-shortlist` does that)"
+
+
+def _validation_section(
+    order: list[RunRecord],
+    baseline: RunRecord | None,
+    metric: str,
+    shortlist: int,
+    qualified: list[RunRecord],
+    none_qualified: str | None,
+) -> list[str]:
+    """The shortlist table: runs chosen on dev, with their one validation score each.
+
+    ``qualified`` are the runs that may take a place (see
+    ``agent.shortlist.contenders``), best on dev first; ``none_qualified`` is
+    the reason when there are none.
+    """
+    lines = ["## Shortlist on validation", ""]
+    picks = [r for r in order if r.validated and not r.baseline]
+    if not picks:
+        if shortlist == 0:
+            reason = "Validation scoring is switched off (`--shortlist 0`)."
+        elif none_qualified:
+            reason = f"Nothing was scored on validation: {none_qualified}."
+        else:
+            reason = (
+                "No configuration has been scored on validation yet. A configuration is "
+                "scored there when a session ends normally, if it is among the best on dev "
+                "and beats the baseline there."
+            )
+        lines += [reason, ""]
+        if shortlist and not none_qualified:
+            lines += [f"- {r.run_id}: {_unscored_reason(r)}." for r in qualified[:shortlist]]
+            lines.append("")
+        return lines
+
+    dev_rank = {r.run_id: position for position, r in enumerate(order, 1)}
+    lines += [
+        "These configurations were chosen by their dev result alone, then refitted on fit and "
+        "dev together and scored on validation once. The researcher never saw these numbers.",
+        "",
+        f"| Dev rank | Run | Strategy | Model | Dev {metric} | Validation Sharpe | IC | CAGR | "
+        f"Max DD | Turnover | vs baseline (validation {metric}) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    rows = picks + ([baseline] if baseline is not None and baseline.validated else [])
+    for record in rows:
+        name = f"{record.run_id} (baseline)" if record.baseline else record.run_id
+        start = (
+            f"| {dev_rank.get(record.run_id, 'n/a')} | {name} | "
+            f"{_cell(record.strategy_file, 60)} | {record.model} | "
+            f"{_num(record.metric(metric))} | "
+        )
+        if not record.validation_valid:
+            flags = (record.validation or {}).get("flags") or []
+            lines.append(start + f"flagged invalid: {_cell(flags, 200)} | | | | | |")
+            continue
+        lines.append(
+            start + f"{_num(record.metric('sharpe', 'validation'))} | "
+            f"{_num(record.metric('ic', 'validation'), 4)} | "
+            f"{_pct(record.metric('cagr', 'validation'))} | "
+            f"{_pct(record.metric('max_drawdown', 'validation'))} | "
+            f"{_num(record.metric('turnover', 'validation'), 1)} | "
+            f"{_versus(record, baseline, metric, 'validation')} |"
+        )
+    lines.append("")
+
+    pick = picks[0]
+    # Runs that did better on dev than the pick but have no validation result.
+    ahead = [
+        r
+        for r in qualified
+        if not r.validated and dev_rank.get(r.run_id, 0) < dev_rank.get(pick.run_id, 0)
+    ]
+    called = (
+        f"Of the configurations scored on validation, **{pick.run_id}** is the best on dev."
+        if ahead
+        else f"The pick is **{pick.run_id}**, the best on dev."
+    )
+    if pick.validation_valid and baseline is not None and baseline.validation_valid:
+        lines.append(
+            f"{called} On validation its {metric} is "
+            f"{_num(pick.metric(metric, 'validation'))}, against "
+            f"{_num(baseline.metric(metric, 'validation'))} for the 12-1 momentum baseline "
+            f"({baseline.run_id})."
+        )
+    elif pick.validation_valid:
+        lines.append(
+            f"{called} On validation its {metric} is "
+            f"{_num(pick.metric(metric, 'validation'))}. There is no baseline to compare with."
+        )
+    else:
+        lines.append(
+            f"{called} It was flagged invalid by the referee on validation. Do not use it."
+        )
+    lines.append("")
+    if ahead:
+        lines.append("Ahead of it on dev, but without a validation result:")
+        lines.append("")
+        lines += [f"- {r.run_id}: {_unscored_reason(r)}." for r in ahead]
+        lines.append("")
+    return lines
+
+
+def _trust_section(
+    order: list[RunRecord], baseline: RunRecord | None, test_start: str
+) -> list[str]:
+    """How much luck and hindsight could be in the numbers above."""
+    lines = ["## How much to trust this", ""]
+    picks = [r for r in order if r.validated and not r.baseline]
+    reference = picks + ([baseline] if baseline is not None else [])
+
+    val_days = _days(reference, "validation")
+    val_error = sharpe_standard_error(val_days or 0)
+    if picks and val_error is not None:
+        best_of = luck_allowance(len(picks), val_days)
+        lines.append(
+            f"- Validation: {len(picks)} configuration(s) have been scored there on this data, "
+            f"over all sessions, each once. A Sharpe measured on that window ({val_days} "
+            f"trading days) has a standard error of about {val_error:.2f}, so a lead over the "
+            "baseline smaller than that is within noise. The pick's number is a fair "
+            "estimate, because it was chosen on dev. Choosing the best of the shortlist by "
+            f"its validation score is not: luck alone lifts the best of {len(picks)} by about "
+            f"{best_of:.2f}. Running further sessions until validation looks good is the same "
+            "mistake one level up, and every new shortlist entry adds a look."
+        )
+    else:
+        lines.append("- Validation: nothing has been scored there yet.")
+
+    dev_days = _days(order, "dev")
+    dev_error = sharpe_standard_error(dev_days or 0)
+    tries = [r for r in order if not r.baseline]
+    if tries and dev_error is not None:
+        best_of = luck_allowance(len(tries), dev_days)
+        lines.append(
+            f"- Dev: {len(tries)} configuration(s) were scored there, and the researcher saw "
+            f"every result. On that window ({dev_days} trading days) a Sharpe has a standard "
+            f"error of about {dev_error:.2f}, and the best of {len(tries)} tries with no real "
+            f"edge would still come out about {best_of:.2f} above the typical one (less if "
+            "the tries are variations of one idea). Dev numbers are for steering, not for "
+            "believing."
+        )
+    lines += [
+        "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
+        "and was not allowed to name a date, which stops the obvious ways of using that. It "
+        "is not watertight: code can still work out roughly where it is in history (by "
+        "counting days from the start of the data, say), and the choice of ideas can be "
+        "coloured by knowing what worked. Only results on data from after the model's "
+        "training cutoff are free of that.",
+        f"- The test period (from {test_start}) has not been touched. Use it once, on one "
+        "chosen configuration. If it lies before the model's training cutoff, the hindsight "
+        "caveat applies to it too.",
+        "- Sharpe, CAGR, drawdown and turnover are after the referee's trading costs. "
+        "In-sample IC is measured on the fit window against the run's own label horizon "
+        "and is shown only to spot overfitting.",
+        "",
+    ]
+    return lines
+
+
 def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
     cfg, splits, budget = session.config, session.splits, session.budget
     outcome = outcome or {}
@@ -46,8 +234,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     runs = on_data(all_runs, data_tag)
     metric = cfg.rank_by
     order = ranked(runs, metric)
-    baseline = next((r for r in reversed(list(runs.values())) if r.baseline and r.valid), None)
-    base_value = baseline.metric(metric) if baseline else None
+    baseline = latest_baseline(runs)
 
     lines: list[str] = ["# Research report", ""]
     if session.backend.synthetic:
@@ -77,7 +264,13 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append(f"- Session ended: {outcome['stop_reason']}")
     lines.append("")
 
-    lines += [f"## Ranked configurations (validation, by {metric})", ""]
+    qualified, none_qualified = contenders(session)
+    lines += _validation_section(order, baseline, metric, cfg.shortlist, qualified, none_qualified)
+    for run_id, error in (outcome.get("shortlist_errors") or {}).items():
+        lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
+    lines += _trust_section(order, baseline, splits.test_start)
+
+    lines += [f"## All configurations, ranked on dev by {metric}", ""]
     if not order:
         lines += ["No configuration has been evaluated yet.", ""]
     else:
@@ -87,45 +280,25 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for position, record in enumerate(order, 1):
-            value = record.metric(metric)
-            if record.baseline:
-                versus = "baseline"
-            elif base_value is None or value is None:
-                versus = "n/a"
-            else:
-                versus = f"{value - base_value:+.3f}"
             lines.append(
                 f"| {position} | {record.run_id} | {_cell(record.strategy_file, 60)} | "
                 f"{record.model} | {_num(record.metric('sharpe'))} | "
                 f"{_num(record.metric('ic'), 4)} | {_pct(record.metric('cagr'))} | "
                 f"{_pct(record.metric('max_drawdown'))} | {_num(record.metric('turnover'), 1)} | "
-                f"{versus} | {_num(record.train.get('train_ic'), 4)} | {_cell(record.hypothesis)} |"
+                f"{_versus(record, baseline, metric, 'dev')} | "
+                f"{_num(record.train.get('train_ic'), 4)} | {_cell(record.hypothesis)} |"
             )
         lines.append("")
         best = order[0]
-        if baseline is not None and best.run_id != baseline.run_id and base_value is not None:
+        if baseline is not None and best.run_id != baseline.run_id:
             lines.append(
-                f"Best: **{best.run_id}** with {metric} {_num(best.metric(metric))}, against "
-                f"{_num(base_value)} for the 12-1 momentum baseline ({baseline.run_id})."
+                f"Best on dev: **{best.run_id}** with {metric} {_num(best.metric(metric))}, "
+                f"against {_num(baseline.metric(metric))} for the 12-1 momentum baseline "
+                f"({baseline.run_id})."
             )
-        elif baseline is not None and best.run_id == baseline.run_id:
-            lines.append("Nothing tried so far beats the 12-1 momentum baseline.")
+        elif baseline is not None:
+            lines.append("Nothing tried so far beats the 12-1 momentum baseline on dev.")
         lines.append("")
-
-    scored = len(order)
-    lines += [
-        "## How much to trust this",
-        "",
-        f"- {scored} configuration(s) were scored on the same validation data. The best of "
-        "several tries is biased upwards, and the more that were tried, the larger the bias. "
-        "Treat the top row as a candidate, not a result.",
-        "- The test period has not been touched. It is the only clean check left, so use it "
-        "once, on one chosen configuration.",
-        "- Sharpe, CAGR, drawdown and turnover are after the referee's trading costs. "
-        "In-sample IC is measured on the training window against the run's own label horizon "
-        "and is shown only to spot overfitting.",
-        "",
-    ]
 
     flagged = [r for r in runs.values() if r.evaluated and not r.valid]
     if flagged:
@@ -217,14 +390,22 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
                 lines.append(f"- Features ({len(features)}): {_cell(', '.join(features), 400)}")
             if record.hypothesis:
                 lines.append(f"- Hypothesis: {_cell(record.hypothesis, 600)}")
-            if record.metrics:
+            refit = record.train.get("validation_fit") or {}
+            if refit.get("ok") is False:
+                lines.append(
+                    "- Refit on all of train (for validation) failed, so this run cannot be "
+                    f"shortlisted: {_cell(refit.get('error'), 400)}"
+                )
+            for label, metrics in (("Dev", record.metrics), ("Validation", record.validation)):
+                if not metrics:
+                    continue
                 shown = {
                     k: v
-                    for k, v in record.metrics.items()
+                    for k, v in metrics.items()
                     if isinstance(v, (int, float)) and not isinstance(v, bool)
                 }
                 lines.append(
-                    "- Validation: "
+                    f"- {label}: "
                     + ", ".join(f"{k} {_num(float(v), 4)}" for k, v in sorted(shown.items()))
                 )
             lines.append("")
@@ -232,8 +413,8 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     other = len(all_runs) - len(runs)
     if other:
         lines += [
-            f"_{other} run(s) in the log used a different dataset and are left out of this "
-            "report because their results are not comparable._",
+            f"_{other} run(s) in the log used a different dataset or different splits and are "
+            "left out of this report because their results are not comparable._",
             "",
         ]
     return "\n".join(lines)

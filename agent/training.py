@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -17,8 +19,12 @@ import pandas as pd
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .modelspec import validate_params
 from .research_log import RunRecord, fingerprint
+from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
 from .session import Session
 from .strategy_check import StrategyError, check_source
+
+# Folder inside a run directory where the validation phase works.
+VALIDATION_WORK_DIR = "validation_fit"
 
 MAX_SMOOTH_HALFLIFE = 63.0
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
@@ -148,14 +154,34 @@ def _claim_run_dir(session: Session) -> tuple[str, Path]:
         return run_id, out_dir
 
 
-def _launch(job_path: Path, timeout_s: int, n_jobs: int, tmp_dir: Path) -> tuple[int | None, str]:
+def ticker_seed(session: Session, source: str) -> int:
+    """Seed for relabelling tickers before strategy code sees them.
+
+    It mixes a secret kept in the harness's state folder with the strategy
+    source: the same file always gets the same labels, an edited file gets
+    new ones, and the LLM cannot work them out beforehand.
+    """
+    path = session.config.ticker_salt_path
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(secrets.token_hex(16), encoding="utf-8")
+    salt = path.read_text(encoding="utf-8").strip()
+    digest = hashlib.sha256(f"{salt}\n{source}".encode()).hexdigest()
+    return int(digest[:15], 16)
+
+
+def _launch(
+    job_path: Path, timeout_s: int, n_jobs: int, tmp_dir: Path, seed: int = 0
+) -> tuple[int | None, str]:
     """Run the runner. Returns (exit code or None on timeout, tail of stderr)."""
     try:
         done = subprocess.run(
             [sys.executable, "-m", "agent.runner", str(job_path)],
             cwd=PACKAGE_PARENT,
             env=_runner_env(n_jobs, tmp_dir),
-            stdin=subprocess.DEVNULL,
+            # The relabelling seed goes in on standard input, not in the job
+            # file, which strategy code could reach in its run directory.
+            input=json.dumps({"ticker_seed": seed}),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -165,6 +191,99 @@ def _launch(job_path: Path, timeout_s: int, n_jobs: int, tmp_dir: Path) -> tuple
     except subprocess.TimeoutExpired:
         return None, ""
     return done.returncode, (done.stderr or "")[-2000:]
+
+
+def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str, Any], float]:
+    """Run one phase of a training run in its own process. Returns (result, seconds).
+
+    The result always has ``ok``; when that is False it has ``error`` too.
+    """
+    out_dir = Path(job["out_dir"])
+    tmp_dir = out_dir / "tmp"
+    tmp_dir.mkdir()
+    job_path = out_dir / "job.json"
+    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    started = time.monotonic()
+    try:
+        code, stderr_tail = _launch(job_path, timeout_s, int(job["n_jobs"]), tmp_dir, seed)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    duration = round(time.monotonic() - started, 1)
+
+    result: dict[str, Any] = {}
+    result_path = out_dir / "result.json"
+    if code is None:
+        result = {"ok": False, "error": f"training timed out after {timeout_s}s"}
+    elif result_path.is_file():
+        try:
+            loaded = json.loads(result_path.read_text(encoding="utf-8"))
+            result = loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            result = {}
+    if not result:
+        message = f"the training process exited with code {code} and no result. {stderr_tail}"
+        result = {"ok": False, "error": message.strip()}
+    return result, duration
+
+
+# What is kept, for the human, from the phase that fits on train and scores validation.
+_VALIDATION_FIT_KEYS = (
+    "n_train_rows",
+    "n_train_days",
+    "lookahead_check",
+    "n_pred_rows",
+    "pred_days",
+    "validation_days",
+    "pred_coverage",
+)
+
+
+def _validation_phase(
+    dev_job: dict[str, Any], source: str, timeout_s: int, seed: int
+) -> dict[str, Any]:
+    """Refit on all of train and store the scores for validation. Never raises.
+
+    Runs in a folder of its own inside the run directory, which is the only
+    place its strategy code may write: the dev scores and the dev result next
+    door are out of its reach. It gets a fresh copy of the strategy source,
+    and anything the dev phase left where the validation scores go is removed
+    first, since the dev phase's strategy code could write in the run
+    directory. On success the scores are moved up beside the dev scores. On
+    failure there are none, the run cannot be shortlisted, and the report
+    says why. The return value is for the log and the report; the researcher
+    is never shown it.
+    """
+    run_dir = Path(dev_job["out_dir"])
+    work = run_dir / VALIDATION_WORK_DIR
+    final = run_dir / VALIDATION_PREDICTIONS
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        final.unlink(missing_ok=True)
+        work.mkdir()
+        snapshot = work / "strategy.py"
+        snapshot.write_text(source, encoding="utf-8")
+        job = {
+            **dev_job,
+            "phase": "validation",
+            "out_dir": str(work),
+            "strategy_path": str(snapshot),
+        }
+        result, duration = _run_phase(job, timeout_s, seed)
+        (run_dir / "validation_result.json").write_text(json.dumps(result), encoding="utf-8")
+        scores = work / VALIDATION_PREDICTIONS
+        if result.get("ok") and scores.is_file() and not scores.is_symlink():
+            scores.replace(final)
+            summary: dict[str, Any] = {"ok": True}
+            summary.update({k: result[k] for k in _VALIDATION_FIT_KEYS if k in result})
+        else:
+            error = str(result.get("error") or "no validation scores were produced")
+            summary = {"ok": False, "error": error[:1000]}
+        summary["duration_s"] = duration
+    except OSError as exc:
+        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return summary
 
 
 def train(session: Session, request: TrainRequest, source: str | None = None) -> TrainOutcome:
@@ -213,12 +332,11 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
 
     prices_path = session.prices_file()
     run_id, out_dir = _claim_run_dir(session)
-    tmp_dir = out_dir / "tmp"
-    tmp_dir.mkdir()
     snapshot = out_dir / "strategy.py"
     snapshot.write_text(source, encoding="utf-8")
     n_jobs = max(1, min(4, os.cpu_count() or 1))
     job = {
+        "phase": "dev",
         "prices_path": str(prices_path),
         "strategy_path": str(snapshot),
         "out_dir": str(out_dir),
@@ -231,6 +349,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "n_jobs": n_jobs,
         "splits": {
             "train_start": session.splits.train_start,
+            "fit_end": session.splits.fit_end,
+            "dev_start": session.splits.dev_start,
             "train_end": session.splits.train_end,
             "validation_start": session.splits.validation_start,
             "validation_end": session.splits.validation_end,
@@ -238,32 +358,17 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "protected_dirs": [str(p) for p in session.protected_dirs()],
         "private_dirs": [str(p) for p in _private_dirs()],
     }
-    job_path = out_dir / "job.json"
-    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    seed = ticker_seed(session, source)
 
     if not request.baseline:
         session.budget.use_run()
-    started = time.monotonic()
-    try:
-        code, stderr_tail = _launch(job_path, cfg.train_timeout_s, n_jobs, tmp_dir)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    duration = round(time.monotonic() - started, 1)
-
-    result: dict[str, Any] = {}
-    result_path = out_dir / "result.json"
-    if code is None:
-        result = {"ok": False, "error": f"training timed out after {cfg.train_timeout_s}s"}
-    elif result_path.is_file():
-        try:
-            loaded = json.loads(result_path.read_text(encoding="utf-8"))
-            result = loaded if isinstance(loaded, dict) else {}
-        except json.JSONDecodeError:
-            result = {}
-    if not result:
-        message = f"the training process exited with code {code} and no result. {stderr_tail}"
-        result = {"ok": False, "error": message.strip()}
-    ok = bool(result.get("ok")) and (out_dir / "predictions.parquet").is_file()
+    # Phase one: fitted on fit, scored on dev. This is the run as far as the
+    # researcher is concerned.
+    result, duration = _run_phase(job, cfg.train_timeout_s, seed)
+    ok = bool(result.get("ok")) and (out_dir / DEV_PREDICTIONS).is_file()
+    # The run directory was writable for the strategy code. Put the snapshot
+    # back, so that what is kept there is the code that was run.
+    snapshot.write_text(source, encoding="utf-8")
     error = None
     if not ok:
         error = str(result.get("error") or "training failed without an error message")
@@ -275,6 +380,12 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
     }
     train_info["duration_s"] = duration
+    if ok:
+        # Phase two: refitted on all of train, scored on validation, in a
+        # process and a folder of its own. Whatever happens there is kept for
+        # the shortlist and the human's report. It is not part of the outcome
+        # returned below, which the researcher reads.
+        train_info["validation_fit"] = _validation_phase(job, source, cfg.train_timeout_s, seed)
     session.log.append(
         "run",
         run_id=run_id,
@@ -298,11 +409,14 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     return TrainOutcome(ok=False, record=record, message=f"Run {run_id} failed: {error}")
 
 
-def load_predictions(session: Session, run_id: str) -> pd.Series:
-    """Read a run's validation scores, checking the file is what we expect."""
-    path = session.config.runs_dir / run_id / "predictions.parquet"
+_PREDICTION_FILES = {"dev": DEV_PREDICTIONS, "validation": VALIDATION_PREDICTIONS}
+
+
+def load_predictions(session: Session, run_id: str, split: str = "dev") -> pd.Series:
+    """Read a run's scores for dev or validation, checking the file is what we expect."""
+    path = session.config.runs_dir / run_id / _PREDICTION_FILES[split]
     if not path.is_file():
-        raise FileNotFoundError(f"no predictions stored for {run_id}")
+        raise FileNotFoundError(f"no {split} predictions stored for {run_id}")
     frame = pd.read_parquet(path)
     if list(frame.columns) != ["date", "ticker", "score"]:
         raise ValueError(f"unexpected prediction columns for {run_id}: {list(frame.columns)}")
@@ -311,11 +425,7 @@ def load_predictions(session: Session, run_id: str) -> pd.Series:
     return frame.set_index(["date", "ticker"])["score"].sort_index()
 
 
-def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
-    """Score a trained run on validation and record it. Returns (record, was_cached).
-
-    Raises RequestError if the run cannot be evaluated.
-    """
+def _trained_run(session: Session, run_id: str) -> RunRecord:
     runs = session.log.runs()
     record = runs.get(run_id)
     if record is None:
@@ -323,16 +433,41 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         raise RequestError(f"unknown run_id {run_id!r}. Recent runs: {known}")
     if record.status != "trained":
         raise RequestError(f"{run_id} failed in training, so there is nothing to evaluate")
+    return record
+
+
+def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
+    """Score a trained run on dev and record it. Returns (record, was_cached).
+
+    This is all the researcher's evaluate tool can reach.
+    Raises RequestError if the run cannot be evaluated.
+    """
+    record = _trained_run(session, run_id)
     if record.evaluated:
         return record, True
-    predictions = load_predictions(session, run_id)
-    metrics = session.backend.evaluate_validation(predictions)
-    session.log.append("eval", run_id=run_id, metrics=metrics)
+    metrics = session.backend.evaluate(load_predictions(session, run_id, "dev"), "dev")
+    session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
+    return session.log.runs()[run_id], False
+
+
+def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
+    """Score a trained run on validation and record it. Returns (record, was_cached).
+
+    Only the harness calls this, for the shortlist, when a session ends (see
+    ``agent.shortlist``). Every call is a look at validation, so a run is
+    never scored there twice.
+    """
+    record = _trained_run(session, run_id)
+    if record.validated:
+        return record, True
+    predictions = load_predictions(session, run_id, "validation")
+    metrics = session.backend.evaluate(predictions, "validation")
+    session.log.append("eval", run_id=run_id, split="validation", metrics=metrics)
     return session.log.runs()[run_id], False
 
 
 def prediction_similarity(session: Session, run_a: str, run_b: str) -> float | None:
-    """Mean daily rank correlation between two runs' validation scores.
+    """Mean daily rank correlation between two runs' dev scores.
 
     Close to 1 means the two are the same bet under different names.
     """
@@ -346,7 +481,7 @@ def prediction_similarity(session: Session, run_a: str, run_b: str) -> float | N
 
 
 def ensure_baseline(session: Session) -> RunRecord | None:
-    """Train and score 12-1 momentum once, outside the run budget."""
+    """Train 12-1 momentum once, outside the run budget, and score it on dev."""
     target = session.config.sandbox_dir / BASELINE_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(BASELINE_SOURCE, encoding="utf-8")
@@ -377,4 +512,5 @@ __all__ = [
     "prediction_similarity",
     "resolve_in_sandbox",
     "train",
+    "validate_run",
 ]

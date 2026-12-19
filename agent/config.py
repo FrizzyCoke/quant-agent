@@ -9,8 +9,12 @@ DEFAULT_MODEL = "claude-haiku-5-5"
 
 # Labels may look at most this many trading days ahead. The referee leaves a
 # gap of at least 21 trading days between segments, so a 21-day label that
-# starts inside the training window never reaches into validation.
+# starts inside one window never reaches into the next.
 MAX_HORIZON = 21
+
+# How many configurations, the best on dev, the harness scores on validation
+# when a session ends. Validation is looked at this rarely on purpose.
+DEFAULT_SHORTLIST = 3
 
 RANK_METRICS = ("sharpe", "ic", "cagr")
 
@@ -33,17 +37,30 @@ TARGET_CHOICES = ("xs_demean", "xs_rank", "raw")
 
 @dataclass(frozen=True)
 class Splits:
-    """Date boundaries, as ISO strings. Both ends of a window are inclusive."""
+    """Date boundaries, as ISO strings. Both ends of a window are inclusive.
+
+    The referee's train split is used in two parts. While the agent iterates,
+    models are fitted on ``fit`` (train_start to fit_end) and scored on ``dev``
+    (dev_start to train_end). A configuration that makes the shortlist is
+    refitted on all of train and scored on validation.
+    """
 
     train_start: str
-    train_end: str
+    fit_end: str
+    dev_start: str
+    train_end: str  # also the end of dev
     validation_start: str
     validation_end: str
     test_start: str
 
+    @property
+    def dev_end(self) -> str:
+        return self.train_end
+
     def describe(self) -> str:
         return (
-            f"train {self.train_start} to {self.train_end}, "
+            f"fit {self.train_start} to {self.fit_end}, "
+            f"dev {self.dev_start} to {self.dev_end}, "
             f"validation {self.validation_start} to {self.validation_end}, "
             f"test from {self.test_start} (sealed)"
         )
@@ -59,6 +76,7 @@ class AgentConfig:
     max_turns: int = 200
     horizon: int = MAX_HORIZON
     rank_by: str = "sharpe"
+    shortlist: int = DEFAULT_SHORTLIST
     train_timeout_s: int = 300
     tickers: list[str] | None = None
     start: str | None = None
@@ -78,6 +96,8 @@ class AgentConfig:
             raise ValueError(f"horizon must be between 1 and {MAX_HORIZON}")
         if self.rank_by not in RANK_METRICS:
             raise ValueError(f"rank_by must be one of {RANK_METRICS}")
+        if self.shortlist < 0:
+            raise ValueError("shortlist must be 0 or more")
 
     # The agent may read and write here, and nowhere else.
     @property
@@ -97,6 +117,11 @@ class AgentConfig:
     @property
     def log_path(self) -> Path:
         return self.state_dir / "research_log.jsonl"
+
+    # Secret that decides how tickers are relabelled for strategy code.
+    @property
+    def ticker_salt_path(self) -> Path:
+        return self.state_dir / "ticker_salt"
 
     @property
     def prices_path(self) -> Path:

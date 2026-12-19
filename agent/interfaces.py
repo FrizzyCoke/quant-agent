@@ -8,10 +8,12 @@ What it relies on:
 * ``data.loader.load_prices(tickers=None, start=None, end=None)`` returns a
   DataFrame indexed by (date, ticker) with at least a ``close`` column, and
   refuses dates in the sealed test period.
-* ``referee.evaluate.evaluate(predictions, split="validation")`` takes a Series
-  of scores indexed by (date, ticker), higher is better, and returns a flat
-  dict of metrics including ``valid`` and ``flags``.
-* ``referee.splits`` exports ``get_split_dates()`` and ``TEST_START``.
+* ``referee.evaluate.evaluate(predictions, split=...)`` takes a Series of
+  scores indexed by (date, ticker), higher is better, and returns a flat dict
+  of metrics including ``valid`` and ``flags``. It accepts ``"dev"`` and
+  ``"validation"``.
+* ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
+  result has the keys ``train``, ``fit``, ``dev`` and ``validation``.
 * ``data.store.data_dir()`` is where the price cache lives, and
   ``data.seal.UNSEAL_ENV_VAR`` names the variable that opens the test period.
 """
@@ -115,18 +117,33 @@ class Backend:
         dates = prices.index.get_level_values("date")
         return prices[dates <= end_stamp]
 
-    def evaluate_validation(self, predictions: pd.Series) -> dict[str, Any]:
-        """Score predictions on the validation split. There is no other split here."""
+    def window(self, split: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+        """Inclusive bounds of the two windows this backend can score."""
+        if split == "dev":
+            return pd.Timestamp(self.splits.dev_start), pd.Timestamp(self.splits.dev_end)
+        if split == "validation":
+            return (
+                pd.Timestamp(self.splits.validation_start),
+                pd.Timestamp(self.splits.validation_end),
+            )
+        if split == "test":
+            raise SealedTestError("the test split is sealed and cannot be scored from here")
+        raise ValueError(f"split must be 'dev' or 'validation', got {split!r}")
+
+    def evaluate(self, predictions: pd.Series, split: str) -> dict[str, Any]:
+        """Score predictions on dev or on validation. There is no other split here.
+
+        The agent's own tools only ever ask for dev. Validation is scored by
+        the harness, for the shortlist, when a session ends.
+        """
+        start, end = self.window(split)
         if not isinstance(predictions, pd.Series):
             raise TypeError("predictions must be a Series indexed by (date, ticker)")
         dates = predictions.index.get_level_values("date")
-        window = (dates >= pd.Timestamp(self.splits.validation_start)) & (
-            dates <= pd.Timestamp(self.splits.validation_end)
-        )
-        predictions = predictions[window]
+        predictions = predictions[(dates >= start) & (dates <= end)]
         if predictions.empty:
-            raise BackendError("no predictions fall inside the validation window")
-        raw = self.evaluate_fn(predictions.rename("score"), split="validation")
+            raise BackendError(f"no predictions fall inside the {split} window")
+        raw = self.evaluate_fn(predictions.rename("score"), split=split)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
         return {str(key).lower(): _clean_metric(value) for key, value in raw.items()}
@@ -170,8 +187,12 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
 
     try:
         dates = referee_splits.get_split_dates()
+        if dates["fit"][0] != dates["train"][0] or dates["dev"][1] != dates["train"][1]:
+            raise ValueError("fit and dev are expected to be the two parts of train")
         splits = Splits(
             train_start=_iso(dates["train"][0]),
+            fit_end=_iso(dates["fit"][1]),
+            dev_start=_iso(dates["dev"][0]),
             train_end=_iso(dates["train"][1]),
             validation_start=_iso(dates["validation"][0]),
             validation_end=_iso(dates["validation"][1]),

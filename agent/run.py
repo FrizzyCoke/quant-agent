@@ -1,9 +1,10 @@
 """Command line entry point.
 
-    python -m agent.run --goal "beat 12-1 momentum on validation" --budget 2
+    python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
 
-Starts one unattended research session and writes a ranked report at the end,
-whether the session finished, ran out of budget, or failed.
+Starts one unattended research session. When it ends, whether it finished or
+ran out of budget, the harness scores the shortlist on validation and writes
+the report. A session that failed gets its report but no look at validation.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from claude_agent_sdk import (
 from .config import (
     ALLOWED_TOOLS,
     DEFAULT_MODEL,
+    DEFAULT_SHORTLIST,
     FILE_TOOLS,
     MAX_HORIZON,
     MCP_SERVER,
@@ -42,6 +44,7 @@ from .interfaces import BackendError
 from .prompts import kickoff_prompt, system_prompt
 from .report import write_report
 from .session import Session
+from .shortlist import score_shortlist
 from .tools import build_server
 from .training import ensure_baseline
 
@@ -221,8 +224,29 @@ async def run_session(
     return outcome
 
 
+def _score_shortlist(session: Session, outcome: dict[str, Any], console: Console) -> None:
+    """Score the shortlist on validation. A failure here must not cost the report."""
+    if session.config.shortlist == 0:
+        console.say("[harness] validation scoring is off (--shortlist 0)")
+        return
+    try:
+        done = score_shortlist(session)
+    except Exception as exc:  # the report is still worth writing
+        outcome["shortlist_errors"] = {"shortlist": f"{type(exc).__name__}: {exc}"}
+        console.say(f"[harness] the shortlist could not be scored: {exc}")
+        return
+    outcome["shortlist_errors"] = done["errors"]
+    if done["shortlist"]:
+        console.say(
+            f"[harness] shortlist scored on validation: {', '.join(done['shortlist'])} "
+            f"({len(done['newly_scored'])} new look(s) at validation)"
+        )
+    else:
+        console.say(f"[harness] nothing was scored on validation: {done['reason']}")
+
+
 def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
-    """Whole workflow: baseline, agent loop, report. Blocking."""
+    """Whole workflow: baseline, agent loop, shortlist on validation, report. Blocking."""
     console = Console(config.quiet)
     session = Session.create(config)
     session.prices()  # fail here, with a clear message, if there is no price cache
@@ -237,17 +261,30 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
             record = ensure_baseline(session)
             if record is not None and record.evaluated:
                 console.say(
-                    f"[harness] baseline {record.run_id}: sharpe {record.metric('sharpe')}, "
-                    f"ic {record.metric('ic')}"
+                    f"[harness] baseline {record.run_id} on dev: sharpe "
+                    f"{record.metric('sharpe')}, ic {record.metric('ic')}"
                 )
             else:
                 console.say("[harness] the baseline could not be trained; see the report")
         outcome = anyio.run(run_session, session, transport, console)
     except KeyboardInterrupt:
-        outcome = {"stop_reason": "interrupted from the keyboard"}
+        outcome = {"stop_reason": "interrupted from the keyboard", "interrupted": True}
         console.say("\n[harness] interrupted, writing the report")
     finally:
-        write_report(session, outcome)
+        try:
+            if outcome and not (outcome.get("failed") or outcome.get("interrupted")):
+                _score_shortlist(session, outcome, console)
+            else:
+                # A look at validation is spent only when a session ran to its
+                # end: not after a failure, and not after Ctrl-C, where the
+                # human may want to carry on first.
+                console.say(
+                    "[harness] the session did not run to an end, so validation was not "
+                    "scored (`--score-shortlist` does that without running the agent)"
+                )
+        finally:
+            # Also reached when the scoring itself is interrupted.
+            write_report(session, outcome)
         console.say(f"\n[harness] {session.budget.status_line()}")
         console.say(f"[harness] ended: {outcome.get('stop_reason') or 'before the agent started'}")
         console.say(f"[harness] report: {config.report_path}")
@@ -257,7 +294,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m agent.run",
-        description="Run an unattended LLM research session and write a ranked report.",
+        description="Run an unattended LLM research session and write a report.",
     )
     parser.add_argument("--goal", help="What the agent should try to achieve, in plain words.")
     parser.add_argument(
@@ -284,7 +321,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--rank-by",
         choices=RANK_METRICS,
         default="sharpe",
-        help="Validation metric used to rank configurations.",
+        help="Metric used to rank configurations on dev and to choose the shortlist.",
+    )
+    parser.add_argument(
+        "--shortlist",
+        type=int,
+        default=DEFAULT_SHORTLIST,
+        help="How many configurations, the best on dev, are scored on validation when the "
+        f"session ends (default {DEFAULT_SHORTLIST}; 0 scores none).",
     )
     parser.add_argument(
         "--horizon",
@@ -317,10 +361,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Rewrite the report from the existing research log and exit.",
     )
+    parser.add_argument(
+        "--score-shortlist",
+        action="store_true",
+        help="Score the current shortlist on validation, rewrite the report and exit, "
+        "without running the agent. For after a session that was cut short.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Print nothing but errors.")
     args = parser.parse_args(argv)
-    if not args.goal and not args.report_only:
-        parser.error("--goal is required (unless --report-only)")
+    if not args.goal and not (args.report_only or args.score_shortlist):
+        parser.error("--goal is required (unless --report-only or --score-shortlist)")
     return args
 
 
@@ -336,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             max_turns=args.max_turns,
             horizon=args.horizon,
             rank_by=args.rank_by,
+            shortlist=args.shortlist,
             train_timeout_s=args.train_timeout,
             tickers=[t.strip() for t in args.tickers.split(",") if t.strip()]
             if args.tickers
@@ -345,9 +396,12 @@ def main(argv: list[str] | None = None) -> int:
             demo=args.demo,
             quiet=args.quiet,
         )
-        if args.report_only:
+        if args.report_only or args.score_shortlist:
             session = Session.create(config)
-            write_report(session, {"stop_reason": "report rebuilt from the log; no agent was run"})
+            outcome = {"stop_reason": "report rebuilt from the log; no agent was run"}
+            if args.score_shortlist:
+                _score_shortlist(session, outcome, Console(config.quiet))
+            write_report(session, outcome)
             print(f"report: {config.report_path}")
             return 0
         _, outcome = run_research(config)

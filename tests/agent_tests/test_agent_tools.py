@@ -53,12 +53,19 @@ def test_load_data_refuses_the_test_period(tools, session, args):
 
 def test_load_data_bad_requests(tools):
     assert call(tools.load_data({"end": "soon"}))["is_error"]
-    assert call(tools.load_data({"tickers": ["NOPE"]}))["is_error"]
+    assert call(tools.load_data({"start": "2023-06-01", "end": "2023-01-01"}))["is_error"]
     assert "is_error" not in call(
-        tools.load_data(
-            {"tickers": ["S01"], "start": "2020-01-01", "end": "2020-12-31", "preview_rows": 0}
-        )
+        tools.load_data({"start": "2020-01-01", "end": "2020-12-31", "preview_rows": 0})
     )
+
+
+def test_load_data_never_shows_a_ticker_name(tools, session):
+    assert "tickers" not in LOAD_DATA_SCHEMA["properties"]
+    real = set(session.prices().index.get_level_values("ticker"))
+    for args in ({}, {"preview_rows": 20}, {"start": "2016-01-01", "end": "2016-03-01"}):
+        body = text(call(tools.load_data(args)))
+        assert "names are hidden" in body and "id0" in body
+        assert not [name for name in real if name in body]
 
 
 def test_full_research_round(tools, session):
@@ -73,15 +80,24 @@ def test_full_research_round(tools, session):
     assert "is_error" not in trained, body
     assert "Trained r002" in body and 'run_id="r002"' in body and "Look-ahead check: passed" in body
     assert "1/5 training runs used" in body
-    # Validation results are not in the training output.
+    assert "features at 4 cut dates, finished scores at 2" in body
+    assert "validation_fit" not in body
+    # No backtest result of any kind is in the training output.
     assert "sharpe" not in body.lower()
 
     scored = call(tools.evaluate({"run_id": "r002"}))
     body = text(scored)
     assert "is_error" not in scored, body
+    assert f"r002 on dev ({session.splits.dev_start} to {session.splits.dev_end})" in body
     assert "sharpe" in body and "turnover" in body
     assert f"Baseline {baseline.run_id}" in body and "Best so far" in body
     assert "rank correlation of these scores with the baseline" in body
+    assert "scored on the same dev data" in body and "is what luck alone produces" in body
+    assert "You will not see those results" in body
+    # The run has scores stored for validation, but nothing has looked at them.
+    record = session.log.runs()["r002"]
+    assert record.evaluated and not record.validated
+    assert (session.config.runs_dir / "r002" / "validation_predictions.parquet").is_file()
 
     noted = call(
         tools.write_research_log(
@@ -132,8 +148,9 @@ def test_evaluate_errors(tools):
     assert call(tools.evaluate({}))["is_error"]
 
 
-def test_evaluate_has_no_way_to_reach_the_test_split(tools, session):
-    """Whatever is passed, the referee is only ever called with split='validation'."""
+@pytest.mark.parametrize("asked", ["test", "validation", "train"])
+def test_evaluate_only_ever_scores_dev(tools, session, asked):
+    """Whatever is passed, the tools only ever call the referee with split='dev'."""
     seen = []
     real = session.backend.evaluate_fn
 
@@ -143,9 +160,11 @@ def test_evaluate_has_no_way_to_reach_the_test_split(tools, session):
 
     session.backend.evaluate_fn = spy
     ensure_baseline(session)
-    call(tools.evaluate({"run_id": "r001", "split": "test"}))
-    assert [s for s, _ in seen] == ["validation"]
-    assert all(str(d.date()) <= session.splits.validation_end for _, d in seen)
+    body = text(call(tools.evaluate({"run_id": "r001", "split": asked})))
+    assert "r001 on dev" in body
+    assert [s for s, _ in seen] == ["dev"]
+    assert all(str(d.date()) <= session.splits.dev_end for _, d in seen)
+    assert not session.log.runs()["r001"].validated
 
 
 def test_invalid_run_is_flagged_and_not_ranked(tools, session):

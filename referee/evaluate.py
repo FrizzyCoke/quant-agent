@@ -3,7 +3,7 @@
     from referee.evaluate import evaluate, get_split_dates
 
     result = evaluate(predictions)                  # validation split
-    result = evaluate(predictions, split="train")
+    result = evaluate(predictions, split="dev")     # the part of train kept for iterating
 
 ``evaluate(predictions, split="test")`` scores the sealed test period and
 refuses to run unless the human owner has unsealed it (see data/seal.py).
@@ -23,7 +23,7 @@ from data import store
 from data.loader import load_prices
 from data.seal import SealedTestError, require_unsealed
 from referee.engine import DEFAULT_COST_BPS, MODES, score_predictions, to_wide
-from referee.splits import SPLITS, get_split_dates, split_bounds
+from referee.splits import WINDOWS, get_split_dates, split_bounds
 
 __all__ = ["SealedTestError", "evaluate", "get_split_dates"]
 
@@ -48,7 +48,9 @@ def evaluate(
         ``t`` may use information up to and including the close of ``t``. NaN
         means no opinion. Dates outside the split are ignored, so it is fine to
         pass predictions for the whole history.
-    split : "validation" (default), "train" or "test"
+    split : "validation" (default), "train", "fit", "dev" or "test"
+        "fit" and "dev" are the two parts of "train" (see referee/splits.py):
+        iterate on "dev" and keep "validation" for a shortlist.
         "test" is sealed and raises ``SealedTestError`` unless unsealed.
     mode : "long_short" (default) or "weights"
         "long_short": values are scores, higher = more attractive; the referee
@@ -74,8 +76,8 @@ def evaluate(
 
     Metrics that cannot be computed are NaN.
     """
-    if split not in SPLITS:
-        raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
+    if split not in WINDOWS:
+        raise ValueError(f"split must be one of {WINDOWS}, got {split!r}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     cost_bps = DEFAULT_COST_BPS if cost_bps is None else cost_bps

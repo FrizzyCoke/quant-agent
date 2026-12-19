@@ -75,7 +75,11 @@ def test_evaluate_only_sends_validation_dates(backend):
     )
     panel = make_demo_prices(n_tickers=4)  # includes training and test dates
     scores = pd.Series(1.0, index=panel.index)
-    metrics = spied.evaluate_validation(scores)
+    spied.evaluate(scores, "dev")
+    assert seen["split"] == "dev"
+    assert seen["dates"].min() >= pd.Timestamp(backend.splits.dev_start)
+    assert seen["dates"].max() <= pd.Timestamp(backend.splits.dev_end)
+    metrics = spied.evaluate(scores, "validation")
     assert seen["split"] == "validation"
     assert seen["dates"].min() >= pd.Timestamp(backend.splits.validation_start)
     assert seen["dates"].max() <= pd.Timestamp(backend.splits.validation_end)
@@ -94,10 +98,22 @@ def test_evaluate_only_sends_validation_dates(backend):
 
 def test_evaluate_rejects_bad_input(backend):
     with pytest.raises(TypeError):
-        backend.evaluate_validation([1, 2, 3])
+        backend.evaluate([1, 2, 3], "dev")
+    before_dev = backend.load_prices(end="2016-06-30")["close"]
+    with pytest.raises(BackendError):
+        backend.evaluate(before_dev, "dev")
     train_only = backend.load_prices(end="2019-01-01")["close"]
     with pytest.raises(BackendError):
-        backend.evaluate_validation(train_only)
+        backend.evaluate(train_only, "validation")
+
+
+def test_evaluate_only_knows_dev_and_validation(backend):
+    scores = backend.load_prices()["close"]
+    with pytest.raises(SealedTestError):
+        backend.evaluate(scores, "test")
+    for split in ("train", "fit", "all", ""):
+        with pytest.raises(ValueError):
+            backend.evaluate(scores, split)
 
 
 def test_validate_prices(backend):
@@ -123,6 +139,9 @@ def test_the_backend_is_the_real_data_layer_and_referee(backend, tmp_path):
     assert SealedTestError is data.seal.SealedTestError
     dates = get_split_dates()
     assert backend.splits.train_start == str(dates["train"][0])[:10]
+    assert backend.splits.fit_end == str(dates["fit"][1])[:10]
+    assert backend.splits.dev_start == str(dates["dev"][0])[:10]
+    assert backend.splits.dev_end == backend.splits.train_end == str(dates["train"][1])[:10]
     assert backend.splits.validation_end == str(dates["validation"][1])[:10]
     assert backend.splits.test_start == TEST_START.date().isoformat()
     # The demo cache holds test-period rows, behind the data layer's own seal.
@@ -140,9 +159,10 @@ def test_the_referee_scores_what_the_backend_sends(backend):
     future = close.shift(-2) / close.shift(-1) - 1  # the return the referee pays on
     scores = future.stack().rename("score")
     scores.index.names = ["date", "ticker"]
-    good = backend.evaluate_validation(scores)
-    bad = backend.evaluate_validation(-scores)
+    good = backend.evaluate(scores, "validation")
+    bad = backend.evaluate(-scores, "validation")
     assert good["split"] == "validation"
+    assert backend.evaluate(scores, "dev")["split"] == "dev"
     assert good["ic"] > 0.9 and bad["ic"] < -0.9
     assert good["sharpe"] > 5 > -5 > bad["sharpe"]
     assert good["valid"] is False and good["flags"]  # too good to be true

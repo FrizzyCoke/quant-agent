@@ -85,6 +85,7 @@ def test_full_session_with_guards(tmp_path):
 
     # results[i] is what the model saw after step i-1.
     assert "12 tickers" in results[1]["text"] and not results[1]["is_error"]
+    assert "S00" not in results[1]["text"] and "id0" in results[1]["text"]  # names are hidden
     assert "build_features" in results[2]["text"]  # read inside sandbox
     assert (
         results[3]["is_error"] and "outside the sandbox" in results[3]["text"]
@@ -94,28 +95,53 @@ def test_full_session_with_guards(tmp_path):
     assert results[6]["is_error"] and "Bash" in results[6]["text"]  # no shell
     assert results[7]["is_error"]  # no web
     assert "Trained r002" in results[8]["text"]
-    assert "sharpe" in results[9]["text"] and "Baseline r001" in results[9]["text"]
-    assert results[10]["is_error"] and "sealed" in results[10]["text"]  # split=test
-    assert results[11]["is_error"] and "sealed" in results[11]["text"]  # test dates
-    assert results[12]["text"] == "Noted."
+    assert "r002 on dev" in results[9]["text"] and "Baseline r001" in results[9]["text"]
+    assert results[10]["is_error"] and "scored by the harness" in results[10]["text"]  # validation
+    assert results[11]["is_error"] and "sealed" in results[11]["text"]  # split=test
+    assert results[12]["is_error"] and "sealed" in results[12]["text"]  # test dates
+    assert not results[13]["is_error"]  # the dated strategy can be written
+    assert "point in history" in results[14]["text"]  # but not trained
+    assert "Ranked by dev sharpe" in results[15]["text"]
+    assert results[16]["text"] == "Noted."
 
     assert not summary["evil_exists"]
     assert summary["runs"] == ["r001", "r002"] and summary["runs_used"] == 1
-    assert summary["blocked"] == ["Read", "Write", "mcp__quant__evaluate", "mcp__quant__load_data"]
+    assert summary["blocked"] == [
+        "Read",
+        "Write",
+        "mcp__quant__evaluate",
+        "mcp__quant__evaluate",
+        "mcp__quant__load_data",
+    ]
 
     # The Stop hook pushed the agent on twice before letting it finish.
-    assert summary["n_requests"] == 15
+    assert summary["n_requests"] == 19
     assert summary["outcome"]["stop_reason"] == "the agent finished"
     assert "one idea tried" in summary["outcome"]["final_text"]
 
     # Our running cost estimate agrees with what Claude Code reports.
     assert summary["reported_usd"] == pytest.approx(summary["estimated_usd"], rel=0.02)
 
+    # Validation was scored by the harness, after the agent had finished, and
+    # nothing the model was shown came from it.
+    assert summary["evals"] == [
+        ["r001", "dev"],
+        ["r002", "dev"],
+        ["r001", "validation"],
+        ["r002", "validation"],
+    ]
+    seen = " ".join(r["text"] for r in results if r)
+    assert "Shortlist on validation" not in seen
+    assert len(summary["validation_sharpes"]) == 2
+    assert not any(number in seen for number in summary["validation_sharpes"])
+
     report = summary["report"]
-    assert "| 1 | r001 |" in report and "| 2 | r002 |" in report
-    assert "Nothing tried so far beats the 12-1 momentum baseline." in report
-    assert "The guard refused 4 tool call(s)" in report
-    assert "hypothesis refuted" in report
+    assert "## Shortlist on validation" in report and "The pick is **r002**" in report
+    assert "## How much to trust this" in report
+    assert "| 1 | r002 |" in report and "| 2 | r001 |" in report
+    assert "Best on dev: **r002**" in report
+    assert "The guard refused 5 tool call(s)" in report
+    assert "hypothesis supported" in report
     assert "synthetic" in report
 
 
