@@ -13,7 +13,17 @@ from baselines.run import format_table, run_baselines
 from baselines.run import main as baselines_main
 from baselines.strategies import buy_and_hold, equal_weight, momentum_12_1
 from data.loader import load_prices
-from referee.evaluate import evaluate, get_split_dates
+from data.seal import SealedTestError
+from referee.engine import performance
+from referee.evaluate import (
+    compare,
+    evaluate,
+    evaluate_with_returns,
+    get_split_dates,
+    read_daily_returns,
+    read_log,
+)
+from referee.significance import sharpe_lead_test
 
 EXPECTED_KEYS = {
     "split", "mode", "start", "end", "n_days", "valid", "flags", "warnings",
@@ -165,3 +175,137 @@ def test_baselines_run_end_to_end(cache, capsys):
     # The sealed split is refused with a message, not a traceback.
     assert baselines_main(["--split", "test"]) == 2
     assert "sealed test period" in capsys.readouterr().err
+
+
+# --- daily returns and the paired comparison --------------------------------------
+def reversal(prices):
+    close = prices["close"].unstack("ticker")
+    return -(close / close.shift(5) - 1)
+
+
+def test_daily_returns_reproduce_the_metrics(cache):
+    prices = load_prices()
+    result, daily = evaluate_with_returns(momentum_12_1(prices), "validation")
+
+    start, end = get_split_dates()["validation"]
+    assert len(daily) == result["n_days"]
+    assert daily.index[0].date().isoformat() == result["start"] >= start
+    assert daily.index[-1].date().isoformat() == result["end"] <= end
+    assert result["sharpe"] == pytest.approx(performance(daily["net"])["sharpe"])
+    assert result["cagr"] == pytest.approx(performance(daily["net"])["cagr"])
+    assert result["max_drawdown"] == pytest.approx(performance(daily["net"])["max_drawdown"])
+    assert result["sharpe_gross"] == pytest.approx(performance(daily["gross"])["sharpe"])
+    assert result["turnover"] == pytest.approx(daily["traded"].mean() * 252)
+    cost = daily["traded"] * result["cost_bps"] / 1e4
+    assert (daily["gross"] - daily["net"]).to_numpy() == pytest.approx(cost.to_numpy())
+
+    # One call, one look on record, and the same numbers as evaluate().
+    assert len(read_log()) == 1
+    again = evaluate(momentum_12_1(prices), "validation")
+    assert again == result and len(read_log()) == 2
+
+
+def test_evaluate_saves_the_daily_returns_when_given_a_path(cache, tmp_path):
+    prices = load_prices()
+    path = tmp_path / "kept" / "momentum_dev.parquet"  # the folder does not exist yet
+    result = evaluate(momentum_12_1(prices), "dev", returns_path=path)
+
+    saved = read_daily_returns(path)
+    _, daily = evaluate_with_returns(momentum_12_1(prices), "dev")
+    pd.testing.assert_frame_equal(saved, daily, check_freq=False)
+    assert result["sharpe"] == pytest.approx(performance(saved["net"])["sharpe"])
+    assert not any("could not be saved" in warning for warning in result["warnings"])
+    assert not list(path.parent.glob("*.tmp"))
+
+    # Without a path nothing is written anywhere.
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    evaluate(momentum_12_1(prices), "dev")
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+def test_a_result_survives_when_its_returns_cannot_be_saved(cache, tmp_path):
+    blocker = tmp_path / "a_file"
+    blocker.write_text("not a folder")
+    result = evaluate(momentum_12_1(load_prices()), "dev", returns_path=blocker / "x.parquet")
+    assert result["valid"] is True and math.isfinite(result["sharpe"])
+    assert any("daily returns could not be saved" in w for w in result["warnings"])
+    assert len(read_log()) == 1  # the look happened and is on record
+
+
+def test_read_daily_returns_rejects_other_files(cache, tmp_path):
+    path = tmp_path / "other.parquet"
+    pd.DataFrame({"date": pd.bdate_range("2020-01-01", periods=3), "score": 1.0}).to_parquet(path)
+    with pytest.raises(ValueError, match="unexpected columns"):
+        read_daily_returns(path)
+
+
+def test_compare_is_the_paired_test_on_the_two_sets_of_daily_returns(cache):
+    prices = load_prices()
+    ours, base = reversal(prices), momentum_12_1(prices)
+
+    found = compare(ours, base, "dev")
+
+    _, our_daily = evaluate_with_returns(ours, "dev")
+    _, base_daily = evaluate_with_returns(base, "dev")
+    expected = sharpe_lead_test(our_daily["net"], base_daily["net"])
+    assert {k: found[k] for k in expected} == expected
+    assert found["split"] == "dev" and found["valid"] is True and found["flags"] == []
+    assert found["sharpe"] == pytest.approx(evaluate(ours, "dev")["sharpe"])
+    assert found["benchmark_sharpe"] == pytest.approx(evaluate(base, "dev")["sharpe"])
+    assert found["lead"] == pytest.approx(found["sharpe"] - found["benchmark_sharpe"])
+
+    # Swapping the two mirrors the answer; a strategy cannot be compared with itself.
+    assert compare(base, ours, "dev")["lead"] == pytest.approx(-found["lead"])
+    with pytest.raises(ValueError, match="the same"):
+        compare(ours, ours, "dev")
+
+
+def test_compare_counts_as_two_looks_and_respects_the_seal(cache):
+    prices = load_prices()
+    compare(reversal(prices), momentum_12_1(prices))
+    log = read_log()
+    assert list(log["split"]) == ["validation", "validation"]
+
+    with pytest.raises(SealedTestError):
+        compare(reversal(prices), momentum_12_1(prices), "test")
+    assert len(read_log()) == 2
+
+
+def test_a_comparison_that_fails_uses_up_no_look(cache):
+    """No number comes back from a failed call, so it must not count as a look either."""
+    prices = load_prices()
+    ours, base = reversal(prices), momentum_12_1(prices)
+    held = buy_and_hold(prices, "SPY")
+    failures = [
+        lambda: compare(ours, base, benchmark_mode="weight"),  # a typo, found on the second side
+        lambda: compare(ours, held * 2, benchmark_mode="weights"),  # leveraged benchmark
+        lambda: compare(ours, ours),  # the same strategy twice
+        lambda: compare(ours, base, split="holdout"),
+    ]
+    for attempt in failures:
+        with pytest.raises(ValueError):
+            attempt()
+    assert len(read_log()) == 0
+    compare(ours, base)
+    assert len(read_log()) == 2
+
+
+def test_compare_scores_the_benchmark_in_its_own_mode(cache):
+    """A long-short idea against buy and hold: the benchmark is a set of weights."""
+    prices = load_prices()
+    found = compare(reversal(prices), buy_and_hold(prices, "SPY"), "dev", benchmark_mode="weights")
+    held = evaluate(buy_and_hold(prices, "SPY"), "dev", mode="weights")
+    assert found["benchmark_sharpe"] == pytest.approx(held["sharpe"])
+
+
+def test_compare_carries_the_flags_of_both_sides(cache):
+    """A leak on either side makes the comparison invalid."""
+    prices = load_prices()
+    close = prices["close"].unstack("ticker")
+    leak = close.shift(-2) / close.shift(-1) - 1  # the return the position will earn
+    honest = momentum_12_1(prices)
+
+    ours = compare(leak, honest, "dev")
+    assert ours["valid"] is False and ours["flags"] and "benchmark" not in ours["flags"][0]
+    theirs = compare(honest, leak, "dev")
+    assert theirs["valid"] is False and theirs["flags"][0].startswith("benchmark: ")

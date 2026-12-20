@@ -1,7 +1,11 @@
-"""The only place that knows the shape of the data layer and the referee.
+"""The place that knows the shape of the data layer and the referee.
 
-Everything else in the agent goes through :class:`Backend`, so if
-``data.loader`` or ``referee.evaluate`` change, this is the file to edit.
+Everything in the agent that loads prices or scores predictions goes through
+:class:`Backend`, so if ``data.loader`` or ``referee.evaluate`` change, this is
+the file to edit. (Two modules use other parts of the referee directly, neither
+of which loads or scores anything: ``agent.runner`` its replay check, and
+``agent.paired`` the saved daily returns and the tests in
+``referee.significance``.)
 
 What it relies on:
 
@@ -11,7 +15,8 @@ What it relies on:
 * ``referee.evaluate.evaluate(predictions, split=...)`` takes a Series of
   scores indexed by (date, ticker), higher is better, and returns a flat dict
   of metrics including ``valid`` and ``flags``. It accepts ``"dev"`` and
-  ``"validation"``.
+  ``"validation"``. Given ``returns_path=...`` it also saves the daily returns
+  behind the metrics there, for ``referee.evaluate.read_daily_returns``.
 * ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
   result has the keys ``train``, ``fit``, ``dev`` and ``validation``.
 * ``data.store.data_dir()`` is where the price cache lives, and
@@ -130,11 +135,14 @@ class Backend:
             raise SealedTestError("the test split is sealed and cannot be scored from here")
         raise ValueError(f"split must be 'dev' or 'validation', got {split!r}")
 
-    def evaluate(self, predictions: pd.Series, split: str) -> dict[str, Any]:
+    def evaluate(
+        self, predictions: pd.Series, split: str, returns_path: Path | None = None
+    ) -> dict[str, Any]:
         """Score predictions on dev or on validation. There is no other split here.
 
         The agent's own tools only ever ask for dev. Validation is scored by
-        the harness, for the shortlist, when a session ends.
+        the harness, for the shortlist, when a session ends. With
+        ``returns_path`` the referee also saves the daily returns there.
         """
         start, end = self.window(split)
         if not isinstance(predictions, pd.Series):
@@ -143,7 +151,8 @@ class Backend:
         predictions = predictions[(dates >= start) & (dates <= end)]
         if predictions.empty:
             raise BackendError(f"no predictions fall inside the {split} window")
-        raw = self.evaluate_fn(predictions.rename("score"), split=split)
+        extra = {} if returns_path is None else {"returns_path": returns_path}
+        raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
         return {str(key).lower(): _clean_metric(value) for key, value in raw.items()}

@@ -18,6 +18,7 @@ from referee.engine import (
     performance,
     rank_ic,
     score_predictions,
+    score_with_daily_returns,
     to_wide,
 )
 
@@ -68,6 +69,49 @@ def test_buy_and_hold_matches_hand_calculation():
     assert result["valid"] is True
     assert result["coverage"] == 1.0
     assert result["cost_bps"] == 10.0
+
+
+def test_daily_returns_by_hand():
+    """The same buy and hold, day by day: the series every metric is computed from."""
+    close = table({"A": [100, 110, 99, 108.9, 120, 114, 114, 125.4]})
+    weights = table({"A": [1.0] * 8})
+
+    result, daily = score_with_daily_returns(
+        weights, close, close.index[0], mode="weights", cost_bps=10
+    )
+
+    gross = [-0.10, 0.10, 120 / 108.9 - 1, -0.05, 0.0, 0.10]
+    assert list(daily.columns) == ["gross", "net", "traded"]
+    # One row per scored day, dated by the prediction (its return comes two days later).
+    assert daily.index.equals(close.index[:6]) and daily.index.name == "date"
+    assert daily["gross"].tolist() == pytest.approx(gross)
+    assert daily["traded"].tolist() == pytest.approx([1.0, 0, 0, 0, 0, 0])  # bought once
+    assert daily["net"].tolist() == pytest.approx([gross[0] - 0.001, *gross[1:]])
+
+    # The metrics are functions of these rows and nothing else.
+    assert result == score_predictions(weights, close, close.index[0], mode="weights", cost_bps=10)
+    assert result["sharpe"] == pytest.approx(performance(daily["net"])["sharpe"])
+    assert result["sharpe_gross"] == pytest.approx(performance(daily["gross"])["sharpe"])
+    assert result["cagr"] == pytest.approx(performance(daily["net"])["cagr"])
+    assert result["turnover"] == pytest.approx(daily["traded"].mean() * 252)
+
+
+def test_daily_returns_cover_the_same_days_whatever_is_predicted():
+    """Two strategies on the same prices and window can always be paired day by day."""
+    rng = np.random.default_rng(0)
+    close = table({name: 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 30))) for name in "ABCDEF"})
+    full = pd.DataFrame(rng.normal(size=close.shape), index=close.index, columns=close.columns)
+    sparse = full.iloc[10:20]  # scores on a third of the days only
+
+    _, one = score_with_daily_returns(full, close, close.index[0])
+    _, other = score_with_daily_returns(sparse, close, close.index[0])
+
+    assert one.index.equals(other.index) and len(one) == 28
+    in_cash = other.index.difference(sparse.index)
+    # Without a score the book is flat, and so is the day the book is closed
+    # (it pays the cost of closing, which lands on that day).
+    assert (other.loc[in_cash, "gross"] == 0).all()
+    assert (other.loc[in_cash, "traded"] > 0).sum() == 1
 
 
 def test_costs_are_zero_when_cost_bps_is_zero():

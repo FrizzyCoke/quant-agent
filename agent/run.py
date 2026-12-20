@@ -30,7 +30,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from .audit import noise_check, overall_verdict
+from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
 from .config import (
     ALLOWED_TOOLS,
@@ -254,7 +254,8 @@ def _audit_shortlist(session: Session, outcome: dict[str, Any], console: Console
     runs = on_data(session.log.runs(), session.data_tag())
     baseline = latest_baseline(runs)
     for run_id in done["audited"]:
-        verdict = overall_verdict(runs[run_id], noise_check(runs[run_id], baseline))
+        noise = validation_noise(session, runs[run_id], baseline)
+        verdict = overall_verdict(runs[run_id], noise)
         console.say(f"[auditor] {describe(runs[run_id], verdict)}")
     for run_id, error in done["errors"].items():
         console.say(f"[auditor] {run_id} was not audited: {error}")

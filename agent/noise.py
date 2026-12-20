@@ -10,6 +10,11 @@ They turn "the best of twenty is flattered by luck" into a figure to hold a
 result against. The second assumes the tries are unrelated; tries that are
 variations of one idea move together, which makes the true figure smaller.
 It is a yardstick, not a test.
+
+The tests are in ``referee.significance`` and need the strategies' daily
+returns (``agent.paired`` runs them on what the referee saved). These rules of
+thumb need only a day count, so they give the scale of the problem up front
+and stand in for a run that has no returns stored.
 """
 
 from __future__ import annotations

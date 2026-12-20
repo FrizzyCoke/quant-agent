@@ -145,6 +145,13 @@ class AgentConfig:
     def runs_dir(self) -> Path:
         return self.state_dir / "runs"
 
+    # Daily returns of each scored run, saved by the referee, for the paired
+    # test against the baseline. Not in the run directories: strategy code can
+    # write there, and these files must be the referee's alone.
+    @property
+    def returns_dir(self) -> Path:
+        return self.state_dir / "returns"
+
     # What the auditor was shown for each run it reviewed, kept for the human.
     @property
     def audits_dir(self) -> Path:

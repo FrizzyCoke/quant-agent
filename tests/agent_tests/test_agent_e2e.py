@@ -97,6 +97,7 @@ def test_full_session_with_guards(tmp_path):
     assert results[7]["is_error"]  # no web
     assert "Trained r002" in results[8]["text"]
     assert "r002 on dev" in results[9]["text"] and "Baseline r001" in results[9]["text"]
+    assert "Paired test against the baseline on the daily dev returns" in results[9]["text"]
     assert results[10]["is_error"] and "scored by the harness" in results[10]["text"]  # validation
     assert results[11]["is_error"] and "sealed" in results[11]["text"]  # split=test
     assert results[12]["is_error"] and "sealed" in results[12]["text"]  # test dates
@@ -147,6 +148,10 @@ def test_full_session_with_guards(tmp_path):
     sent = audit["seen"]
     assert "close.shift(skip) / close.shift(look) - 1" in sent
     assert all(number in sent for number in summary["validation_sharpes"])
+    # The harness's paired tests, on validation and on dev, are part of the case.
+    assert "paired test on the daily returns: standard error of the lead" in sent
+    assert "taken on its own: standard error" in sent  # the same test on dev
+    assert "It is the only try, so no search to allow for." in sent
     for words in (
         "steadier than over one",  # the hypothesis
         "beat the baseline on dev",  # the note
@@ -187,6 +192,10 @@ def test_full_session_with_guards(tmp_path):
     assert "- Snooping, concern: One of five lookbacks was picked after seeing dev." in report
     assert "## Shortlist on validation" in report and "The pick is **r002**" in report
     assert "## How much to trust this" in report
+    assert "| Run | Validation Sharpe lead | Standard error | t | p |" in report
+    assert "The test that counts is the pick's (r002)" in report
+    assert "The one try, r002, leads the baseline by" in report
+    assert "(lead " in report and ", p 0." in report  # the audit table's noise column
     assert "| 1 | r002 |" in report and "| 2 | r001 |" in report
     assert "Best on dev: **r002**" in report
     assert "The guard refused 5 tool call(s)" in report

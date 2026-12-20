@@ -14,12 +14,14 @@ from typing import Any
 from .audit import (
     CHECK_TITLES,
     CHECKS,
+    CLEAR_P_VALUE,
     VERDICT_RULE,
     check_result,
-    noise_check,
     overall_verdict,
+    validation_noise,
 )
 from .noise import luck_allowance, sharpe_standard_error
+from .paired import best_of, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .session import Session
 from .shortlist import contenders
@@ -185,6 +187,7 @@ def _not_audited_reason(record: RunRecord, errors: dict[str, str]) -> str:
 
 
 def _audit_section(
+    session: Session,
     order: list[RunRecord],
     baseline: RunRecord | None,
     audit_on: bool,
@@ -229,7 +232,7 @@ def _audit_section(
     verdicts: dict[str, str] = {}
     noises = {}
     for record in picks:
-        noise = noises[record.run_id] = noise_check(record, baseline)
+        noise = noises[record.run_id] = validation_noise(session, record, baseline)
         verdict = verdicts[record.run_id] = overall_verdict(record, noise)
         cells = " | ".join(check_result(record, name) or "n/a" for name in CHECKS)
         lines.append(f"| {record.run_id} | **{verdict}** | {cells} | {noise.label} |")
@@ -238,7 +241,8 @@ def _audit_section(
         f"How the verdict is formed: {VERDICT_RULE}. Leakage, snooping and bugs are the "
         "auditor's reading of the code and the results: an LLM's judgement, not a proof, "
         "and a pass means it found nothing, not that nothing is there. The noise column is "
-        "arithmetic done by the harness (see the next section for the yardstick).",
+        "arithmetic done by the harness: a paired test of the configuration against the "
+        "baseline on their daily returns (see the next section).",
         "",
     ]
     pick = picks[0]
@@ -276,27 +280,123 @@ def _audit_section(
     return lines
 
 
+def _paired_section(
+    session: Session, picks: list[RunRecord], baseline: RunRecord | None
+) -> tuple[list[str], dict[str, Any] | None]:
+    """The paired tests on validation, as a table. Returns it with the best-of test.
+
+    Empty when no shortlisted run has daily returns stored to test with.
+    """
+    tests = {r.run_id: lead_test(session, r, baseline, "validation") for r in picks}
+    if not any(tests.values()):
+        return [], None
+    versus = "the baseline" if baseline is not None else "zero"
+    lines = [
+        f"Is a lead over {versus} more than luck? Two Sharpe ratios measured on the same days "
+        "are not independent, so holding each against its own error bar does not answer that. "
+        "The harness compares the daily returns of the two, day by day (a paired test, see "
+        "`referee/significance.py`). The more a configuration moves with the baseline, the "
+        "more precisely its lead is known.",
+        "",
+        "| Run | Validation Sharpe lead | Standard error | t | p | 95% interval of the lead | "
+        "Correlation of daily returns | Reading |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for record in picks:
+        test = tests[record.run_id]
+        if test is None:
+            lines.append(
+                f"| {record.run_id} | no paired test: {_no_test_reason(record, baseline)} "
+                "| | | | | | |"
+            )
+            continue
+        noise = validation_noise(session, record, baseline)
+        words = {"clear": "clear of noise", "within": "within noise", "behind": "not ahead"}
+        alike = test.get("correlation")
+        lines.append(
+            f"| {record.run_id} | {test['lead']:+.2f} | {test['se']:.2f} | "
+            f"{test['tstat']:.2f} | {test['p_value']:.2f} | "
+            f"{test['ci_low']:+.2f} to {test['ci_high']:+.2f} | "
+            f"{'n/a' if alike is None else f'{alike:.2f}'} | "
+            f"{words.get(noise.state, 'not measurable')} |"
+        )
+    pick = picks[0]
+    lines += [
+        "",
+        "p is how often a lead at least this large would turn up if the configuration and "
+        f"{'the baseline were' if baseline is not None else 'doing nothing were'} in truth "
+        f"equally good. {CLEAR_P_VALUE:g} or less is read as clear of noise, which is the "
+        "usual line and still wrong one time in twenty. The standard error allows for "
+        "returns on neighbouring days being alike.",
+        "",
+    ]
+    best = best_of(session, picks, baseline, "validation") if len(picks) > 1 else None
+    counts = (
+        f"The test that counts is the pick's ({pick.run_id}): it was chosen on dev, before "
+        "validation was looked at."
+    )
+    if best is not None:
+        counts += (
+            f" Taking whichever of the {best['n_candidates']} does best on validation is a "
+            f"search of its own. Allowing for it, the strongest lead by t ({best['best']}, t "
+            f"{best['best_tstat']:.2f}) has p {best['p_value']:.2f}."
+        )
+    lines += [counts, ""]
+    return lines, best
+
+
+def _no_test_reason(record: RunRecord, baseline: RunRecord | None) -> str:
+    if not record.validation_valid:
+        return "the referee flagged its validation result"
+    if baseline is not None and not baseline.validation_valid:
+        return "the baseline has no valid validation result"
+    return (
+        "its daily returns, or the baseline's, are not stored (they were scored before "
+        "daily returns were kept)"
+    )
+
+
 def _trust_section(
-    order: list[RunRecord], baseline: RunRecord | None, test_start: str
+    session: Session, order: list[RunRecord], baseline: RunRecord | None, test_start: str
 ) -> list[str]:
     """How much luck and hindsight could be in the numbers above."""
     lines = ["## How much to trust this", ""]
     picks = [r for r in order if r.validated and not r.baseline]
     reference = picks + ([baseline] if baseline is not None else [])
 
+    paired, best_validation = _paired_section(session, picks, baseline) if picks else ([], None)
+    lines += paired
+
     val_days = _days(reference, "validation")
     val_error = sharpe_standard_error(val_days or 0)
     if picks and val_error is not None:
-        best_of = luck_allowance(len(picks), val_days)
+        if paired:
+            scale = (
+                f"One Sharpe ratio measured on that window ({val_days} trading days) has a "
+                f"standard error of about {val_error:.2f}; the standard error of a lead over "
+                "the baseline is in the table above."
+            )
+        else:
+            scale = (
+                "No paired test against the baseline could be made: no usable daily "
+                "validation returns are stored for these runs or for the baseline (runs "
+                "scored before daily returns were kept have none, and validation is not "
+                "scored twice). As a rule of thumb instead: a Sharpe measured on that window "
+                f"({val_days} trading days) has a standard error of about {val_error:.2f}, so "
+                "a lead over the baseline smaller than that is within noise."
+            )
+        if best_validation is not None:
+            luck = "the table above says what the best of them is worth once that is allowed for"
+        else:
+            best_of_k = luck_allowance(len(picks), val_days)
+            luck = f"luck alone lifts the best of {len(picks)} by about {best_of_k:.2f}"
         lines.append(
             f"- Validation: {len(picks)} configuration(s) have been scored there on this data, "
-            f"over all sessions, each once. A Sharpe measured on that window ({val_days} "
-            f"trading days) has a standard error of about {val_error:.2f}, so a lead over the "
-            "baseline smaller than that is within noise. The pick's number is a fair "
+            f"over all sessions, each once. {scale} The pick's number is a fair "
             "estimate, because it was chosen on dev. Choosing the best of the shortlist by "
-            f"its validation score is not: luck alone lifts the best of {len(picks)} by about "
-            f"{best_of:.2f}. Running further sessions until validation looks good is the same "
-            "mistake one level up, and every new shortlist entry adds a look."
+            f"its validation score is not: {luck}. Running further sessions until validation "
+            "looks good is the same mistake one level up, and every new shortlist entry adds "
+            "a look."
         )
     else:
         lines.append("- Validation: nothing has been scored there yet.")
@@ -305,14 +405,35 @@ def _trust_section(
     dev_error = sharpe_standard_error(dev_days or 0)
     tries = [r for r in order if not r.baseline]
     if tries and dev_error is not None:
-        best_of = luck_allowance(len(tries), dev_days)
+        best_dev = best_of(session, tries, baseline, "dev")
+        if best_dev is not None and best_dev["n_candidates"] == 1:
+            search = (
+                f"The one try, {best_dev['best']}, leads the baseline by "
+                f"{best_dev['best_lead']:+.2f} Sharpe (t {best_dev['best_tstat']:.2f} in the "
+                f"paired test). With no real edge a lead that strong turns up in "
+                f"{best_dev['p_value']:.0%} of histories."
+            )
+        elif best_dev is not None:
+            search = (
+                "Measured in its own standard errors, the strongest lead over the baseline "
+                f"there is {best_dev['best']}'s ({best_dev['best_lead']:+.2f} Sharpe, t "
+                f"{best_dev['best_tstat']:.2f} in the paired test). If none of the "
+                f"{tries_tested(best_dev)} had any edge over the baseline, the best of them "
+                f"would still look at least that strong in {best_dev['p_value']:.0%} of "
+                "histories. (The tries' daily returns are redrawn together, so variations of "
+                "one idea count as alike.)"
+            )
+        else:
+            luck = luck_allowance(len(tries), dev_days)
+            search = (
+                f"On that window ({dev_days} trading days) a Sharpe has a standard error of "
+                f"about {dev_error:.2f}, and the best of {len(tries)} tries with no real edge "
+                f"would still come out about {luck:.2f} above the typical one (less if the "
+                "tries are variations of one idea)."
+            )
         lines.append(
             f"- Dev: {len(tries)} configuration(s) were scored there, and the researcher saw "
-            f"every result. On that window ({dev_days} trading days) a Sharpe has a standard "
-            f"error of about {dev_error:.2f}, and the best of {len(tries)} tries with no real "
-            f"edge would still come out about {best_of:.2f} above the typical one (less if "
-            "the tries are variations of one idea). Dev numbers are for steering, not for "
-            "believing."
+            f"every result. {search} Dev numbers are for steering, not for believing."
         )
     lines += [
         "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
@@ -385,8 +506,8 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     lines += _validation_section(order, baseline, metric, cfg.shortlist, qualified, none_qualified)
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
-    lines += _audit_section(order, baseline, cfg.audit, audit_outcome)
-    lines += _trust_section(order, baseline, splits.test_start)
+    lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
+    lines += _trust_section(session, order, baseline, splits.test_start)
 
     lines += [f"## All configurations, ranked on dev by {metric}", ""]
     if not order:
@@ -394,19 +515,29 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     else:
         lines += [
             f"| Rank | Run | Strategy | Model | Sharpe | IC | CAGR | Max DD | Turnover | "
-            f"vs baseline ({metric}) | In-sample IC | Hypothesis |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|",
+            f"vs baseline ({metric}) | Paired t | In-sample IC | Hypothesis |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for position, record in enumerate(order, 1):
+            dev_test = lead_test(session, record, baseline, "dev") if baseline else None
             lines.append(
                 f"| {position} | {record.run_id} | {_cell(record.strategy_file, 60)} | "
                 f"{record.model} | {_num(record.metric('sharpe'))} | "
                 f"{_num(record.metric('ic'), 4)} | {_pct(record.metric('cagr'))} | "
                 f"{_pct(record.metric('max_drawdown'))} | {_num(record.metric('turnover'), 1)} | "
                 f"{_versus(record, baseline, metric, 'dev')} | "
+                f"{_num(dev_test['tstat'], 2) if dev_test else 'n/a'} | "
                 f"{_num(record.train.get('train_ic'), 4)} | {_cell(record.hypothesis)} |"
             )
         lines.append("")
+        if baseline is not None:
+            lines += [
+                "Paired t is the Sharpe lead over the baseline on dev divided by its standard "
+                "error, from the two strategies' daily returns. Below about 1.6 a lead is not "
+                "distinguishable from luck, and that is before allowing for the number of "
+                "tries.",
+                "",
+            ]
         best = order[0]
         if baseline is not None and best.run_id != baseline.run_id:
             lines.append(

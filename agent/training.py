@@ -17,7 +17,9 @@ from typing import Any
 import pandas as pd
 
 from .config import MAX_HORIZON, TARGET_CHOICES
+from .interfaces import BackendError
 from .modelspec import validate_params
+from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
 from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
 from .session import Session
@@ -444,10 +446,38 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
     """
     record = _trained_run(session, run_id)
     if record.evaluated:
+        _restore_dev_returns(session, record)
         return record, True
-    metrics = session.backend.evaluate(load_predictions(session, run_id, "dev"), "dev")
+    # The referee also saves the daily returns, for the paired test against
+    # the baseline (see agent/paired.py).
+    metrics = session.backend.evaluate(
+        load_predictions(session, run_id, "dev"),
+        "dev",
+        returns_path=fresh_returns_path(session.config, run_id, "dev"),
+    )
     session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
     return session.log.runs()[run_id], False
+
+
+def _restore_dev_returns(session: Session, record: RunRecord) -> None:
+    """Save the daily dev returns of a run that was scored before they were kept.
+
+    Without the baseline's, no run in the workspace could be tested against
+    it. Scoring the same stored scores on dev again tells nobody anything
+    new, and nothing is logged; a file that does not reproduce the logged
+    result is ignored by ``stored_returns`` anyway. Dev only: validation is
+    never scored twice, so its returns cannot be brought back this way.
+    """
+    if not record.valid or stored_returns(session, record, "dev") is not None:
+        return
+    try:
+        session.backend.evaluate(
+            load_predictions(session, record.run_id, "dev"),
+            "dev",
+            returns_path=fresh_returns_path(session.config, record.run_id, "dev"),
+        )
+    except (BackendError, ValueError, KeyError, OSError):
+        pass  # the result on record stands; only the paired test goes without
 
 
 def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
@@ -461,7 +491,11 @@ def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
     if record.validated:
         return record, True
     predictions = load_predictions(session, run_id, "validation")
-    metrics = session.backend.evaluate(predictions, "validation")
+    metrics = session.backend.evaluate(
+        predictions,
+        "validation",
+        returns_path=fresh_returns_path(session.config, run_id, "validation"),
+    )
     session.log.append("eval", run_id=run_id, split="validation", metrics=metrics)
     return session.log.runs()[run_id], False
 

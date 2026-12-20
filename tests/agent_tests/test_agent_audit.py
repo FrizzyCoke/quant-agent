@@ -193,7 +193,11 @@ def test_the_lead_over_the_baseline_is_held_against_the_noise_band(log):
     within = noise_for(log, "r002")
     assert within.state == "within" and within.lead == pytest.approx(0.25)
     assert within.band == pytest.approx(0.502, abs=0.001)
-    assert "a lead of +0.25, 0.5 times the noise band of 0.50: within noise" in within.text
+    assert (
+        "a lead of +0.25, 0.5 times the noise band of 0.50 (a rule of thumb, as no daily "
+        "returns are stored for a paired test): within noise"
+    ) in within.text
+    assert within.method == "yardstick" and within.p_value is None
     assert within.label == "within noise (lead +0.25, band 0.50)"
 
     clear = noise_for(log, "r003")

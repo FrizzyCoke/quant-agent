@@ -9,15 +9,17 @@ the part of that which is plain Python:
   everything the researcher wrote to explain itself (hypotheses, notes, the
   closing summary, file names, and the comments and docstrings in its code),
   so the auditor judges what the code does and not the case made for it;
-* the noise check: whether the lead over the baseline on validation is larger
-  than the yardstick in ``agent.noise``. That is arithmetic, so the harness
-  does it and the auditor is not asked to;
+* the noise check: whether the lead over the baseline on validation is more
+  than luck, by a paired test on the two strategies' daily returns
+  (``agent.paired``). That is arithmetic, so the harness does it and the
+  auditor is not asked to;
 * the rule that turns the auditor's three checks and the noise check into one
   verdict per configuration.
 
-Nothing here calls the referee or reads a price. Every number comes from the
-research log or from the dev scores a run already stored, so an audit never
-adds a look at validation and cannot reach the test period.
+Nothing here scores anything or reads a price. Every number comes from the
+research log, from the dev scores a run already stored, or from the daily
+returns the referee saved when it scored the run, so an audit never adds a
+look at validation and cannot reach the test period.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from functools import lru_cache
 from typing import Any
 
 from .noise import luck_allowance, sharpe_standard_error
+from .paired import best_of, lead_needed, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .session import Session
 from .training import prediction_similarity
@@ -43,8 +46,13 @@ RESULTS = ("ok", "concern", "fail")
 MAX_WHY_CHARS = 900
 MAX_SUMMARY_CHARS = 900
 
-# A lead over the baseline no larger than this many standard errors of the
-# Sharpe ratio counts as noise. One is the yardstick the report already uses.
+# The lead over the baseline is clear of noise when the paired test gives it a
+# p-value of this or less: a lead that large would turn up this rarely if the
+# run and the baseline were equally good. One-sided, the usual 5%.
+CLEAR_P_VALUE = 0.05
+# The rule of thumb for a run that has no daily returns stored (it was scored
+# before they were kept): a lead no larger than this many standard errors of a
+# single Sharpe ratio counts as noise.
 NOISE_BAND_SE = 1.0
 # Two runs whose dev scores rank the tickers this alike are versions of one bet.
 NEAR_COPY = 0.9
@@ -164,7 +172,7 @@ def _code_id(session: Session, run_id: str) -> str | None:
 class NoiseCheck:
     """Is the validation result distinguishable from luck? Worked out by the harness.
 
-    ``state`` is "clear" (the lead is larger than the band), "within",
+    ``state`` is "clear" (the lead is more than luck would give), "within",
     "behind" (no lead at all) or "unknown" (not scored, or not measurable).
     """
 
@@ -172,8 +180,13 @@ class NoiseCheck:
     text: str  # a full clause, for the case file and the report's detail
     # The Sharpe lead over the baseline, or over zero when there is no baseline.
     lead: float | None = None
+    # The lead it would have taken to be clear of noise.
     band: float | None = None
     against_baseline: bool = True
+    # "paired": the test on daily returns. "yardstick": the rule of thumb,
+    # for a run that has no daily returns stored.
+    method: str = "yardstick"
+    p_value: float | None = None
 
     @property
     def label(self) -> str:
@@ -182,17 +195,27 @@ class NoiseCheck:
             return "not measurable"
         words = {"clear": "clear of noise", "within": "within noise", "behind": "not ahead"}
         what = f"lead {self.lead:+.2f}" if self.against_baseline else f"Sharpe {self.lead:.2f}"
-        return f"{words[self.state]} ({what}, band {self.band:.2f})"
+        how = f"band {self.band:.2f}" if self.p_value is None else f"p {self.p_value:.2f}"
+        return f"{words[self.state]} ({what}, {how})"
 
 
-def noise_check(record: RunRecord, baseline: RunRecord | None) -> NoiseCheck:
-    """Hold a run's validation Sharpe against the baseline's and the noise band.
+def noise_check(
+    record: RunRecord, baseline: RunRecord | None, test: dict[str, Any] | None = None
+) -> NoiseCheck:
+    """Decide whether a run's validation Sharpe is ahead of the baseline's by more than luck.
 
-    The band is the standard error of a Sharpe ratio on a window that long
-    (``agent.noise``). It is a yardstick, not a test: the proper comparison
-    of two strategies needs their daily returns, which the referee does not
-    hand out. Sharpe is used whatever metric the runs are ranked by, because
-    that is what the yardstick is defined for.
+    ``test`` is the paired test of the two on their daily validation returns
+    (``agent.paired.lead_test``; ``validation_noise`` fetches it). The lead is
+    clear of noise when its p-value is ``CLEAR_P_VALUE`` or less.
+
+    Without a test (a run scored before daily returns were kept) the old rule
+    of thumb stands in: the lead is held against the standard error of one
+    Sharpe ratio on a window that long (``agent.noise``). That ignores how
+    much the run and the baseline move together, so it is too strict for a
+    variation on the baseline and too lenient for an unrelated strategy.
+
+    Sharpe is used whatever metric the runs are ranked by, because that is
+    what both are defined for.
     """
     if not record.validated:
         return NoiseCheck("unknown", "it has no validation result")
@@ -201,9 +224,8 @@ def noise_check(record: RunRecord, baseline: RunRecord | None) -> NoiseCheck:
     sharpe = record.metric("sharpe", "validation")
     days = record.metric("n_days", "validation")
     error = sharpe_standard_error(int(days or 0))
-    if sharpe is None or error is None:
+    if sharpe is None or (error is None and test is None):
         return NoiseCheck("unknown", "its validation result has no usable Sharpe ratio")
-    band = NOISE_BAND_SE * error
     if baseline is None:
         # No baseline in this workspace at all (`--no-baseline`): the question
         # left is whether the result differs from nothing.
@@ -225,12 +247,52 @@ def noise_check(record: RunRecord, baseline: RunRecord | None) -> NoiseCheck:
             f"a lead of {lead:+.2f}"
         )
     versus = baseline is not None
+    if test is not None:
+        return _paired_noise(compared, lead, test, versus)
+    band = NOISE_BAND_SE * error
     if lead <= 0:
         return NoiseCheck("behind", f"{compared}; it is not ahead at all", lead, band, versus)
     ratio = f"{lead / band:.1f} times the noise band of {band:.2f}"
+    how = "a rule of thumb, as no daily returns are stored for a paired test"
     if lead <= band:
-        return NoiseCheck("within", f"{compared}, {ratio}: within noise", lead, band, versus)
-    return NoiseCheck("clear", f"{compared}, {ratio}: clear of it", lead, band, versus)
+        return NoiseCheck(
+            "within", f"{compared}, {ratio} ({how}): within noise", lead, band, versus
+        )
+    return NoiseCheck("clear", f"{compared}, {ratio} ({how}): clear of it", lead, band, versus)
+
+
+def _paired_noise(compared: str, lead: float, test: dict[str, Any], versus: bool) -> NoiseCheck:
+    """The noise check when the paired test on daily returns is there to decide it."""
+    p_value, error = float(test["p_value"]), float(test["se"])
+    band = lead_needed(error, CLEAR_P_VALUE)
+    alike = test.get("correlation")
+    detail = (
+        f"paired test on the daily returns: standard error of the lead {error:.2f}, "
+        f"t {test['tstat']:.2f}, p {p_value:.2f}"
+    )
+    if alike is not None:
+        detail += f", daily returns correlate {alike:.2f} with the baseline's"
+    needed = (
+        f"clear of noise takes p of {CLEAR_P_VALUE:g} or less, here a "
+        f"{'lead' if versus else 'Sharpe'} of {band:.2f}"
+    )
+    common = {
+        "lead": lead,
+        "band": band,
+        "against_baseline": versus,
+        "method": "paired",
+        "p_value": p_value,
+    }
+    if lead <= 0:
+        return NoiseCheck("behind", f"{compared}; it is not ahead at all ({detail})", **common)
+    if p_value <= CLEAR_P_VALUE:
+        return NoiseCheck("clear", f"{compared}; {detail} ({needed}): clear of noise", **common)
+    return NoiseCheck("within", f"{compared}; {detail} ({needed}): within noise", **common)
+
+
+def validation_noise(session: Session, record: RunRecord, baseline: RunRecord | None) -> NoiseCheck:
+    """The noise check of a run, with the paired test when its returns are stored."""
+    return noise_check(record, baseline, lead_test(session, record, baseline, "validation"))
 
 
 # --- the verdict --------------------------------------------------------------
@@ -238,7 +300,7 @@ VERDICTS = ("pass", "caution", "reject", "not audited")
 VERDICT_RULE = (
     "reject if one of the auditor's checks failed or the referee flagged the result; "
     "caution if a check raised a concern or the lead over the baseline on validation is "
-    "not clear of the noise band; pass otherwise"
+    "not clear of noise; pass otherwise"
 )
 
 
@@ -302,6 +364,10 @@ class SearchRecord:
     dev_rank: int | None = None
     dev_lead: float | None = None  # Sharpe lead over the baseline on dev
     dev_allowance: float | None = None  # what the best of `tries` gets from luck
+    # Paired tests on the daily dev returns (see agent/paired.py), when they
+    # are stored: this run against the baseline, and the best of all tries.
+    dev_test: dict[str, Any] | None = None
+    dev_best: dict[str, Any] | None = None
     near_copies: list[str] = field(default_factory=list)
     same_code: list[str] = field(default_factory=list)
     baseline_similarity: float | None = None
@@ -323,6 +389,9 @@ def search_record(session: Session, record: RunRecord) -> SearchRecord:
     if sharpe is not None and base is not None:
         found.dev_lead = sharpe - base
     found.dev_allowance = luck_allowance(len(tries), int(record.metric("n_days") or 0))
+    if baseline is not None:
+        found.dev_test = lead_test(session, record, baseline, "dev")
+        found.dev_best = best_of(session, tries, baseline, "dev")
     own_code = _code_id(session, record.run_id)
     for other in runs.values():
         if other.run_id == record.run_id:
@@ -413,6 +482,48 @@ def _search_table(session: Session, record: RunRecord) -> list[str]:
     return lines
 
 
+def _dev_noise_lines(search: SearchRecord, run_id: str) -> list[str]:
+    """What the dev result is worth, given how many tries it was chosen from."""
+    seen = (
+        f"- Dev: {search.tries} configuration(s) were scored there and the researcher saw "
+        "every result."
+    )
+    lead = (
+        f"this run's lead over the baseline on dev is {search.dev_lead:+.2f}"
+        if search.dev_lead is not None
+        else "there is no baseline to measure this run's dev lead against"
+    )
+    test, best = search.dev_test, search.dev_best
+    if test is not None:
+        lead += (
+            f" (paired test on the daily returns, taken on its own: standard error "
+            f"{test['se']:.2f}, t {test['tstat']:.2f}, p {test['p_value']:.2f})"
+        )
+    if best is not None and best["n_candidates"] == 1 and test is not None:
+        return [
+            f"{seen} {lead[0].upper()}{lead[1:]}. It is the only try, so no search to allow for."
+        ]
+    if best is not None and test is not None and run_id in best["p_values"]:
+        strongest = (
+            "This run's is the strongest of them by t"
+            if best["best"] == run_id
+            else f"The strongest of them by t is {best['best']}'s, at {best['best_tstat']:.2f}"
+        )
+        return [
+            f"{seen} {lead[0].upper()}{lead[1:]}. Allowing for the search: if none of the "
+            f"{tries_tested(best)} had any edge over the baseline, the best of them would "
+            f"still show a lead at least as strong as this run's (t {test['tstat']:.2f}) in "
+            f"{best['p_values'][run_id]:.0%} of histories (the tries' daily returns redrawn "
+            f"together in blocks, so tries that are alike count as alike). {strongest}."
+        ]
+    if search.dev_allowance is not None:
+        return [
+            f"{seen} The best of that many with no edge at all lands about "
+            f"{search.dev_allowance:.2f} Sharpe above the typical one; {lead}."
+        ]
+    return []
+
+
 @dataclass
 class Case:
     """Everything the auditor is given about one run."""
@@ -435,7 +546,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
     runs = on_data(session.log.runs(), session.data_tag())
     baseline = latest_baseline(runs)
     code = strip_commentary(run_source(session, record.run_id))
-    noise = noise_check(record, baseline)
+    noise = validation_noise(session, record, baseline)
     search = search_record(session, record)
     info = record.train
     refit = info.get("validation_fit") or {}
@@ -504,17 +615,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
 
     lines += ["", "## Noise yardsticks (arithmetic by the harness)", ""]
     lines.append(f"- Validation: {noise.text}.")
-    if search.dev_allowance is not None:
-        lead = (
-            f"this run's lead over the baseline on dev is {search.dev_lead:+.2f}"
-            if search.dev_lead is not None
-            else "there is no baseline to measure this run's dev lead against"
-        )
-        lines.append(
-            f"- Dev: {search.tries} configuration(s) were scored there and the researcher saw "
-            f"every result. The best of that many with no edge at all lands about "
-            f"{search.dev_allowance:.2f} Sharpe above the typical one; {lead}."
-        )
+    lines += _dev_noise_lines(search, record.run_id)
 
     rank = f"{search.dev_rank} of {search.tries}" if search.dev_rank else "not ranked"
     lines += [

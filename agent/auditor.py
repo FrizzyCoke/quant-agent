@@ -24,7 +24,8 @@ What the auditor can do is deliberately almost nothing:
   into the human's report. The researcher's view of the log leaves it out.
 
 The auditor answers three questions (leakage, snooping, bugs). Whether the
-result is within the noise band is arithmetic, done by the harness.
+lead over the baseline is more than luck is arithmetic (a paired test on daily
+returns), done by the harness.
 """
 
 from __future__ import annotations
@@ -191,9 +192,10 @@ of it), and say why in a few sentences that point at line numbers and quote figu
 case file. Use only numbers that are in the case file. Do not fail a run on suspicion alone, and \
 do not pass one out of politeness: a human will act on what you write.
 
-Whether the lead over the baseline is inside the noise band is worked out by the harness and \
-reported next to your checks. You do not need to rule on it, though it belongs in your thinking \
-about snooping.
+Whether the lead over the baseline is more than luck is worked out by the harness, with a \
+paired test on the daily returns of the run and the baseline, and reported next to your checks. \
+A p-value there is the share of histories in which a lead that large would turn up with no real \
+difference. You do not need to rule on it, though it belongs in your thinking about snooping.
 
 # Finishing
 
