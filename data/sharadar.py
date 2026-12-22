@@ -128,7 +128,11 @@ def read_key(env_file: Path = ENV_FILE) -> str | None:
     key = os.environ.get(KEY_ENV_VAR, "").strip()
     if not key:
         try:
-            lines = Path(env_file).read_text(encoding="utf-8").splitlines()
+            raw = Path(env_file).read_bytes()
+            # Windows editors and PowerShell's ">" may write a byte order mark,
+            # or UTF-16. Either would otherwise hide the first line, or all of them.
+            utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+            lines = raw.decode("utf-16" if utf16 else "utf-8-sig").splitlines()
         except (OSError, UnicodeDecodeError):
             lines = []
         for line in lines:

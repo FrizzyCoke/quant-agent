@@ -404,6 +404,9 @@ python -m data.sharadar
 # 3. Check it, and score the baselines on it:
 python -m data.checks
 python -m baselines.run --split dev
+# 4. See whether an earlier result holds up on it, for example run r014 of the
+#    session in runs/real1, trained again unchanged next to the baseline:
+python -m agent.run --rerun runs/real1 r014 --workdir runs/sharadar1
 ```
 
 The command reads the ticker list through Sharadar's query interface and fetches the price and

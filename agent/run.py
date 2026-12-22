@@ -10,6 +10,11 @@ Starts one unattended research session. When it ends, whether it finished or
 ran out of budget, the harness scores the shortlist on validation, has the
 auditor review it, and writes the report. A session that failed gets its
 report but no look at validation and no audit.
+
+    python -m agent.run --rerun runs/real1 r014 --workdir runs/sharadar1
+
+trains one earlier configuration again, unchanged, on the data now in the
+cache, next to the baseline, without running the researcher (agent/rerun.py).
 """
 
 from __future__ import annotations
@@ -52,6 +57,7 @@ from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
 from .prompts import kickoff_prompt, system_prompt
 from .report import runs_on_other_data_only, set_aside_report, write_report
+from .rerun import read_source, score, train_again
 from .research_log import ResearchLog, latest_baseline, on_data
 from .session import Session
 from .settings import (
@@ -342,6 +348,111 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     return session, outcome
 
 
+def _results_line(label: str, record: Any, metric: str) -> str:
+    dev, validation = record.metric(metric), record.metric(metric, "validation")
+    shown = [f"dev {metric} {dev:.3f}" if dev is not None else f"no dev {metric}"]
+    if validation is not None:
+        shown.append(f"validation {validation:.3f}")
+    return f"[harness] {label}: {', '.join(shown)}"
+
+
+def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[Session, dict]:
+    """Baseline and one earlier configuration, unchanged, on the current data. Blocking.
+
+    No researcher runs. The auditor does, unless it is switched off.
+    """
+    console = Console(config.quiet)
+    source = read_source(source_workdir, run_id)  # fails here, before anything is written
+    session = Session.create(config)
+    session.prices()
+    if source.record.data_tag == session.data_tag():
+        raise ValueError(
+            f"{run_id} was made on exactly the data this command selects, so training it again "
+            "would only repeat its result. A rerun is for new data: build the new price cache "
+            "first, or give the --universe, --tickers or --start of the data to test on."
+        )
+    console.say(f"[harness] rerun of {run_id} from {source.workdir}, unchanged")
+    console.say(f"[harness] data: {session.backend.name}")
+    console.say(f"[harness] universe: {session.backend.universe_note(config.universe)}")
+    console.say(f"[harness] splits: {session.splits.describe()}")
+    console.say(f"[harness] workspace: {config.workdir}")
+    if not source.matches_log:
+        console.say(
+            "[harness] note: the stored code of the run could not be matched with the "
+            "fingerprint in its log, which a log from an earlier version of this program can "
+            "cause. The code is used as it was stored."
+        )
+    stranded = runs_on_other_data_only(session)
+    if stranded:
+        kept = set_aside_report(session)
+        console.say(
+            f"[harness] the {stranded} earlier run(s) in this workspace were made on other data. "
+            "They stay in the log but are not ranked or reused."
+            + (f" Their report is kept as {kept.name}." if kept else "")
+        )
+
+    metric = config.rank_by
+    outcome: dict[str, Any] = {
+        "stop_reason": f"rerun of {run_id} from {source.workdir}; the researcher was not run",
+        "failed": True,
+    }
+    session.log.append(
+        "session",
+        event="start",
+        goal=config.goal,
+        model="(none: rerun)",
+        max_runs=session.budget.max_runs,
+        budget_usd=session.budget.max_usd,
+        data=data_settings(config),
+    )
+    try:
+        baseline = None
+        if config.baseline:
+            console.say("[harness] training the 12-1 momentum baseline")
+            baseline = ensure_baseline(session)
+            if baseline is None or not baseline.valid:
+                baseline = None
+                console.say("[harness] the baseline could not be trained; see the report")
+        console.say(f"[harness] training {run_id} again ({source.record.model})")
+        trained = train_again(session, source)
+        if not trained.ok or trained.record is None:
+            console.say(f"[harness] {trained.message}")
+            return session, outcome
+        new_id = trained.record.run_id
+        outcome["shortlist_errors"] = score(session, source, new_id, baseline)
+        outcome["failed"] = False
+        runs = session.log.runs()
+        if any(r.validated and not r.baseline for r in runs.values()) and config.audit:
+            _audit_shortlist(session, outcome, console)
+        elif not config.audit:
+            console.say("[harness] the audit is off (--no-audit)")
+
+        runs = session.log.runs()
+        console.say("")
+        console.say(_results_line(f"{run_id} on the earlier data", source.record, metric))
+        if source.baseline is not None:
+            console.say(_results_line("  baseline there", source.baseline, metric))
+        console.say(_results_line(f"{new_id} (the rerun) on this data", runs[new_id], metric))
+        if baseline is not None:
+            console.say(_results_line("  baseline here", runs[baseline.run_id], metric))
+        for failed_id, error in outcome["shortlist_errors"].items():
+            console.say(f"[harness] {failed_id} could not be scored on validation: {error}")
+    except KeyboardInterrupt:
+        outcome["stop_reason"] = "interrupted from the keyboard"
+        outcome["interrupted"] = True
+        console.say("\n[harness] interrupted, writing the report")
+    finally:
+        session.log.append(
+            "session",
+            event="end",
+            stop_reason=outcome["stop_reason"],
+            runs_used=session.budget.runs_used,
+        )
+        write_report(session, outcome)
+        console.say(f"[harness] report: {config.report_path}")
+    return session, outcome
+
+
 def data_settings(config: AgentConfig) -> dict[str, Any]:
     """The settings that decide which prices a session works on."""
     return {
@@ -552,6 +663,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "rewrite the report and exit, without running the agent. Goes with "
         "--score-shortlist to do both.",
     )
+    parser.add_argument(
+        "--rerun",
+        nargs=2,
+        metavar=("WORKDIR", "RUN"),
+        help="Train one earlier configuration again, unchanged, on the data now in the price "
+        "cache, with the baseline, score both on dev and validation, write the report and "
+        "exit. WORKDIR is the workspace of the session that made it, RUN its id there (for "
+        "example r014). The researcher is not run. Use a new --workdir for the result.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Print nothing but errors.")
     args = parser.parse_args(argv)
 
@@ -562,10 +682,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(str(exc))
 
     offline = args.report_only or args.score_shortlist or args.audit_shortlist
-    if not args.goal and not args.file_settings.get("goal") and not offline:
+    if args.rerun and offline:
         parser.error(
-            "--goal is required (unless --report-only, --score-shortlist or --audit-shortlist). "
-            "It can also be set as goal in the settings file."
+            "--rerun trains and scores by itself; it does not go with --report-only, "
+            "--score-shortlist or --audit-shortlist"
+        )
+    if not args.goal and not args.file_settings.get("goal") and not offline and not args.rerun:
+        parser.error(
+            "--goal is required (unless --report-only, --score-shortlist, --audit-shortlist or "
+            "--rerun). It can also be set as goal in the settings file."
         )
     if args.audit is False and args.audit_shortlist:
         parser.error("--no-audit and --audit-shortlist contradict each other")
@@ -581,6 +706,9 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
             values[field] = given
     if args.tickers:
         values["tickers"] = [t.strip() for t in args.tickers.split(",") if t.strip()]
+    if args.rerun:
+        # The goal of a rerun is the rerun, whatever goal the settings file has.
+        values["goal"] = f"rerun of {args.rerun[1]} from {args.rerun[0]}, unchanged"
     values.setdefault("goal", "(report only)")
     if args.audit_shortlist:
         values["audit"] = True  # asked for by name, whatever the file says
@@ -598,7 +726,9 @@ def main(argv: list[str] | None = None) -> int:
         # with an environment of its own and is kept from reading the file.
         key_source, key_file = load_api_key()
         config.protected_dirs.extend(path for path in (env_file(),) if path is not None)
-        if args.audit_shortlist or not (args.report_only or args.score_shortlist):
+        # Said only when a model will be called: by a session, or by the auditor.
+        offline = args.report_only or args.score_shortlist or (args.rerun and not config.audit)
+        if args.audit_shortlist or not offline:
             console.say(f"[harness] {describe_api_key(key_source, key_file)}")
         if args.report_only or args.score_shortlist or args.audit_shortlist:
             taken = use_recorded_data_settings(config, args)
@@ -634,7 +764,10 @@ def main(argv: list[str] | None = None) -> int:
             # (no key, API failure) is a failure of this command.
             audit = outcome.get("audit") or {}
             return 1 if args.audit_shortlist and audit.get("errors") else 0
-        _, outcome = run_research(config)
+        if args.rerun:
+            _, outcome = run_rerun(config, Path(args.rerun[0]), args.rerun[1])
+        else:
+            _, outcome = run_research(config)
     except FileNotFoundError as exc:
         print(
             f"error: {exc}\nThe agent needs the price cache. Download it as the message says, "

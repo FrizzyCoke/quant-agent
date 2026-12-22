@@ -419,6 +419,11 @@ def test_the_key_comes_from_the_environment_or_the_env_file(tmp_path, monkeypatc
     env.write_text('ANTHROPIC_API_KEY=sk-ant-x\nSHARADAR_API_KEY="abc123"  # mine\n')
     assert sharadar.read_key(env) == "abc123"
 
+    # A file saved by a Windows editor (byte order mark) or by PowerShell's ">" (UTF-16).
+    for encoding in ("utf-8-sig", "utf-16"):
+        env.write_bytes("SHARADAR_API_KEY=abc123\r\n".encode(encoding))
+        assert sharadar.read_key(env) == "abc123", encoding
+
     monkeypatch.setenv(sharadar.KEY_ENV_VAR, " from-env ")
     assert sharadar.read_key(env) == "from-env"
 
