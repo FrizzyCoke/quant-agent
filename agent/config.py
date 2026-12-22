@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -134,8 +135,9 @@ class AgentConfig:
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
-        if self.budget_usd <= 0:
-            raise ValueError("budget_usd must be positive")
+        # "not 0 < x < inf" also turns away nan, which every comparison lets through.
+        if not 0 < self.budget_usd < math.inf:
+            raise ValueError("budget_usd must be positive and finite: it is the hard cap on spend")
         if self.max_runs < 1:
             raise ValueError("max_runs must be at least 1")
         if not 1 <= self.horizon <= MAX_HORIZON:
@@ -146,8 +148,8 @@ class AgentConfig:
             raise ValueError("shortlist must be 0 or more")
         if self.universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
-        if self.audit_budget_usd <= 0:
-            raise ValueError("audit_budget_usd must be positive")
+        if not 0 < self.audit_budget_usd < math.inf:
+            raise ValueError("audit_budget_usd must be positive and finite")
 
     # The agent may read and write here, and nowhere else.
     @property

@@ -9,6 +9,7 @@ alone could account for.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .audit import (
@@ -707,6 +708,43 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             "",
         ]
     return "\n".join(lines)
+
+
+def runs_on_other_data_only(session: Session) -> int:
+    """How many runs the log holds when none of them was made on the current data, else 0.
+
+    That is a workspace whose data has changed under it: the prices were
+    downloaded again, the code that identifies a dataset changed, or the
+    command names another universe, other tickers or another start. A report
+    written now would be empty.
+    """
+    runs = session.log.runs()
+    if not runs:
+        return 0
+    try:
+        tag = session.data_tag()
+    except Exception:
+        return 0  # no prices to compare with: the report then shows every run
+    return 0 if on_data(runs, tag) else len(runs)
+
+
+def set_aside_report(session: Session) -> Path | None:
+    """Move the existing report out of the way, under a name that says what it is.
+
+    For a new session in a workspace whose runs were all made on other data:
+    its report is about those runs and is the only readable record of them, so
+    the new report must not replace it.
+    """
+    path = session.config.report_path
+    if not path.is_file():
+        return None
+    kept = path.with_name("report_earlier_data.md")
+    number = 2
+    while kept.exists():
+        kept = path.with_name(f"report_earlier_data_{number}.md")
+        number += 1
+    path.rename(kept)
+    return kept
 
 
 def write_report(session: Session, outcome: dict[str, Any] | None = None) -> str:

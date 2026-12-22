@@ -202,11 +202,11 @@ def test_a_report_rebuilt_later_is_on_the_data_the_session_used(mixed_cache, tmp
     assert "run_002" in report
     assert "universe etfs" in capsys.readouterr().out
 
-    # Said on the command line, a setting is taken as given.
-    assert main(["--workdir", workdir, "--report-only", "--universe", "stocks", "--quiet"]) == 0
-    report = session.config.report_path.read_text()
-    assert f"- Universe: {UNIVERSE_NOTES['stocks']}." in report
-    assert "run_002" not in report.split("## How much to trust this")[0]
+    # Said on the command line, a setting is taken as given. This workspace has
+    # no run on stocks, so there is nothing to report, and the report stays.
+    assert main(["--workdir", workdir, "--report-only", "--universe", "stocks", "--quiet"]) == 2
+    assert "none of the 2 run(s)" in capsys.readouterr().err
+    assert session.config.report_path.read_text() == report
 
 
 def test_a_demo_workspace_is_still_a_demo_workspace_later(tmp_path):
@@ -226,3 +226,71 @@ def test_a_workspace_with_no_recorded_settings_uses_the_defaults(mixed_cache, tm
     report = session.config.report_path.read_text()
     assert f"- Universe: {UNIVERSE_NOTES['stocks']}." in report
     assert "run_001" in report
+
+
+def test_all_tickers_and_all_history_are_recorded_settings_too(mixed_cache, tmp_path, capsys):
+    """A narrower setting added to the settings file later does not move an old workspace."""
+    session = real_session(tmp_path, start=None)
+    started(session)
+    add_run(session.log, "run_001", 0.4, baseline=True, data_tag=session.data_tag())
+    settings = tmp_path / "settings.toml"
+    settings.write_text('[data]\nstart = "2012-01-03"\ntickers = ["S00", "S01", "S02"]\n')
+
+    arguments = ["--settings", str(settings), "--workdir", str(session.config.workdir)]
+    assert main([*arguments, "--report-only"]) == 0
+    assert "run_001" in session.config.report_path.read_text()
+    printed = capsys.readouterr().out
+    assert "all tickers" in printed and "all history" in printed
+
+
+def test_another_universe_by_flag_does_not_inherit_the_last_sessions_tickers(
+    mixed_cache, tmp_path, capsys
+):
+    funds = real_session(tmp_path, universe="etfs", start=None)
+    started(funds)
+    add_run(funds.log, "run_001", 0.4, baseline=True, data_tag=funds.data_tag())
+    stocks = real_session(tmp_path, tickers=STOCKS[:4], start=None)
+    started(stocks)
+    add_run(stocks.log, "run_002", 0.5, baseline=True, data_tag=stocks.data_tag())
+    workdir = str(funds.config.workdir)
+
+    # The last session was on four stocks. Its tickers are not carried into a
+    # command that asks for the funds.
+    assert main(["--workdir", workdir, "--report-only", "--universe", "etfs", "--quiet"]) == 0
+    report = funds.config.report_path.read_text()
+    assert f"- Universe: {UNIVERSE_NOTES['etfs']}." in report and "run_001" in report
+    # With no flag, the command is on the last session's data.
+    assert main(["--workdir", workdir, "--report-only", "--quiet"]) == 0
+    assert "run_002" in funds.config.report_path.read_text()
+    capsys.readouterr()
+
+
+def test_a_workspace_whose_data_changed_keeps_its_report(
+    mixed_cache, tmp_path, capsys, monkeypatch
+):
+    """After a re-download, or with runs from an older version, the old report is not lost."""
+    import agent.run as run_module
+
+    session = real_session(tmp_path, start=None, baseline=False)
+    add_run(session.log, "run_001", 0.4, baseline=True, data_tag="made-by-an-older-version")
+    add_run(session.log, "run_002", 0.7, data_tag="made-by-an-older-version")
+    report = session.config.report_path
+    report.write_text("the report of the first real run\n")
+    workdir = str(session.config.workdir)
+
+    # A command that only reads the workspace changes nothing and says why.
+    for command in ("--report-only", "--score-shortlist"):
+        assert main(["--workdir", workdir, command, "--quiet"]) == 2
+        assert "none of the 2 run(s)" in capsys.readouterr().err
+        assert report.read_text() == "the report of the first real run\n"
+
+    # A new session sets the old report aside before it writes its own.
+    async def finished(session, transport, console):
+        return {"stop_reason": "the agent finished", "failed": False}
+
+    monkeypatch.setattr(run_module, "run_session", finished)
+    run_module.run_research(session.config)
+    kept = report.with_name("report_earlier_data.md")
+    assert kept.read_text() == "the report of the first real run\n"
+    assert report.read_text().startswith("# Research report")
+    assert "- Earlier data: 2 other run(s)" in report.read_text()

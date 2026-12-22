@@ -10,3 +10,8 @@ dist/
 
 # Downloaded market data and the referee's evaluation log (rebuild with `python -m data.download`)
 data/cache/
+
+# API key for the research agent (copy .env.example to .env). Never commit it.
+.env
+.env.*
+!.env.example

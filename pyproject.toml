@@ -25,6 +25,8 @@ agent = [
     "anyio>=4",
     "scikit-learn>=1.4",
     "lightgbm>=4.0",
+    # Reads settings.toml. Python 3.11 and later have a TOML reader built in.
+    "tomli>=2; python_version < '3.11'",
 ]
 
 [tool.setuptools]

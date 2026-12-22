@@ -24,6 +24,10 @@ export ANTHROPIC_API_KEY=sk-ant-...        # from console.anthropic.com
 python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
 ```
 
+The key can also sit in a file named `.env` in the folder you run from, which
+is not in git: `cp .env.example .env` and put the key there. See "Settings
+file and API key" below.
+
 To try it without downloading anything, add `--demo`. It writes simulated
 prices into a price cache of its own inside the workspace and points the data
 layer at that. The loader and the referee are the real ones, only the prices
@@ -66,6 +70,12 @@ they are not ranked, shortlisted or handed back as "already trained", and the
 baseline is trained again. The same goes for a workspace made by an older
 version of the code. Start a fresh `--workdir` when you want a clean slate.
 
+The report of such a workspace is not lost. The next session there moves it to
+`report_earlier_data.md` before writing its own, and `--report-only`,
+`--score-shortlist` and `--audit-shortlist` refuse to run while none of the
+runs in the log match the current data, instead of writing an empty report
+over it.
+
 ### Stocks and ETFs
 
 The price cache holds 40 stocks and 10 ETFs, and a session ranks one kind
@@ -88,14 +98,65 @@ also a larger risk there: the LLM is told the panel holds index, bond and gold
 funds, it knows what those asset classes did in these years, and a fund is
 easier to recognise from its volatility than one stock among forty.
 
+### Settings file and API key
+
+Every option in the table below can be given as a flag, and all but the ones
+that name a command (`--report-only` and the like), `--demo` and `--quiet` can
+also be set in [`settings.toml`](../settings.toml) at the repository root. The
+order is: a flag, then the settings file, then the built-in default. The file
+in the repository states the built-in defaults, with a comment per line, so
+editing it is the only way it changes anything.
+
+```toml
+[researcher]
+model = "claude-haiku-5-5"
+budget_usd = 2.0
+max_runs = 20
+
+[search]
+shortlist = 3
+
+[audit]
+enabled = true
+model = "claude-opus-5-5"
+budget_usd = 1.0
+```
+
+The file is looked for as `settings.toml` in the folder the command is run
+from; `--settings path/to/file.toml` names another, which is how to keep a
+few sets side by side. The run prints which file it used. A section or a name
+the harness does not know stops the run with a message that says what the
+valid names are, and so does a value of the wrong kind: a misspelt
+`buget_usd` must not quietly leave the cap at its default.
+
+The API key is not a setting. `settings.toml` is in git and a key in it would
+be published with the next push, so the loader refuses a file with anything
+named like a key in it. The key is read from:
+
+1. the `ANTHROPIC_API_KEY` environment variable, if it is set;
+2. otherwise the line `ANTHROPIC_API_KEY=...` in `.env`, in the folder the
+   command is run from. `.env` is in `.gitignore`; `.env.example` is the
+   template to copy. Nothing else in that file is read.
+
+The run prints where the key came from, never the key. With neither, it says
+so and carries on, because the Claude Code binary the SDK drives may have a
+login of its own on your machine; if it has none, the session fails at its
+first call and the exit code is 1. The key goes no further than the harness
+and that binary: strategy code runs in a process with no key in its
+environment and is refused the `.env` file, the home folder and the
+repository by the sandbox.
+
 ### Options
+
+The defaults are the built-in ones. `settings.toml` can change each of them.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--goal` | required | What to aim for, in plain words. |
+| `--goal` | required | What to aim for, in plain words. Can also be `goal` in the settings file. |
+| `--settings` | `settings.toml` if present | The settings file to use. |
 | `--budget` | `2` | Hard cap on model spend, in US dollars. |
 | `--max-runs` | `20` | Hard cap on training runs. |
-| `--model` | `claude-haiku-5-5` | The researcher. Haiku is cheap enough to iterate on; try `claude-sonnet-5-5` or `claude-opus-5-5` to compare. |
+| `--model` | `claude-haiku-5-5` | The researcher. Haiku is cheap enough to iterate on; try `claude-sonnet-5-6` or `claude-opus-5-6` to compare. |
 | `--rank-by` | `sharpe` | Metric that ranks configurations on dev and chooses the shortlist: `sharpe`, `ic` or `cagr`. |
 | `--shortlist` | `3` | How many configurations, the best on dev, are scored on validation when the session ends. `0` scores none. |
 | `--horizon` | `21` | Default label horizon in trading days (1 to 21). The agent can choose per run. |
@@ -104,10 +165,10 @@ easier to recognise from its volatility than one stock among forty.
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--max-turns` | `200` | Safety cap on agent turns. |
 | `--train-timeout` | `300` | Seconds allowed per training run. |
-| `--no-baseline` | off | Skip the 12-1 momentum baseline. |
-| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. |
+| `--no-baseline` | off | Skip the 12-1 momentum baseline. `--baseline` turns it back on over a settings file that has it off. |
+| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
-| `--no-audit` | off | Skip the audit of the shortlist when the session ends. |
+| `--no-audit` | off | Skip the audit of the shortlist when the session ends. `--audit` turns it back on over a settings file that has it off. |
 | `--audit-model` | `claude-opus-5-5` | The auditor. A stronger model than the researcher's, and a different one, on purpose: it reads a few short case files, so it costs little, and it is less likely to share the researcher's blind spots. |
 | `--audit-budget` | `1` | Hard cap on the auditor's spend, in US dollars. Separate from `--budget`. |
 | `--audit-shortlist` | off | Have the auditor review the configurations already scored on validation, rebuild the report and exit, without running the agent. Combine with `--score-shortlist` to do both after a session that was cut short. Exits 1 if a review could not be completed. |
@@ -383,6 +444,7 @@ score dated t trades at the close of t+1.
 | The auditor touching data it should not | It has one tool, the one that records its verdict: no file tools, no shell, no web, none of the research tools, and a guard hook that refuses anything else. It is given no prices and cannot call the referee, so an audit adds no look at validation and cannot reach the test period. Its spend has its own hard cap (`--audit-budget`), enforced the same three ways as the researcher's. |
 | A verdict the auditor did not earn | The verdict word is not the auditor's to choose. It submits three checks through a tool with a strict schema, once; a second submission is refused. The harness adds the noise check (the paired test) and applies one rule to every run. |
 | A lucky lead passing for a finding | Every shortlisted configuration is tested against the baseline on their daily returns, and a lead that is not clear of noise caps the verdict at `caution`. The test is made from returns the referee saved itself; a file that does not reproduce the logged Sharpe ratio is not used. |
+| The API key getting out | The key is read from the environment or from `.env`, which git ignores, and never from the settings file, which refuses one. It is not printed, logged or put in the report. The agent's file tools cannot leave the sandbox, and strategy code gets no key in its environment and is refused `.env`. |
 | Spending too much | `--max-runs` and `--budget` are enforced three ways: the guard hook refuses new training once either is used up, the harness interrupts the session when its running cost count reaches the cap, and the same dollar cap is passed to Claude Code as `max_budget_usd`. |
 | Stopping early or asking questions | A `Stop` hook sends the agent back to work (at most twice) while budget remains. |
 | Repeating itself | An exact repeat of code and settings is answered from the log at no cost, and so is a signal model asked for again with another target or horizon, which cannot change its scores. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
@@ -457,6 +519,10 @@ clear of noise. Read the pick's row first. A p of 0.30 means that a lead this
 large would turn up three times in ten with no real difference, which is no
 evidence; 0.05 or less is the usual line. Then, for dev, what the best lead
 among everything tried is worth once the number of tries is allowed for.
+If the workspace holds runs on other data, an earlier download of the prices
+above all, an "Earlier data" line says how many of them were scored on dev
+and on validation. Those are not in the counts or the luck figures, so add
+them yourself: after a re-download they were looks at these same periods.
 
 Two older yardsticks stay as a sense of scale, and stand in when a run has no
 daily returns stored. A Sharpe ratio measured over N trading days has a
@@ -482,7 +548,7 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 540 tests, around seven minutes (every training run in them is two
+About 570 tests, around seven minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Two of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
@@ -496,6 +562,9 @@ same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
 | File | Role |
 |---|---|
 | `run.py` | CLI, agent options, the session loop. |
+| `config.py` | The settings of one session and their built-in defaults, and where things live in the workspace. |
+| `settings.py` | Reads `settings.toml`, and takes the API key from the environment or `.env`. |
+| `session.py` | One session's shared state: prices for the chosen universe, the data tag that says which runs are comparable, the log, the budget. |
 | `tools.py` | The five research tools (in-process MCP server). |
 | `hooks.py` | Guard policy: the `PreToolUse` and `Stop` hooks. |
 | `training.py` | Validates a request, snapshots the code, launches the runner for each phase, records the run. |
