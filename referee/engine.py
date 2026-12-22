@@ -208,13 +208,14 @@ def score_predictions(
     *,
     mode: str = "long_short",
     cost_bps: float = DEFAULT_COST_BPS,
+    tradable: pd.DataFrame | None = None,
 ) -> dict:
     """Score wide predictions against a wide table of close prices: the metrics only.
 
     See ``score_with_daily_returns``, which this calls, for the rules.
     """
     result, _ = score_with_daily_returns(
-        predictions, close, start, end, mode=mode, cost_bps=cost_bps
+        predictions, close, start, end, mode=mode, cost_bps=cost_bps, tradable=tradable
     )
     return result
 
@@ -227,6 +228,7 @@ def score_with_daily_returns(
     *,
     mode: str = "long_short",
     cost_bps: float = DEFAULT_COST_BPS,
+    tradable: pd.DataFrame | None = None,
 ) -> tuple[dict, pd.DataFrame]:
     """Score wide predictions against a wide table of close prices.
 
@@ -240,6 +242,14 @@ def score_with_daily_returns(
       become a dollar-neutral rank-weighted portfolio, see ``long_short_weights``.
     - ``"weights"``: predictions are portfolio weights, used as given. Negative
       weights are shorts. The absolute weights may sum to at most 1 per day.
+
+    ``tradable`` is for a stock list that changes over time: a date x ticker
+    table that is True where the ticker may be held on a prediction of that
+    date. A prediction for a ticker that is not tradable on its date is
+    ignored, as if it had not been made, so the ticker gets no weight and a
+    position in it is closed. ``None`` means every ticker is tradable on
+    every day it has a price. A stock that stops trading while it is held is
+    marked at its last price from then on.
 
     The portfolio is rebalanced to its target every day. A day in the window
     with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
@@ -306,6 +316,16 @@ def score_with_daily_returns(
     # Scores only count for tickers that have a price on the signal day.
     scores = predictions.reindex(index=dates, columns=close.columns)
     scores = scores.where(close.loc[dates].notna())
+    if tradable is not None:
+        allowed = tradable.reindex(index=dates, columns=close.columns, fill_value=False)
+        allowed = allowed.fillna(False).astype(bool)
+        n_outside = int((scores.notna() & ~allowed).to_numpy().sum())
+        if n_outside:
+            warnings.append(
+                f"{n_outside} predictions were for tickers outside the tradable universe on "
+                "their date and were ignored"
+            )
+        scores = scores.where(allowed)
     has_prediction = scores.notna().any(axis=1)
     if not has_prediction.any():
         raise ValueError(

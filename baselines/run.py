@@ -10,10 +10,10 @@ import argparse
 import json
 import sys
 
-from baselines.strategies import BASELINES
+from baselines.strategies import BASELINES, BUY_AND_HOLD
 from data.loader import load_prices
 from data.seal import SealedTestError
-from data.universe import ETFS
+from data.universe import BENCHMARK, ETFS
 from referee.engine import DEFAULT_COST_BPS
 from referee.evaluate import evaluate
 from referee.splits import WINDOWS
@@ -29,6 +29,9 @@ def run_baselines(split: str = "validation", cost_bps: float | None = None) -> d
     stocks = prices[~tickers.isin(ETFS)]
     results = {}
     for name, (make_predictions, mode) in BASELINES.items():
+        if name == BUY_AND_HOLD and BENCHMARK not in tickers:
+            # A cache of stocks only (data/sharadar.py) has no index fund to hold.
+            continue
         panel = stocks if mode == "long_short" else prices
         results[name] = evaluate(make_predictions(panel), split, mode=mode, cost_bps=cost_bps)
     return results

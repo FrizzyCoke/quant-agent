@@ -8,7 +8,7 @@ decides whether they are any good, and is built so that it is hard to fool by ac
 Read-only research. Nothing here places trades.
 
 ```
-data/          download, cache, check and load daily prices
+data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list)
 referee/       locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
 agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
@@ -260,6 +260,14 @@ from, and without the wait, one-day noise in closing prices shows up as fake pro
 - `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
   absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
 
+**A stock list that changes over time.** A cache built by `python -m data.sharadar` says, for
+every ticker and day, whether the ticker is on the tradable list (the `in_universe` column, see
+[Data](#a-larger-stock-list-without-survivorship-bias)). The referee holds a ticker only on a
+prediction made on such a day. A prediction for a ticker that is off the list is ignored and
+counted in `warnings`, and a position is closed when its ticker drops off. A stock that stops
+trading while it is held is marked at its last price, and one that failed gets one more bar that
+books the loss.
+
 **Missing prices.** A ticker needs a price on the signal day to be held. If a bar is missing
 while a position is open, the position is marked at the last known price, so the move across the
 hole is booked on the day the price comes back. Zero or negative prices are treated as missing.
@@ -381,6 +389,69 @@ committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
   ticker, and one-day moves beyond about 29% down or 40% up, which is what an unadjusted split
   looks like. The checks only report. Exit code 1 means something needs a look.
 
+### A larger stock list without survivorship bias
+
+The 40 Yahoo stocks were picked because they are large today, so every one of them is known to
+have done well. `python -m data.sharadar` builds the cache from [Sharadar](https://sharadar.com)
+instead, whose price table keeps the companies that shrank, were taken over or went bankrupt. It
+needs a paid subscription to **Prices, full history** (the 5 and 10 year plans do not reach back
+far enough).
+
+```bash
+# 1. Put the key from your Sharadar account page in .env:   SHARADAR_API_KEY=...
+# 2. Download the three tables (up to about 1 GB) and build the cache:
+python -m data.sharadar
+# 3. Check it, and score the baselines on it:
+python -m data.checks
+python -m baselines.run --split dev
+```
+
+If the download fails, the tables can also be fetched by hand from Sharadar's
+[bulk download page](https://sharadar.com/docs/bulk) as `stocks.csv.zip`, `tickers.csv.zip` and
+`actions.csv.zip`, put into `data/raw/sharadar/`, and built with
+`python -m data.sharadar --skip-download`.
+
+What it builds, and why:
+
+- **The 500 most traded US stocks, as of each day.** On the last trading day of each month,
+  every US common stock is ranked by its median daily dollar volume over the year before. The top
+  500 (`--size`) are tradable for the next month. The list for a month uses nothing from that
+  month or later, and it includes companies that no longer exist.
+- **A watchlist for history.** A stock that joins the list needs earlier prices for its features.
+  Showing all of them would leak: the row would be in the table because of what the stock did
+  later. So a ticker's rows begin the day after it first ranks in the top 1,000 (`--watchlist`),
+  and it is tradable only while it is in the top 500. The `in_universe` column says which days
+  those are. Everything in the table on a given day is there because of data from before that day.
+- **Prices from 2007** (`--start`), three years before the first split, so that long lookbacks
+  have history when 2010 begins. They are adjusted for splits, dividends and spinoffs.
+- **A final loss for companies that failed.** A stock that stops trading is marked at its last
+  price, which is about right for a takeover. After a bankruptcy the last exchange price
+  overstates what holders got, so one more bar is added on the next trading day: -100% after a
+  bankruptcy or liquidation, and -30% after a delisting forced by the exchange. The -30% is the
+  average Shumway (1997) found for such delistings. It is a convention, not an observed price.
+
+The build replaces `data/cache/`. A cache from the other source is not overwritten: it is moved,
+with its logs, into `data/cache/replaced_<time>/`, and the command says so. The same holds when
+`python -m data.download` finds a Sharadar cache. `python -m data.checks` knows the two kinds
+apart: with a changing list, tickers that start late or stop early and stocks that halve in a day
+are expected, and are counted without being reported as problems.
+
+Things to know:
+
+- **Licence.** Sharadar's data is licensed for personal use. Do not commit or share it;
+  `data/raw/` and `data/cache/` are in `.gitignore`. Under its terms, a subscriber who has paid
+  for less than twelve months deletes both folders within 30 days of cancelling. Prices stay on
+  your machine: the research agent sends the LLM scores and summaries, never the price table.
+- **Runs take longer.** The panel has many times the rows of the Yahoo one. On a made-up panel of
+  the expected size (about 7 million rows) the build took about a minute and a half and 2 GB of
+  memory, and one training run of the research agent one to two minutes and up to 3 GB. If
+  training runs time out, raise `train_timeout_s` in `settings.toml`.
+- **It is a new dataset.** Results on it are not comparable with results on the 40 Yahoo stocks,
+  and the research agent does not rank the two together.
+- **What is still hindsight.** Which securities count as US common stock is Sharadar's
+  classification as of today. The -30% is a convention. And a list of the most traded stocks is
+  not an index anyone published.
+
 ## Baselines
 
 `python -m baselines.run` scores three reference strategies on the validation split
@@ -389,17 +460,20 @@ for raw output).
 
 | baseline | what it is | mode |
 | --- | --- | --- |
-| `buy_and_hold_SPY` | 100% in SPY, never traded | weights |
-| `equal_weight` | an equal share of every ticker, rebalanced daily | weights |
+| `buy_and_hold_SPY` | 100% in SPY, never traded. Left out when the cache has no SPY (a Sharadar cache holds stocks only) | weights |
+| `equal_weight` | an equal share of every tradable ticker, rebalanced daily | weights |
 | `momentum_12_1` | score = return from 12 months ago to 1 month ago, ranked across the stocks only | long_short |
 
 A research result is interesting only if it beats these on the same split.
 
 ## Limits you should know about
 
-- **Survivorship bias.** The universe was picked with hindsight: these are companies that are
-  large today. Long-only results look better than they would have in real time. Compare against
-  the baselines on the same universe, and do not read absolute returns as realistic.
+- **Survivorship bias.** The Yahoo universe was picked with hindsight: these are companies that
+  are large today. Long-only results look better than they would have in real time, and a
+  long-short strategy can be flattered too, because every loser on the list is known to have
+  recovered. Compare against the baselines on the same universe, and do not read absolute
+  returns as realistic. The Sharadar cache (see [Data](#a-larger-stock-list-without-survivorship-bias))
+  is built to remove this.
 - **Validation is not a free lunch.** Every look at the validation score leaks a little of it into
   your choices. After many experiments the best validation Sharpe is inflated (see Bailey and
   López de Prado's deflated Sharpe ratio). A Sharpe ratio measured on four years has a standard
@@ -425,6 +499,9 @@ A research result is interesting only if it beats these on the same split.
 - **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.
 
 ## References
+
+- T. Shumway, "The Delisting Bias in CRSP Data", *Journal of Finance* 52 (1997). Source of the
+  -30% booked for a stock delisted by its exchange.
 
 - M. López de Prado, *Advances in Financial Machine Learning* (2018), chapter 7, and
   [Purged cross-validation](https://en.wikipedia.org/wiki/Purged_cross-validation).

@@ -29,7 +29,7 @@ from pathlib import Path
 import pandas as pd
 
 from data import store
-from data.loader import load_prices
+from data.loader import load_prices, tradable
 from data.seal import SealedTestError, require_unsealed
 from data.universe import is_etf
 from referee.engine import (
@@ -51,7 +51,7 @@ __all__ = [
     "read_daily_returns",
 ]
 
-LOG_FILE = "evaluation_log.jsonl"
+LOG_FILE = store.EVALUATION_LOG
 _LOGGED_KEYS = ["split", "mode", "cost_bps", "start", "end", "n_days", "valid",
                 "ic", "sharpe", "cagr", "max_drawdown", "turnover"]  # fmt: skip
 
@@ -72,7 +72,9 @@ def evaluate(
         One value per ticker per day, indexed by (date, ticker). A value dated
         ``t`` may use information up to and including the close of ``t``. NaN
         means no opinion. Dates outside the split are ignored, so it is fine to
-        pass predictions for the whole history.
+        pass predictions for the whole history. If the price cache has a stock
+        list that changes over time (an ``in_universe`` column), a prediction
+        for a ticker that is not on the list on its date is ignored too.
     split : "validation" (default), "train", "fit", "dev" or "test"
         "fit" and "dev" are the two parts of "train" (see referee/splits.py):
         iterate on "dev" and keep "validation" for a shortlist.
@@ -165,7 +167,12 @@ def _score(
     wide = to_wide(predictions)
     start, end = split_bounds(split)
     result = {"split": split}
-    scored, daily = score_with_daily_returns(wide, close, start, end, mode=mode, cost_bps=cost_bps)
+    # With a stock list that changes over time, only the tickers on the list
+    # on a prediction's date count. The rule is applied here, so it holds for
+    # whoever calls the referee.
+    scored, daily = score_with_daily_returns(
+        wide, close, start, end, mode=mode, cost_bps=cost_bps, tradable=tradable(prices)
+    )
     result.update(scored)
     if mode == "long_short":
         note = _mixed_ranking_warning(wide.loc[result["start"] : result["end"]])

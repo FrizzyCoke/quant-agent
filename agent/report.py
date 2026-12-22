@@ -21,7 +21,6 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
-from .config import UNIVERSE_NOTES
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
@@ -512,7 +511,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Goal: {cfg.goal}",
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
-        f"- Universe: {UNIVERSE_NOTES[cfg.universe]}.",
+        f"- Universe: {session.backend.universe_note(cfg.universe)}.",
         f"- Splits: {splits.describe()}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",

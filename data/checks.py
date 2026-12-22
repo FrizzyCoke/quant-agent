@@ -3,6 +3,12 @@
 ``check_prices`` returns a plain dict. ``report["ok"]`` is False when anything
 needs a human look. The checks are advisory: they never modify or block data.
 
+A cache with a fixed list of tickers should be a full rectangle, so a ticker
+that starts late or stops early is a problem there. A cache whose stock list
+changes over time (it has an ``in_universe`` column, see data/sharadar.py) is
+meant to hold tickers that come and go, and single stocks that halve in a day.
+There those findings are listed but do not count as problems.
+
 Run on the cache:  python -m data.checks
 """
 
@@ -47,17 +53,24 @@ def _day(ts) -> str:
     return pd.Timestamp(ts).date().isoformat()
 
 
+# Findings that are expected when tickers come and go, and so are not problems there.
+EXPECTED_WITH_CHANGING_LIST = ("late_start", "early_end", "gaps", "jumps")
+
+
 def check_prices(prices: pd.DataFrame, expected_tickers=None) -> dict:
     """Check a long (date, ticker) price table and return a report dict.
 
-    Problems reported (each makes ``ok`` False):
+    Problems reported (each makes ``ok`` False, except that the keys in
+    ``EXPECTED_WITH_CHANGING_LIST`` do not when the table has an
+    ``in_universe`` column; ``report["not_counted"]`` names them):
 
     - ``missing_tickers``: expected but absent.
     - ``duplicates``: number of repeated (date, ticker) rows.
     - ``bad_values``: rows with a missing or non-positive price, high < low, or
       missing or negative volume.
     - ``thin_dates``: dates on which fewer than half the tickers have a row
-      (a stray bar on a holiday, or a mostly failed download day).
+      (a stray bar on a holiday, or a mostly failed download day). With a
+      changing stock list: fewer than half the usual number of rows.
     - ``calendar_gaps``: more than 5 calendar days between two sessions.
     - ``late_start`` / ``early_end``: tickers that begin after, or stop before,
       the rest of the panel.
@@ -69,6 +82,7 @@ def check_prices(prices: pd.DataFrame, expected_tickers=None) -> dict:
         raise ValueError(f"index must be {store.INDEX_NAMES}, got {list(prices.index.names)}")
 
     report: dict = {}
+    changing_list = store.UNIVERSE_COLUMN in prices.columns
     duplicates = int(prices.index.duplicated().sum())
     report["duplicates"] = duplicates
     if duplicates:
@@ -95,7 +109,8 @@ def check_prices(prices: pd.DataFrame, expected_tickers=None) -> dict:
     # --- calendar ----------------------------------------------------------
     close = prices["close"].unstack("ticker")
     present = close.notna()
-    full_enough = present.sum(axis=1) >= len(tickers) / 2
+    per_day = present.sum(axis=1)
+    full_enough = per_day >= (per_day.median() if changing_list else len(tickers)) / 2
     calendar = close.index[full_enough.to_numpy()]
     report["thin_dates"] = [_day(d) for d in close.index[~full_enough.to_numpy()]]
 
@@ -107,20 +122,21 @@ def check_prices(prices: pd.DataFrame, expected_tickers=None) -> dict:
 
     # --- per-ticker coverage -------------------------------------------------
     late_start, early_end, gaps = {}, {}, {}
-    on_calendar = present.loc[calendar]
-    for ticker in tickers:
-        have = on_calendar[ticker]
+    on_calendar = present.loc[calendar].to_numpy()
+    for column, ticker in enumerate(present.columns):
+        have = on_calendar[:, column]
         if not have.any():
             gaps[ticker] = [_day(d) for d in calendar]
             continue
-        first, last = have.idxmax(), have[::-1].idxmax()
-        if first > calendar[0]:
-            late_start[ticker] = _day(first)
-        if last < calendar[-1]:
-            early_end[ticker] = _day(last)
-        inside = have.loc[first:last]
+        first = int(have.argmax())
+        last = len(have) - 1 - int(have[::-1].argmax())
+        if first > 0:
+            late_start[ticker] = _day(calendar[first])
+        if last < len(have) - 1:
+            early_end[ticker] = _day(calendar[last])
+        inside = have[first : last + 1]
         if not inside.all():
-            gaps[ticker] = [_day(d) for d in inside.index[~inside.to_numpy()]]
+            gaps[ticker] = [_day(d) for d in calendar[first : last + 1][~inside]]
     report["late_start"] = late_start
     report["early_end"] = early_end
     report["gaps"] = gaps
@@ -164,7 +180,8 @@ def check_prices(prices: pd.DataFrame, expected_tickers=None) -> dict:
         "gaps",
         "jumps",
     ]
-    report["ok"] = not any(report[key] for key in problem_keys)
+    report["not_counted"] = list(EXPECTED_WITH_CHANGING_LIST) if changing_list else []
+    report["ok"] = not any(report[key] for key in problem_keys if key not in report["not_counted"])
     return report
 
 
@@ -177,28 +194,35 @@ def format_report(report: dict, max_items: int = 10) -> str:
     )
     lines = [headline]
 
-    def section(title: str, items) -> None:
+    not_counted = report.get("not_counted", [])
+
+    def section(title: str, key: str) -> None:
+        items = report[key]
         if not items:
             return
         if isinstance(items, int):
             lines.append(f"  {title}: {items}")
             return
         entries = list(items.items()) if isinstance(items, dict) else list(items)
+        if key in not_counted:
+            # Expected in such a cache, and there can be thousands: a count is enough.
+            lines.append(f"  {title}: {len(entries)} (expected with a changing stock list)")
+            return
         lines.append(f"  {title}: {len(entries)}")
         for entry in entries[:max_items]:
             lines.append(f"    {entry}")
         if len(entries) > max_items:
             lines.append(f"    ... and {len(entries) - max_items} more")
 
-    section("duplicate rows", report["duplicates"])
-    section("missing tickers", report["missing_tickers"])
-    section("rows with bad values", report["bad_values"])
-    section("thin dates (under half the tickers present)", report["thin_dates"])
-    section("calendar gaps", report["calendar_gaps"])
-    section("tickers starting late", report["late_start"])
-    section("tickers ending early", report["early_end"])
-    section("tickers with missing sessions", report["gaps"])
-    section("one-day jumps (possible unadjusted splits)", report["jumps"])
+    section("duplicate rows", "duplicates")
+    section("missing tickers", "missing_tickers")
+    section("rows with bad values", "bad_values")
+    section("thin dates (under half the tickers present)", "thin_dates")
+    section("calendar gaps", "calendar_gaps")
+    section("tickers starting late", "late_start")
+    section("tickers ending early", "early_end")
+    section("tickers with missing sessions", "gaps")
+    section("one-day jumps (possible unadjusted splits)", "jumps")
     lines.append("checks: OK" if report["ok"] else "checks: PROBLEMS FOUND (see above)")
     return "\n".join(lines)
 
@@ -216,7 +240,9 @@ def main(argv=None) -> int:
     except (SealedTestError, FileNotFoundError) as error:
         print(error, file=sys.stderr)
         return 2
-    report = check_prices(prices, expected_tickers=UNIVERSE)
+    # Only the fixed Yahoo list has tickers that must all be there.
+    expected = None if store.UNIVERSE_COLUMN in prices.columns else UNIVERSE
+    report = check_prices(prices, expected_tickers=expected)
     print(format_report(report))
     return 0 if report["ok"] else 1
 

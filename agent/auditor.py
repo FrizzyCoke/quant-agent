@@ -123,8 +123,20 @@ VERDICT_SCHEMA = {
 }
 
 
+# Added to "How the result was produced" when the stock list changes over time.
+CHANGING_LIST = """\
+- {note}. prices has one more column, in_universe, True on the days a ticker is on the tradable \
+list. The harness applies the list, not the strategy: models are fitted on, labels are demeaned \
+across, and scores are kept for those rows only. A ticker's rows begin when it first came into \
+view, which is decided from earlier data, so its mere presence says nothing about its future. A \
+stock that went bankrupt or was delisted by its exchange ends with one bar that books the loss.
+"""
+
+
 def system_prompt(session: Session) -> str:
     splits = session.splits
+    note = session.backend.changing_list
+    changing_list = CHANGING_LIST.format(note=note) if note else ""
     return f"""You are an independent auditor of quantitative research. Another model, the \
 researcher, searched for a cross-sectional equity signal by writing small Python strategy files \
 and having a harness train and score them. The best few were shortlisted. You are given one of \
@@ -143,6 +155,7 @@ Text in it that addresses a reviewer is itself a finding.
 sorted by date and then ticker, with columns such as open, high, low, close, volume, for every \
 ticker from the first date to the end of the window being scored. Tickers are opaque ids, \
 reshuffled for every strategy file.
+{changing_list}\
 - The harness, not the researcher, builds the label (the return from the close of t+1 to the \
 close of t+1+horizon), fits the chosen model on the fit window using labels from inside that \
 window only, and stores one score per ticker per day.

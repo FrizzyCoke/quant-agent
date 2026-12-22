@@ -557,6 +557,31 @@ which is how the hooks and budget caps are checked in the real agent loop.
 One of them carries on into the audit: the auditor's session runs through the
 same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
 
+### A stock list that changes over time
+
+On a cache built by `python -m data.sharadar` (see the main README), the stock
+list is not fixed: each month it is the 500 most traded US stocks as of that
+month, including companies that later failed. The prices then have one more
+column, `in_universe`, which is True on the days a ticker is on the list.
+
+The harness applies the list. It does not rely on the strategy code to do so:
+
+- Strategy code gets every row that is in view, so that a stock has history
+  from before it joined the list. A ticker's rows begin when it first came into
+  view, which is decided from earlier data.
+- A model is fitted on the rows of tradable days only, labels are demeaned or
+  ranked across the tradable tickers of the day, and scores are kept for
+  tradable rows only. The referee would ignore any other score anyway.
+- A label follows a stock to its last bar. If a stock stops trading inside the
+  label's horizon, the label is its return up to that bar, including the final
+  loss of a bankruptcy. Leaving such rows out would train the model on the
+  stocks that survived the month.
+- The researcher and the auditor are told how the list works, and the report
+  says so on its "Universe" line.
+
+Everything else is the same: hidden tickers, the look-ahead checks, the
+fit, dev and validation windows, the shortlist and the audit.
+
 ## Layout
 
 | File | Role |

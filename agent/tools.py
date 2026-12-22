@@ -17,13 +17,13 @@ import anyio
 import numpy as np
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
-from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES, UNIVERSE_NOTES
+from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
 from .paired import lead_test
 from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
-from .runner import hide_tickers
+from .runner import UNIVERSE_COLUMN, hide_tickers
 from .session import Session
 from .strategy_check import StrategyError
 from .training import (
@@ -264,7 +264,7 @@ class ResearchTools:
             f"Splits: {splits.describe()}",
             f"This selection: {view_dates.min().date()} to {view_dates.max().date()}, "
             f"{view_dates.nunique()} trading days, {n_tickers} tickers, {len(view)} rows",
-            f"Universe: {UNIVERSE_NOTES[session.config.universe]}.",
+            f"Universe: {backend.universe_note(session.config.universe)}.",
             "Tickers: names are hidden. Strategy code sees opaque ids (id000, id001, ...) "
             "that are reshuffled for every strategy file, so nothing can be keyed on which "
             "company a row belongs to.",
@@ -286,6 +286,16 @@ class ResearchTools:
             "Strategy code receives this panel (all tickers, from the first date to the end "
             "of validation) as the `prices` argument of build_features."
         )
+        if UNIVERSE_COLUMN in view.columns:
+            listed = view[UNIVERSE_COLUMN].astype(bool)
+            per_day = listed.groupby(level="date").sum()
+            lines.append(
+                f"in_universe: True on the days a ticker is tradable ({listed.mean():.0%} of "
+                f"these rows; {per_day.median():.0f} tickers on a typical day). A ticker's "
+                "other rows are there for its history only: the harness fits models on, and "
+                "scores, tradable rows only, and a ticker has no rows before it first came "
+                "into view or after it stopped trading."
+            )
         return _result("\n".join(lines))
 
     # ------------------------------------------------------------------
