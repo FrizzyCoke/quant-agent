@@ -21,9 +21,9 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
-from .config import UNIVERSE_NOTES
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
+from .rerun import reruns_by_run
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .session import Session
 from .shortlist import contenders
@@ -79,6 +79,67 @@ def _unscored_reason(record: RunRecord) -> str:
     return "it has not been scored yet (`python -m agent.run --score-shortlist` does that)"
 
 
+def _earlier(metrics: dict[str, Any] | None, name: str) -> str:
+    """A result that a rerun event kept from the earlier workspace."""
+    value = (metrics or {}).get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a"
+    return _num(float(value))
+
+
+def _rerun_section(
+    runs: dict[str, RunRecord],
+    reruns: dict[str, dict[str, Any]],
+    metric: str,
+) -> list[str]:
+    """Each run that repeats an earlier result, next to that result (see agent/rerun.py)."""
+    lines: list[str] = []
+    for run_id, event in reruns.items():
+        record = runs.get(run_id)
+        if record is None:  # made on other data than this report is about
+            continue
+        there = event.get("source_run")
+        here_baseline = runs.get(str(event.get("baseline")))
+        if not lines:
+            lines += ["## Rerun of an earlier result", ""]
+        lines += [
+            f"**{run_id}** is {there} from `{event.get('source_workdir')}`, trained again on this "
+            "data with the same code and the same settings. Nothing was tuned. It was scored on "
+            "validation whatever it did on dev, because the question is whether the earlier "
+            "result holds up, not which of several tries is best.",
+            "",
+            f"| | Dev {metric} | Validation {metric} |",
+            "|---|---|---|",
+            f"| {there}, on the earlier data | {_earlier(event.get('source_dev'), metric)} | "
+            f"{_earlier(event.get('source_validation'), metric)} |",
+            f"| the baseline there | {_earlier(event.get('source_baseline_dev'), metric)} | "
+            f"{_earlier(event.get('source_baseline_validation'), metric)} |",
+            f"| {run_id}, on this data | {_num(record.metric(metric))} | "
+            f"{_num(record.metric(metric, 'validation'))} |",
+        ]
+        if here_baseline is not None:
+            lines.append(
+                f"| the baseline here ({here_baseline.run_id}) | "
+                f"{_num(here_baseline.metric(metric))} | "
+                f"{_num(here_baseline.metric(metric, 'validation'))} |"
+            )
+        lines += [
+            "",
+            "The two datasets differ, so the numbers are not expected to match. What counts is "
+            "whether the configuration still beats the baseline on this data, on dev and on "
+            "validation, and by more than the noise described below.",
+            "",
+        ]
+        if event.get("source_matches_log") is False:
+            lines += [
+                "The stored code of the earlier run could not be matched with the fingerprint "
+                "in its log (a log from an earlier version of this program can cause that). It "
+                "was used as it was stored.",
+                "",
+            ]
+    return lines
+
+
 def _validation_section(
     order: list[RunRecord],
     baseline: RunRecord | None,
@@ -86,6 +147,7 @@ def _validation_section(
     shortlist: int,
     qualified: list[RunRecord],
     none_qualified: str | None,
+    reruns: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """The shortlist table: runs chosen on dev, with their one validation score each.
 
@@ -113,10 +175,21 @@ def _validation_section(
         return lines
 
     dev_rank = {r.run_id: position for position, r in enumerate(order, 1)}
+    reruns = reruns or {}
+    repeated = [r.run_id for r in picks if r.run_id in reruns]
     lines += [
         "These configurations were chosen by their dev result alone, then refitted on fit and "
         "dev together and scored on validation once. The researcher never saw these numbers.",
         "",
+    ]
+    if repeated:
+        lines += [
+            f"The exception is {', '.join(repeated)}: a rerun of an earlier result (see above), "
+            "which was fixed before this data was looked at and is scored here whatever its "
+            "dev result.",
+            "",
+        ]
+    lines += [
         f"| Dev rank | Run | Strategy | Model | Dev {metric} | Validation Sharpe | IC | CAGR | "
         f"Max DD | Turnover | vs baseline (validation {metric}) |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
@@ -124,6 +197,8 @@ def _validation_section(
     rows = picks + ([baseline] if baseline is not None and baseline.validated else [])
     for record in rows:
         name = f"{record.run_id} (baseline)" if record.baseline else record.run_id
+        if record.run_id in reruns:
+            name = f"{record.run_id} (rerun of {reruns[record.run_id].get('source_run')})"
         start = (
             f"| {dev_rank.get(record.run_id, 'n/a')} | {name} | "
             f"{_cell(record.strategy_file, 60)} | {record.model} | "
@@ -512,7 +587,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Goal: {cfg.goal}",
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
-        f"- Universe: {UNIVERSE_NOTES[cfg.universe]}.",
+        f"- Universe: {session.backend.universe_note(cfg.universe)}.",
         f"- Splits: {splits.describe()}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",
@@ -539,8 +614,12 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append(f"- Session ended: {outcome['stop_reason']}")
     lines.append("")
 
+    reruns = reruns_by_run(session.log)
+    lines += _rerun_section(runs, reruns, metric)
     qualified, none_qualified = contenders(session)
-    lines += _validation_section(order, baseline, metric, cfg.shortlist, qualified, none_qualified)
+    lines += _validation_section(
+        order, baseline, metric, cfg.shortlist, qualified, none_qualified, reruns
+    )
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)

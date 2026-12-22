@@ -24,6 +24,10 @@ What it relies on:
 * ``data.universe.in_group(ticker, group)`` says whether a ticker is one of
   the ``"stocks"`` or one of the ``"etfs"``, and ``data.universe.ASSET_GROUPS``
   lists those two names.
+* A cache whose stock list changes over time has an ``in_universe`` column in
+  its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
+  read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
+  ``universe_note`` describes the list in a sentence.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ import pandas as pd
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
 
-from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, Splits
+from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, UNIVERSE_NOTES, Splits
 
 
 class BackendError(RuntimeError):
@@ -96,6 +100,15 @@ class Backend:
     protected_dirs: list[Path] = field(default_factory=list)
     # (ticker, "stocks" or "etfs") -> whether the ticker is one of those.
     in_group_fn: Callable[[str, str], bool] = _every_ticker_is_a_stock
+    # Set when the stock list changes over time: one sentence on how the list
+    # is made. The prices then have an ``in_universe`` column. Empty for a
+    # fixed list.
+    changing_list: str = ""
+
+    def universe_note(self, universe: str) -> str:
+        """What a session on ``universe`` ranks, for the prompt, the tools and the report."""
+        note = UNIVERSE_NOTES[universe]
+        return f"{note}. {self.changing_list}" if self.changing_list else note
 
     def check_date(self, value: str | None, what: str) -> pd.Timestamp | None:
         """Parse a user-supplied date and refuse anything in the test period."""
@@ -251,6 +264,12 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
             f"and ASSET_GROUPS = {UNIVERSE_CHOICES}"
         )
 
+    changing_list = ""
+    if demo_cache is None:
+        meta = store.read_meta() if callable(getattr(store, "read_meta", None)) else {}
+        if meta.get("kind") == "point_in_time":
+            changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
+
     # Places strategy code must never read: the price cache (which holds the
     # sealed test file) and the referee's own code and logs.
     protected = [Path(store.data_dir()).resolve()]
@@ -268,4 +287,5 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         evaluate_fn=referee_evaluate.evaluate,
         protected_dirs=protected,
         in_group_fn=universe.in_group,
+        changing_list=changing_list,
     )

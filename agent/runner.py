@@ -24,6 +24,11 @@ What this process enforces:
   so code cannot favour names its author remembers doing well.
 * Labels are built here, from the prices of the window being fitted only, so
   the LLM cannot define a leaky label.
+* When the stock list changes over time (the panel has an ``in_universe``
+  column), the list is applied here and not left to the strategy: a model is
+  fitted on, and makes scores for, only the days a ticker is on the list.
+  Strategy code still sees the other rows, which it needs for a stock's
+  earlier history.
 * Features are re-computed on truncated history and compared. A feature whose
   past values change when the future is removed is rejected as look-ahead.
   Each re-computation executes the strategy file afresh, so nothing cached in
@@ -366,14 +371,49 @@ def wide_to_long(wide: pd.DataFrame, index: pd.MultiIndex, name: str) -> pd.Seri
     return pd.Series(wide.to_numpy().ravel(), index=full, name=name).reindex(index)
 
 
+UNIVERSE_COLUMN = "in_universe"  # as in data/store.py
+
+
+def on_the_list(prices: pd.DataFrame) -> np.ndarray | None:
+    """Per row of the panel, whether the ticker is in the tradable universe that day.
+
+    None when the panel has no ``in_universe`` column: the stock list is
+    fixed and every row counts.
+    """
+    if UNIVERSE_COLUMN not in prices.columns:
+        return None
+    return prices[UNIVERSE_COLUMN].to_numpy(dtype=bool)
+
+
+def only_on_the_list(features: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
+    """Blank out the feature rows of days on which a ticker is not tradable.
+
+    A row with no features is one the model is not fitted on and makes no
+    score for, and same-day medians and z-scores leave it out. ``features``
+    must be on the index of ``prices``.
+    """
+    listed = on_the_list(prices)
+    if listed is None:
+        return features
+    return features.where(np.broadcast_to(listed[:, None], features.shape))
+
+
 def forward_returns(prices: pd.DataFrame, horizon: int) -> pd.DataFrame:
     """Return from the close of t+1 to the close of t+1+horizon, dates x tickers.
 
     The one-day skip matches the referee, where a score dated t trades at the
-    close of t+1.
+    close of t+1. So does the handling of a stock that stops trading inside
+    the horizon: it is marked at its last price from then on, so the label is
+    the return up to its last bar. Leaving such rows without a label would
+    train the model only on the stocks that survived the month.
     """
-    close = prices["close"].unstack("ticker")
-    return close.shift(-(horizon + 1)) / close.shift(-1) - 1
+    marks = prices["close"].unstack("ticker").ffill()
+    return marks.shift(-(horizon + 1)) / marks.shift(-1) - 1
+
+
+def _wide_flags(prices: pd.DataFrame) -> pd.DataFrame:
+    """The ``in_universe`` column as a dates x tickers table; a missing row is False."""
+    return prices[UNIVERSE_COLUMN].astype(bool).unstack("ticker", fill_value=False)
 
 
 def transform_target(fwd: pd.DataFrame, target: str) -> pd.DataFrame:
@@ -607,6 +647,7 @@ class Fitted:
 
     estimator: Any  # None for the signal model, which is not fitted
     x_all: pd.DataFrame  # every feature row of the window
+    listed: Any  # per row of x_all, whether it is a tradable day; None if all are
     x_used: pd.DataFrame  # the rows that had a label and at least one feature
     outcome: pd.Series  # raw forward returns over the window
 
@@ -692,6 +733,10 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
 
     cuts = lookahead_cut_dates(days, fit_days, scored_days)
     n_cuts = check_no_lookahead(build, prices, features, cuts)
+    # The look-ahead check compares everything the strategy computed. From
+    # here on only the rows of tradable days are used.
+    listed = on_the_list(prices)
+    features = only_on_the_list(features, prices)
 
     tree = model == "lightgbm"
     custom = model == "custom"
@@ -725,7 +770,9 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         mask = (dates >= train_start) & (dates <= fit_until)
         window_prices = prices[mask]
         fwd = forward_returns(window_prices, horizon)
-        label = wide_to_long(transform_target(fwd, target), window_prices.index, "label")
+        # Demeaning and ranking are across the tickers that are tradable that day.
+        label_base = fwd if listed is None else fwd.where(_wide_flags(window_prices))
+        label = wide_to_long(transform_target(label_base, target), window_prices.index, "label")
         outcome = wide_to_long(fwd, window_prices.index, "fwd")
         x_all = features[mask]
         usable = label.notna() & x_all.notna().any(axis=1)
@@ -739,7 +786,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
                 )
             estimator = new_estimator()
             estimator.fit(model_input(x_used), y.to_numpy())
-        return Fitted(estimator, x_all, x_used, outcome)
+        return Fitted(estimator, x_all, None if listed is None else listed[mask], x_used, outcome)
 
     def scores_from(estimator: Any, feature_rows: pd.DataFrame) -> pd.Series:
         """Scores for a block of feature rows, exactly as they will be stored."""
@@ -768,7 +815,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     def make_predictions(history: pd.DataFrame) -> pd.Series:
         """Features and scores from a price history: the unit the referee replays."""
         rebuilt = to_feature_frame(build(history.copy()), history.index)
-        return scores_from(fitted.estimator, scored_rows(rebuilt))
+        return scores_from(fitted.estimator, scored_rows(only_on_the_list(rebuilt, history)))
 
     # Second, independent check, on the finished predictions: the referee
     # replays the whole pipeline on prices cut inside the scored window.
@@ -798,14 +845,19 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         fit_scores = pd.Series(fitted_values, index=fitted.x_used.index, name="score")
         importance = feature_importance(fitted.estimator, names)
     train_ic, ic_days = daily_rank_ic(fit_scores, fitted.outcome)
+    # Share of the scored window's rows that got a score, and of missing values
+    # in the fit window. Both are taken among the rows of tradable days.
+    scored = scores.notna().to_numpy()
+    if listed is not None:
+        scored = scored[listed[(dates >= score_start) & (dates <= score_end)]]
+    fit_rows = fitted.x_all if listed is None else fitted.x_all[fitted.listed]
+    missing_share = fit_rows.isna().mean()
 
     result: dict[str, Any] = {
         "phase": phase,
         "features": names,
         "n_features": len(names),
-        "feature_nan_frac_train": {
-            name: round(float(fitted.x_all[name].isna().mean()), 4) for name in names
-        },
+        "feature_nan_frac_train": {name: round(float(missing_share[name]), 4) for name in names},
         "n_train_rows": len(fitted.x_used),
         "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
         "lookahead_check": (
@@ -817,7 +869,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         "n_pred_rows": int(scores.notna().sum()),
         "pred_days": int(scores.dropna().index.get_level_values("date").nunique()),
         f"{phase}_days": len(scored_days),
-        "pred_coverage": round(float(scores.notna().mean()), 4),
+        "pred_coverage": round(float(scored.mean()), 4),
         "fit_seconds": round(time.monotonic() - started, 2),
         "params_used": params,
     }

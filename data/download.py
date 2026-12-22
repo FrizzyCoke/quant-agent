@@ -124,6 +124,11 @@ def main(argv=None) -> int:
     print(f"downloading {len(UNIVERSE)} tickers from {args.start} ...")
     prices = download(UNIVERSE, args.start)
     report = check_prices(prices, expected_tickers=UNIVERSE)
+    # A cache built from another source (data/sharadar.py) is not overwritten:
+    # it is moved aside with its logs, so nothing is lost by running this.
+    moved = store.set_aside(directory, "Yahoo", when_unknown=False)
+    if moved is not None:
+        print(f"the cache that was there came from another source and was moved to {moved}")
     store.save_prices(prices, directory)
     _write_meta(prices, report, directory)
 

@@ -10,6 +10,8 @@ dist/
 
 # Downloaded market data and the referee's evaluation log (rebuild with `python -m data.download`)
 data/cache/
+# Files downloaded from Sharadar (`python -m data.sharadar`). Licensed data: never commit it.
+data/raw/
 
 # API key for the research agent (copy .env.example to .env). Never commit it.
 .env

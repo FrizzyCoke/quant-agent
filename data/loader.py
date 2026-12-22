@@ -15,6 +15,13 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
     Columns are ``open``, ``high``, ``low``, ``close`` (all adjusted for splits
     and dividends) and ``volume``. Rows are sorted by date, then ticker.
 
+    A cache whose stock list changes over time (built by ``data.sharadar``)
+    has one more column, ``in_universe``: True on the days the ticker is in
+    the tradable universe. A ticker's rows begin on the day it first came
+    into view, which is decided from data before that day, and they include
+    days on which it may not be traded. Use ``tradable`` to get the flag as a
+    table.
+
     Parameters
     ----------
     tickers : list of str, optional
@@ -56,3 +63,14 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
     if end is not None:
         keep &= dates <= end
     return prices[keep]
+
+
+def tradable(prices: pd.DataFrame) -> pd.DataFrame | None:
+    """Which tickers may be traded on which days: a date x ticker table of True and False.
+
+    None for a cache with a fixed stock list, where every row is tradable. In
+    the table, a day on which a ticker has no row is False.
+    """
+    if store.UNIVERSE_COLUMN not in prices.columns:
+        return None
+    return prices[store.UNIVERSE_COLUMN].astype(bool).unstack("ticker", fill_value=False)

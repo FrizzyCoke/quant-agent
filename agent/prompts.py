@@ -2,10 +2,31 @@
 
 from __future__ import annotations
 
-from .config import MAX_HORIZON, MODEL_CHOICES, UNIVERSE_NOTES
+from .config import MAX_HORIZON, MODEL_CHOICES
 from .research_log import summarize
 from .session import Session
 from .training import BASELINE_FILE
+
+# Added to the strategy file contract when the stock list changes over time.
+CHANGING_LIST_RULES = """
+Because the list changes, `prices` has one more column, `in_universe`: True on the days a \
+ticker is on the tradable list. The harness applies the list itself: models are fitted on, \
+labels are demeaned or ranked across, and scores are kept for tradable rows only, so you do not \
+filter rows and cannot trade a ticker that is off the list. What this means for your code:
+- A ticker's rows start on the day it first came into view (it was among the most traded stocks \
+of the time), not at the start of the data, and end when it stopped trading. Tickers come and \
+go, so the cross-section has a different size on different days, and long windows need \
+min_periods.
+- Rows where `in_universe` is False are a ticker's history before it joined the list or after \
+it dropped off. Use them for that ticker's own rolling windows. For same-day cross-sectional \
+statistics (a market average, ranks, z-scores), prefer the tradable rows, \
+`prices[prices["in_universe"]]`: they are the stocks your scores are ranked against.
+- A stock that went bankrupt or was delisted by the exchange ends with one last bar that books \
+the loss, so a single-day return there can be close to -100%. Clip or winsorise returns before \
+averaging them across tickers.
+- The list includes companies that later shrank or failed, which a list of today's large \
+companies does not. Results on the two are not comparable.
+"""
 
 
 def system_prompt(session: Session) -> str:
@@ -18,6 +39,7 @@ def system_prompt(session: Session) -> str:
         )
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
+    changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
 a cross-sectional equity signal that holds up out of sample, by running honest \
 experiments. Nobody will answer questions while you work, so make decisions yourself and keep \
@@ -57,10 +79,10 @@ A strategy file is plain Python that defines:
 
 `prices` is indexed by (date, ticker), sorted, with columns such as open, high, low, close, \
 volume (adjusted). It covers every ticker from the first date to the end of validation. The \
-tickers are {UNIVERSE_NOTES[cfg.universe]}. Return a \
+tickers are {session.backend.universe_note(cfg.universe)}. Return a \
 DataFrame on the same index with one numeric column per feature (at most 100). \
 See {BASELINE_FILE} for a working example.
-
+{changing_list_rules}
 The ticker level holds opaque ids (id000, id001, ...), not names, and the ids are reshuffled for \
 every strategy file. Group by them freely; never key anything on a particular id.
 

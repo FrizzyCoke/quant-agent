@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from data.loader import tradable
 from data.universe import BENCHMARK
 
 MONTH = 21  # trading days
@@ -24,6 +25,17 @@ def _close(prices: pd.DataFrame) -> pd.DataFrame:
     return prices["close"].unstack("ticker")
 
 
+def _on_the_list(wide: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
+    """Blank out the days on which a ticker is not in the tradable universe.
+
+    Does nothing for a cache with a fixed stock list.
+    """
+    allowed = tradable(prices)
+    if allowed is None:
+        return wide
+    return wide.where(allowed.reindex(index=wide.index, columns=wide.columns, fill_value=False))
+
+
 def buy_and_hold(prices: pd.DataFrame, ticker: str = BENCHMARK) -> pd.Series:
     """Weights: 100% in one ticker, every day. Evaluate with ``mode="weights"``."""
     close = _close(prices)
@@ -34,8 +46,9 @@ def buy_and_hold(prices: pd.DataFrame, ticker: str = BENCHMARK) -> pd.Series:
 
 
 def equal_weight(prices: pd.DataFrame) -> pd.Series:
-    """Weights: an equal share in every ticker, rebalanced daily. ``mode="weights"``."""
-    present = _close(prices).notna()
+    """Weights: an equal share in every tradable ticker, rebalanced daily. ``mode="weights"``."""
+    close = _close(prices)
+    present = _on_the_list(close, prices).notna()
     weights = present.div(present.sum(axis=1), axis=0).where(present)
     return _long(weights, "weight")
 
@@ -49,12 +62,14 @@ def momentum_12_1(prices: pd.DataFrame) -> pd.Series:
     the first 252 days have no score.
     """
     close = _close(prices)
-    return _long(close.shift(MONTH) / close.shift(YEAR) - 1.0, "score")
+    return _long(_on_the_list(close.shift(MONTH) / close.shift(YEAR) - 1.0, prices), "score")
 
+
+BUY_AND_HOLD = f"buy_and_hold_{BENCHMARK}"
 
 # name -> (function, mode to evaluate it with)
 BASELINES = {
-    f"buy_and_hold_{BENCHMARK}": (buy_and_hold, "weights"),
+    BUY_AND_HOLD: (buy_and_hold, "weights"),
     "equal_weight": (equal_weight, "weights"),
     "momentum_12_1": (momentum_12_1, "long_short"),
 }

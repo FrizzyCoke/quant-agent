@@ -172,6 +172,7 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--audit-model` | `claude-opus-5-5` | The auditor. A stronger model than the researcher's, and a different one, on purpose: it reads a few short case files, so it costs little, and it is less likely to share the researcher's blind spots. |
 | `--audit-budget` | `1` | Hard cap on the auditor's spend, in US dollars. Separate from `--budget`. |
 | `--audit-shortlist` | off | Have the auditor review the configurations already scored on validation, rebuild the report and exit, without running the agent. Combine with `--score-shortlist` to do both after a session that was cut short. Exits 1 if a review could not be completed. |
+| `--rerun WORKDIR RUN` | off | Train one earlier configuration again, unchanged, on the data now in the price cache, with the baseline, score both on dev and validation, write the report and exit. The researcher is not run. See [Rerunning an earlier result](#rerunning-an-earlier-result-on-new-data). |
 | `--demo` | off | Simulated prices instead of the downloaded cache. Real loader, real referee. |
 
 ## How it works
@@ -557,6 +558,70 @@ which is how the hooks and budget caps are checked in the real agent loop.
 One of them carries on into the audit: the auditor's session runs through the
 same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
 
+### A stock list that changes over time
+
+On a cache built by `python -m data.sharadar` (see the main README), the stock
+list is not fixed: each month it is the 500 most traded US stocks as of that
+month, including companies that later failed. The prices then have one more
+column, `in_universe`, which is True on the days a ticker is on the list.
+
+The harness applies the list. It does not rely on the strategy code to do so:
+
+- Strategy code gets every row that is in view, so that a stock has history
+  from before it joined the list. A ticker's rows begin when it first came into
+  view, which is decided from earlier data.
+- A model is fitted on the rows of tradable days only, labels are demeaned or
+  ranked across the tradable tickers of the day, and scores are kept for
+  tradable rows only. The referee would ignore any other score anyway.
+- A label follows a stock to its last bar. If a stock stops trading inside the
+  label's horizon, the label is its return up to that bar, including the final
+  loss of a bankruptcy. Leaving such rows out would train the model on the
+  stocks that survived the month.
+- The researcher and the auditor are told how the list works, and the report
+  says so on its "Universe" line.
+
+Everything else is the same: hidden tickers, the look-ahead checks, the
+fit, dev and validation windows, the shortlist and the audit.
+
+### Rerunning an earlier result on new data
+
+A result found on one dataset is a claim about that dataset. After the data
+changes, for example from the 40 Yahoo stocks to a Sharadar cache, the first
+question is whether the same configuration still beats the baseline there:
+
+```bash
+python -m agent.run --rerun runs/real1 r014 --workdir runs/sharadar1
+```
+
+`runs/real1` is the workspace of the session that made the run and `r014` its
+id there. The command reads that workspace and changes nothing in it. In the
+new workspace it:
+
+1. trains the 12-1 momentum baseline on the current data;
+2. trains the earlier configuration again: the strategy file exactly as it was
+   run (the copy kept in the run's folder, not the file the researcher may have
+   edited afterwards) and the model, parameters, target, horizon and smoothing
+   exactly as they were logged;
+3. scores both on dev and on validation;
+4. has the auditor review the result, unless `--no-audit` is given;
+5. writes the report, which opens with the earlier numbers next to the new ones.
+
+No model writes or changes any code, and nothing is tuned. Two things differ
+from a research session:
+
+- The configuration is scored on validation whatever it does on dev. A session
+  shortlists only what beats the baseline on dev, because it is choosing among
+  many tries. A rerun is one try, fixed before the new data was looked at, and
+  "it no longer beats the baseline on dev" is an answer too.
+- It is one look at validation on the new data. Asked again, the same rerun is
+  recognised and nothing is trained or scored twice.
+
+The command refuses to run on the data the earlier run was made on, where it
+could only repeat the old numbers. A strategy written for a fixed stock list
+runs on a changing one without being adapted: it sees the rows of stocks that
+are in view but off the list like any other row. Adapting it would be a new
+try, not a rerun.
+
 ## Layout
 
 | File | Role |
@@ -571,6 +636,7 @@ same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
 | `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead checks, labels, fit, predict. |
 | `strategy_check.py` | Static check of strategy code: imports, file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
+| `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
 | `audit.py` | What the auditor is shown (the case file), the noise check, and the rule that forms the verdict. No LLM in it. |
 | `paired.py` | Reads the daily returns the referee saved for each scored run and runs the paired tests against the baseline (`referee.significance`) on them. Scores nothing. |
 | `auditor.py` | The auditor's session: its prompt, its one tool, its guard and stop hooks, its budget. |
