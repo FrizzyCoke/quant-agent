@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import urllib.error
+import urllib.parse
 import zipfile
 
 import numpy as np
@@ -434,11 +435,99 @@ def test_a_download_asks_for_the_whole_table_and_is_renamed_when_complete(tmp_pa
     assert asked == [f"https://api.sharadar.com/v1.0/data/actions?api_key={KEY}&years=full"]
     assert [path.name for path in tmp_path.iterdir()] == ["actions.csv.zip"]
 
-    # A table that is served as plain CSV is kept as CSV.
+    # A table that is served as plain CSV is kept as CSV, and replaces the zip.
     target = sharadar.download_table(
-        "tickers", KEY, tmp_path, opener=lambda request, timeout: FakeResponse(b"table,ticker\n")
+        "actions", KEY, tmp_path, opener=lambda request, timeout: FakeResponse(b"date,ticker\n")
     )
+    assert target == tmp_path / "actions.csv"
+    assert [path.name for path in tmp_path.iterdir()] == ["actions.csv"]
+
+
+def query_of(request) -> dict:
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request.full_url).query))
+
+
+def serve_tickers(table: pd.DataFrame, asked: list):
+    """A stand-in for Sharadar's query interface over ``table``."""
+
+    def opener(request, timeout):
+        query = query_of(request)
+        asked.append(query)
+        rows = table[table["table"] == query["table"]].sort_values("permaticker")
+        page = rows.iloc[int(query["skip"]) : int(query["skip"]) + int(query["limit"])]
+        return FakeResponse(page.to_csv(index=False).encode())
+
+    return opener
+
+
+TICKER_ROWS = pd.DataFrame(
+    {
+        "table": ["stocks", "fundamentals", "stocks", "stocks", "stocks", "stocks"],
+        "permaticker": ["105", "105", "101", "103", "102", "104"],
+        "ticker": ["EEE", "EEE", "AAA", "NA", "BBB", "DDD"],
+        "name": ['SMITH, JONES & "CO"', "x", "x", "x", "x", "x"],
+        "category": [COMMON, COMMON, COMMON, COMMON, "", "ETF"],
+    }
+)
+
+
+def test_the_ticker_list_is_read_page_by_page_in_a_fixed_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(sharadar, "PAGE_ROWS", 2)
+    (tmp_path / "tickers.csv.zip").write_bytes(zip_bytes("tickers.csv", "table,ticker\n"))
+    asked = []
+    target = sharadar.download_tickers(KEY, tmp_path, opener=serve_tickers(TICKER_ROWS, asked))
+
+    # Only the newly written file is left, so the build cannot pick up the old one.
     assert target == tmp_path / "tickers.csv"
+    assert [path.name for path in tmp_path.iterdir()] == ["tickers.csv"]
+    # Five rows in pages of two: the third page is short, which ends the download.
+    assert [query["skip"] for query in asked] == ["0", "2", "4"]
+    assert all(
+        query["api_key"] == KEY
+        and query["table"] == "stocks"
+        and query["sort"] == "permaticker.asc"
+        and query["format"] == "csv"
+        and query["limit"] == "2"
+        for query in asked
+    )
+    # The file holds every row once, cell for cell: a ticker named NA, an
+    # empty cell and a name with commas and quotes all survive.
+    written = pd.read_csv(target, dtype=str, keep_default_na=False)
+    expected = TICKER_ROWS[TICKER_ROWS["table"] == "stocks"].sort_values("permaticker")
+    pd.testing.assert_frame_equal(written, expected.reset_index(drop=True))
+    assert sharadar.eligible_tickers(target) == ["AAA", "EEE", "NA"]
+
+
+def test_a_ticker_list_that_is_not_a_table_is_refused(tmp_path):
+    for body in (b"", f'{{"error":"Unauthorized for {KEY}"}}'.encode(), b"<html>Sign in</html>"):
+        with pytest.raises(sharadar.SharadarError, match="not a CSV table") as caught:
+            sharadar.download_tickers(
+                KEY, tmp_path, opener=lambda request, timeout, body=body: FakeResponse(body)
+            )
+        assert KEY not in str(caught.value)
+    with pytest.raises(sharadar.SharadarError, match="came back empty"):
+        sharadar.download_tickers(
+            KEY, tmp_path, opener=lambda request, timeout: FakeResponse(b"table,ticker\n")
+        )
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 500, "Server Error", {}, io.BytesIO(b"oops"))
+
+    with pytest.raises(
+        sharadar.SharadarError, match=r"refused the 'tickers' download \(HTTP 500\)"
+    ):
+        sharadar.download_tickers(KEY, tmp_path, opener=refuse)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_ticker_list_that_never_ends_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(sharadar, "PAGE_ROWS", 1)
+    monkeypatch.setattr(sharadar, "_MAX_PAGES", 3)
+    with pytest.raises(sharadar.SharadarError, match="did not end after 3 rows"):
+        sharadar.download_tickers(
+            KEY, tmp_path, opener=lambda request, timeout: FakeResponse(b"table,ticker\nstocks,A\n")
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_refused_download_says_why_without_showing_the_key(tmp_path):
@@ -529,6 +618,58 @@ def test_the_command_does_not_overwrite_a_cache_from_yahoo(raw, cache_dir, capsy
     # A rebuild replaces its own cache in place.
     assert run(raw) == 0
     assert len([p for p in cache_dir.iterdir() if p.name.startswith("replaced_")]) == 1
+
+
+def test_the_command_downloads_the_three_tables_and_builds_from_them(
+    raw, cache_dir, capsys, monkeypatch, tmp_path
+):
+    """The whole command against a stand-in for Sharadar: the key never shows up."""
+    tickers = pd.read_csv(raw / "tickers.csv.zip", dtype=str, keep_default_na=False)
+    asked = []
+
+    def opener(request, timeout):
+        table = urllib.parse.urlsplit(request.full_url).path.rsplit("/", 1)[-1]
+        if table == "tickers":
+            return serve_tickers(tickers, asked)(request, timeout)
+        asked.append({"whole": table, **query_of(request)})
+        return FakeResponse((raw / f"{table}.csv.zip").read_bytes())
+
+    monkeypatch.setattr(sharadar.urllib.request, "urlopen", opener)
+    monkeypatch.setenv(sharadar.KEY_ENV_VAR, KEY)
+    fetched = tmp_path / "fetched"
+    args = ["--raw-dir", str(fetched), "--start", START]
+    assert sharadar.main([*args, "--size", str(SIZE), "--watchlist", str(WATCHLIST)]) == 0
+
+    # The ticker list first, then the small whole table, then the large one.
+    assert [query.get("whole", "tickers") for query in asked] == ["tickers", "actions", "stocks"]
+    assert asked[1] == {"whole": "actions", "api_key": KEY, "years": "full"}
+    assert sorted(path.name for path in fetched.iterdir()) == [
+        "actions.csv.zip",
+        "stocks.csv.zip",
+        "tickers.csv",
+    ]
+    printed = capsys.readouterr()
+    assert "checks: OK" in printed.out and KEY not in printed.out + printed.err
+    assert KEY not in (cache_dir / store.META_FILE).read_text()
+    # The same cache as a build from the files themselves.
+    expected, _ = sharadar.build(raw, start=START, size=SIZE, watchlist=WATCHLIST)
+    open_part = expected[expected.index.get_level_values("date") < TEST_START]
+    pd.testing.assert_frame_equal(load_prices(), store.validate_frame(open_part))
+
+
+def test_a_refused_download_stops_the_command_before_anything_is_built(
+    cache_dir, capsys, monkeypatch, tmp_path
+):
+    def refuse(request, timeout):
+        body = io.BytesIO(b'{"error":"Unauthorized"}')
+        raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, body)
+
+    monkeypatch.setattr(sharadar.urllib.request, "urlopen", refuse)
+    monkeypatch.setenv(sharadar.KEY_ENV_VAR, KEY)
+    assert sharadar.main(["--raw-dir", str(tmp_path / "fetched")]) == 2
+    printed = capsys.readouterr()
+    assert "HTTP 401" in printed.err and "Check the key" in printed.err
+    assert KEY not in printed.out + printed.err and not cache_dir.exists()
 
 
 def test_without_a_key_the_command_says_where_to_put_one(raw, cache_dir, capsys, monkeypatch):

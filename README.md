@@ -399,14 +399,16 @@ far enough).
 
 ```bash
 # 1. Put the key from your Sharadar account page in .env:   SHARADAR_API_KEY=...
-# 2. Download the three tables (up to about 1 GB) and build the cache:
+# 2. Download the three tables (one to two GB) and build the cache:
 python -m data.sharadar
 # 3. Check it, and score the baselines on it:
 python -m data.checks
 python -m baselines.run --split dev
 ```
 
-If the download fails, the tables can also be fetched by hand from Sharadar's
+The command reads the ticker list through Sharadar's query interface and fetches the price and
+corporate action tables as whole files, which needs the key of a paid plan. If a download fails,
+the tables can also be fetched by hand from Sharadar's
 [bulk download page](https://sharadar.com/docs/bulk) as `stocks.csv.zip`, `tickers.csv.zip` and
 `actions.csv.zip`, put into `data/raw/sharadar/`, and built with
 `python -m data.sharadar --skip-download`.
@@ -442,10 +444,11 @@ Things to know:
   `data/raw/` and `data/cache/` are in `.gitignore`. Under its terms, a subscriber who has paid
   for less than twelve months deletes both folders within 30 days of cancelling. Prices stay on
   your machine: the research agent sends the LLM scores and summaries, never the price table.
-- **Runs take longer.** The panel has many times the rows of the Yahoo one. On a made-up panel of
-  the expected size (about 7 million rows) the build took about a minute and a half and 2 GB of
-  memory, and one training run of the research agent one to two minutes and up to 3 GB. If
-  training runs time out, raise `train_timeout_s` in `settings.toml`.
+- **Runs take longer.** The panel has many times the rows of the Yahoo one. With Sharadar's real
+  ticker list and made-up prices of the real size (47 million rows in, about 6 million rows in the
+  cache), the build took about two minutes and 2.5 GB of memory, and one training run of the
+  research agent one to two minutes and up to 3 GB. If training runs time out, raise
+  `train_timeout_s` in `settings.toml`.
 - **It is a new dataset.** Results on it are not comparable with results on the 40 Yahoo stocks,
   and the research agent does not rank the two together.
 - **What is still hindsight.** Which securities count as US common stock is Sharadar's

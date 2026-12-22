@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import sys
@@ -70,9 +71,13 @@ from data.seal import TEST_START
 API_URL = "https://api.sharadar.com/v1.0/data/{table}"
 KEY_ENV_VAR = "SHARADAR_API_KEY"
 ENV_FILE = Path(".env")
-# Order matters only for the download: the two small files first, so a wrong
-# key or plan fails before the large one starts.
-TABLES = ("tickers", "actions", "stocks")
+# The name of the price table, as the ``table`` column of the ticker list has it.
+PRICE_TABLE = "stocks"
+# Tables downloaded whole, after the ticker list. The small one goes first, so
+# that a wrong key or plan fails before the large one starts.
+WHOLE_TABLES = ("actions", "stocks")
+PAGE_ROWS = 100_000  # the most rows Sharadar's query interface returns at a time
+_MAX_PAGES = 20
 SOURCE = "Sharadar"
 
 DEFAULT_START = "2007-01-01"  # three years before the first split, for long lookbacks
@@ -139,38 +144,24 @@ def _scrub(text: str, key: str) -> str:
     return text.replace(key, "<key>") if key else text
 
 
-def download_table(table: str, key: str, directory: Path, *, opener=None) -> Path:
-    """Download one whole table into ``directory`` and return the file written.
+@contextlib.contextmanager
+def _response(table: str, key: str, query: dict, opener) -> Iterator:
+    """Sharadar's answer to one request, open for reading.
 
-    Sharadar answers a request for a whole table with a redirect to a zipped
-    CSV (https://sharadar.com/docs/bulk). The file is written under a
-    temporary name and renamed when complete, so a download that is cut off
-    never leaves something that looks finished.
+    The request holds the key in its address, so nothing of an error is passed
+    on except its status and the server's own words.
     """
     opener = urllib.request.urlopen if opener is None else opener
-    query = urllib.parse.urlencode({"api_key": key, "years": "full"})
-    request = urllib.request.Request(
-        f"{API_URL.format(table=table)}?{query}", headers={"User-Agent": "quant-agent"}
-    )
-    directory.mkdir(parents=True, exist_ok=True)
-    part = directory / f"{table}.part"
+    address = f"{API_URL.format(table=table)}?{urllib.parse.urlencode({'api_key': key, **query})}"
+    request = urllib.request.Request(address, headers={"User-Agent": "quant-agent"})
     try:
-        with opener(request, timeout=120) as response, part.open("wb") as out:
-            written, shown = 0, 0
-            while block := response.read(1024 * 1024):
-                out.write(block)
-                written += len(block)
-                if written - shown >= _PROGRESS_BYTES:
-                    shown = written
-                    print(f"  {table}: {written / 1e6:,.0f} MB", flush=True)
-    # The request holds the key in its address, so nothing of the original
-    # error is passed on except its status and the server's own words.
+        with opener(request, timeout=120) as response:
+            yield response
     except urllib.error.HTTPError as error:
         try:
             said = error.read(300).decode("utf-8", "replace").strip()
         except OSError:
             said = ""
-        part.unlink(missing_ok=True)
         hint = ""
         if error.code in (401, 403):
             hint = " Check the key, and that the plan is Prices or Bundle with full history."
@@ -179,28 +170,105 @@ def download_table(table: str, key: str, directory: Path, *, opener=None) -> Pat
             f"{_scrub(said, key)}{hint}".strip()
         ) from None
     except (urllib.error.URLError, OSError) as error:
-        part.unlink(missing_ok=True)
         reason = getattr(error, "reason", error)
         raise SharadarError(
             f"the '{table}' download failed: {_scrub(str(reason), key)}. Try again; the "
             "files already downloaded are kept."
         ) from None
 
-    if zipfile.is_zipfile(part):
-        target = directory / f"{table}.csv.zip"
-    else:
+
+def _keep(part: Path, target: Path) -> Path:
+    """Give a finished download its name, and remove an older copy in the other form.
+
+    A table is kept as ``<table>.csv.zip`` or ``<table>.csv``. Two copies side
+    by side would leave it open which one the build reads.
+    """
+    os.replace(part, target)
+    for name in (f"{part.stem}.csv.zip", f"{part.stem}.csv"):
+        if name != target.name:
+            (target.parent / name).unlink(missing_ok=True)
+    return target
+
+
+def download_table(table: str, key: str, directory: Path, *, opener=None) -> Path:
+    """Download one whole table into ``directory`` and return the file written.
+
+    Sharadar answers a request for a whole table with a redirect to a zipped
+    CSV (https://sharadar.com/docs/bulk). It needs the key of a paid plan. The
+    file is written under a temporary name and renamed when complete, so a
+    download that is cut off never leaves something that looks finished.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    part = directory / f"{table}.part"
+    try:
+        with _response(table, key, {"years": "full"}, opener) as response, part.open("wb") as out:
+            written, shown = 0, 0
+            while block := response.read(1024 * 1024):
+                out.write(block)
+                written += len(block)
+                if written - shown >= _PROGRESS_BYTES:
+                    shown = written
+                    print(f"  {table}: {written / 1e6:,.0f} MB", flush=True)
+        if zipfile.is_zipfile(part):
+            return _keep(part, directory / f"{table}.csv.zip")
         with part.open("rb") as handle:
             head = handle.read(300).decode("utf-8", "replace")
         first_line = head.strip().splitlines()[0].lower() if head.strip() else ""
         if "ticker" not in first_line:
-            part.unlink(missing_ok=True)
             raise SharadarError(
                 f"the '{table}' download is neither a zip file nor a CSV table. It starts "
                 f"with: {_scrub(head[:200], key)!r}"
             )
-        target = directory / f"{table}.csv"
-    os.replace(part, target)
-    return target
+        return _keep(part, directory / f"{table}.csv")
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def download_tickers(key: str, directory: Path, *, opener=None) -> Path:
+    """Download the ticker list of the stock price table and return the file written.
+
+    The list is small, so it is read through Sharadar's query interface
+    (https://sharadar.com/docs/getting-started), ``PAGE_ROWS`` rows at a time.
+    The rows are asked for in a fixed order: without one, two pages can
+    overlap. Sharadar serves this table to any key.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    pages = []
+    for number in range(_MAX_PAGES):
+        query = {
+            "table": PRICE_TABLE,
+            "sort": "permaticker.asc",
+            "format": "csv",
+            "limit": PAGE_ROWS,
+            "skip": number * PAGE_ROWS,
+        }
+        with _response("tickers", key, query, opener) as response:
+            body = response.read()
+        try:
+            page = pd.read_csv(io.BytesIO(body), dtype=str, keep_default_na=False)
+        except ValueError:  # includes pandas' own parser errors
+            page = pd.DataFrame()
+        if "ticker" not in {str(name).strip().lower() for name in page.columns}:
+            head = body[:200].decode("utf-8", "replace")
+            raise SharadarError(
+                f"the 'tickers' download is not a CSV table. It starts with: {_scrub(head, key)!r}"
+            )
+        pages.append(page)
+        if len(page) < PAGE_ROWS:
+            break
+    else:
+        raise SharadarError(
+            f"the 'tickers' download did not end after {_MAX_PAGES * PAGE_ROWS:,} rows"
+        )
+    table = pd.concat(pages, ignore_index=True)
+    if table.empty:
+        raise SharadarError("Sharadar's ticker list came back empty")
+    part = directory / "tickers.part"
+    try:
+        table.to_csv(part, index=False)
+        return _keep(part, directory / "tickers.csv")
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def find_raw(directory: Path, table: str) -> Path:
@@ -277,7 +345,8 @@ def _days(column: pd.Series, path: Path) -> np.ndarray:
 def eligible_tickers(path: Path, categories: tuple[str, ...] = CATEGORIES) -> list[str]:
     """Tickers of the price table whose ``category`` is one of ``categories``, sorted."""
     frame = pd.concat(list(_chunks(path, ("table", "ticker", "category"))), ignore_index=True)
-    in_prices = frame[frame["table"].str.strip().str.lower().isin({"stocks", "sep"})]
+    # "SEP" is the name of the same table in Sharadar's feed on Nasdaq Data Link.
+    in_prices = frame[frame["table"].str.strip().str.lower().isin({PRICE_TABLE, "sep"})]
     if in_prices.empty:
         found = sorted(frame["table"].dropna().unique())[:10]
         raise SharadarError(
@@ -668,7 +737,9 @@ def main(argv=None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            for table in TABLES:
+            print("downloading the ticker list from Sharadar ...", flush=True)
+            download_tickers(key, raw)
+            for table in WHOLE_TABLES:
                 print(f"downloading the '{table}' table from Sharadar ...", flush=True)
                 download_table(table, key, raw)
         prices, summary = build(raw, start=args.start, size=args.size, watchlist=args.watchlist)
