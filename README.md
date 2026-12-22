@@ -56,6 +56,9 @@ What the agent can and cannot do:
 
 - It has five research tools (describe the data, train, evaluate, read and write the research
   log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
+- It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
+  or gold fund ranked among stocks turns the long-short book into a bet between asset classes.
+  `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.
 - It can only score on dev, and never sees a validation result. A score it can see is a score it
   can tune to, so validation is scored by the harness, for a shortlist chosen on dev, after the
   agent has stopped. The training process is handed prices that stop at the end of validation, a
@@ -192,7 +195,9 @@ from, and without the wait, one-day noise in closing prices shows up as fake pro
 
 - `mode="long_short"` (default): predictions are scores. Each day the tickers are ranked, and the
   ranks become a dollar-neutral portfolio (half the capital long the top, half short the bottom,
-  weights proportional to rank). Only the ordering of the scores matters.
+  weights proportional to rank). Only the ordering of the scores matters. Rank one kind of asset
+  at a time: the referee ranks whatever it is given, and adds a warning to the result when the
+  scores put ETFs and stocks in one cross-section (`data/universe.py` says which is which).
 - `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
   absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
 
@@ -306,7 +311,9 @@ committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
 
 - Every run downloads the whole history again. Adjusted prices are rescaled each time a dividend
   is paid, so appending to an old file would mix two price bases. For the same reason scores can
-  move slightly between downloads; `meta.json` records when the cache was built.
+  move slightly between downloads; `meta.json` records when the cache was built. The research
+  agent treats a new download as a new dataset: runs it made on the earlier prices stay in its
+  log but are not ranked with, or reused in place of, runs on the new ones.
 - Today's bar is dropped (New York time), because during the session its "close" is only the
   latest trade.
 - After downloading, and with `python -m data.checks`, the data is checked for: missing tickers,
@@ -325,7 +332,7 @@ for raw output).
 | --- | --- | --- |
 | `buy_and_hold_SPY` | 100% in SPY, never traded | weights |
 | `equal_weight` | an equal share of every ticker, rebalanced daily | weights |
-| `momentum_12_1` | score = return from 12 months ago to 1 month ago | long_short |
+| `momentum_12_1` | score = return from 12 months ago to 1 month ago, ranked across the stocks only | long_short |
 
 A research result is interesting only if it beats these on the same split.
 

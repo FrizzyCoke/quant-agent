@@ -38,18 +38,20 @@ from .config import (
     DEFAULT_AUDIT_MODEL,
     DEFAULT_MODEL,
     DEFAULT_SHORTLIST,
+    DEFAULT_UNIVERSE,
     FILE_TOOLS,
     MAX_HORIZON,
     MCP_SERVER,
     NEVER_TOOLS,
     RANK_METRICS,
+    UNIVERSE_CHOICES,
     AgentConfig,
 )
 from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
 from .prompts import kickoff_prompt, system_prompt
 from .report import write_report
-from .research_log import latest_baseline, on_data
+from .research_log import ResearchLog, latest_baseline, on_data
 from .session import Session
 from .shortlist import score_shortlist
 from .tools import build_server
@@ -163,6 +165,9 @@ async def run_session(
         model=session.config.model,
         max_runs=budget.max_runs,
         budget_usd=budget.max_usd,
+        # Which data the session ran on, so that a later command on this
+        # workspace that does not say can pick up the same.
+        data=data_settings(session.config),
     )
     try:
         async with ClaudeSDKClient(options=options, transport=transport) as client:
@@ -271,6 +276,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     session = Session.create(config)
     session.prices()  # fail here, with a clear message, if there is no price cache
     console.say(f"[harness] data: {session.backend.name}")
+    console.say(f"[harness] universe: {config.universe}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] workspace: {config.workdir}")
 
@@ -315,6 +321,55 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
         console.say(f"[harness] ended: {outcome.get('stop_reason') or 'before the agent started'}")
         console.say(f"[harness] report: {config.report_path}")
     return session, outcome
+
+
+def data_settings(config: AgentConfig) -> dict[str, Any]:
+    """The settings that decide which prices a session works on."""
+    return {
+        "universe": config.universe,
+        "tickers": config.tickers,
+        "start": config.start,
+        "demo": config.demo,
+    }
+
+
+def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
+    """The data settings of the last session started in this workspace, or {}."""
+    for event in reversed(log.events()):
+        if event["kind"] == "session" and event.get("event") == "start":
+            data = event.get("data")
+            return data if isinstance(data, dict) else {}
+    return {}
+
+
+def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) -> list[str]:
+    """Point a command that only reads a workspace at the data its last session used.
+
+    ``--report-only``, ``--score-shortlist`` and ``--audit-shortlist`` work on
+    the runs already in the log, and runs are only ever matched with the data
+    they were made on. Run with other data settings than the session had, the
+    command would match none of them and write an empty report over the real
+    one. So each data setting that was not given on the command line is taken
+    from the log. Returns what was taken over, for the console.
+    """
+    recorded = recorded_data_settings(ResearchLog(config.log_path))
+    taken: list[str] = []
+    universe = recorded.get("universe")
+    if args.universe is None and universe in UNIVERSE_CHOICES and universe != config.universe:
+        config.universe = universe
+        taken.append(f"universe {universe}")
+    tickers = recorded.get("tickers")
+    if args.tickers is None and isinstance(tickers, list) and tickers:
+        config.tickers = [str(ticker) for ticker in tickers]
+        taken.append(f"{len(tickers)} tickers")
+    start = recorded.get("start")
+    if args.start is None and isinstance(start, str) and start:
+        config.start = start
+        taken.append(f"start {start}")
+    if not args.demo and recorded.get("demo") is True:
+        config.demo = True
+        taken.append("demo prices")
+    return taken
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -371,7 +426,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=300,
         help="Seconds allowed per training run (default 300).",
     )
-    parser.add_argument("--tickers", help="Comma-separated tickers. Default: all the loader has.")
+    parser.add_argument(
+        "--universe",
+        choices=UNIVERSE_CHOICES,
+        default=None,
+        help="What is ranked: individual stocks, or the ETFs. One session ranks one kind; "
+        f"stocks and ETFs are never ranked against each other (default {DEFAULT_UNIVERSE}).",
+    )
+    parser.add_argument(
+        "--tickers",
+        help="Comma-separated tickers, all from the chosen universe. "
+        "Default: every ticker of that universe in the price cache.",
+    )
     parser.add_argument("--start", help="First date to load, YYYY-MM-DD. Default: all history.")
     parser.add_argument(
         "--no-baseline", action="store_true", help="Skip training the 12-1 momentum baseline first."
@@ -443,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
             rank_by=args.rank_by,
             shortlist=args.shortlist,
             train_timeout_s=args.train_timeout,
+            universe=args.universe or DEFAULT_UNIVERSE,
             tickers=[t.strip() for t in args.tickers.split(",") if t.strip()]
             if args.tickers
             else None,
@@ -455,6 +522,11 @@ def main(argv: list[str] | None = None) -> int:
             audit_budget_usd=args.audit_budget,
         )
         if args.report_only or args.score_shortlist or args.audit_shortlist:
+            taken = use_recorded_data_settings(config, args)
+            if taken and not config.quiet:
+                print(
+                    f"[harness] data settings of this workspace's last session: {', '.join(taken)}"
+                )
             session = Session.create(config)
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"

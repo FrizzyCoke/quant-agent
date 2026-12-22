@@ -56,10 +56,37 @@ While it runs it prints each tool call and the budget left. At the end you get:
 Run it again with the same `--workdir` and the agent reads the log first, so it
 builds on earlier sessions instead of repeating them.
 
-Runs are only compared with runs on the same data and the same splits. A
-workspace from before the dev period existed holds runs that were scored on
-validation directly; they stay in the log but are left out of the ranking and
-the shortlist, so start a fresh `--workdir` or expect the agent to begin again.
+Runs are only compared with runs on the same data: the same prices, the same
+universe and the same splits. "The same prices" is meant literally. Each
+`python -m data.download` rebuilds the adjusted history, and a dividend paid
+since the last one rescales a stock's whole past without changing a date or a
+row count, so the harness identifies a dataset by the prices themselves. After
+a new download the earlier runs stay in the log, with the agent's notes, but
+they are not ranked, shortlisted or handed back as "already trained", and the
+baseline is trained again. The same goes for a workspace made by an older
+version of the code. Start a fresh `--workdir` when you want a clean slate.
+
+### Stocks and ETFs
+
+The price cache holds 40 stocks and 10 ETFs, and a session ranks one kind
+only: individual stocks by default, the ETFs with `--universe etfs`. The other
+kind is left out of the panel altogether, so strategy code never sees it and
+the referee's long-short book never holds it.
+
+They are kept apart because a cross-sectional ranking only means something
+among assets of one kind. Ranked with stocks, a Treasury or gold fund lands at
+one end of almost any ranking for reasons that have nothing to do with picking
+stocks: it is far less volatile, and it moves with interest rates. The
+long-short book then becomes a bet on stocks against bonds, and its Sharpe
+ratio measures that bet. With ticker names hidden, the agent could not have
+left the funds out itself.
+
+`--universe etfs` is there for completeness. Ten funds across equities, bonds
+and gold make a small and very mixed cross-section, so read its results as an
+asset-allocation experiment, with more noise than the stock one. Hindsight is
+also a larger risk there: the LLM is told the panel holds index, bond and gold
+funds, it knows what those asset classes did in these years, and a fund is
+easier to recognise from its volatility than one stock among forty.
 
 ### Options
 
@@ -73,7 +100,8 @@ the shortlist, so start a fresh `--workdir` or expect the agent to begin again.
 | `--shortlist` | `3` | How many configurations, the best on dev, are scored on validation when the session ends. `0` scores none. |
 | `--horizon` | `21` | Default label horizon in trading days (1 to 21). The agent can choose per run. |
 | `--workdir` | `agent_workspace` | Where the sandbox, log and report live. |
-| `--tickers`, `--start` | all | Restrict the universe or the history. |
+| `--universe` | `stocks` | What is ranked: `stocks` or `etfs`. One session ranks one kind; see "Stocks and ETFs" above. |
+| `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--max-turns` | `200` | Safety cap on agent turns. |
 | `--train-timeout` | `300` | Seconds allowed per training run. |
 | `--no-baseline` | off | Skip the 12-1 momentum baseline. |
@@ -286,7 +314,7 @@ not, because validation is never scored twice.
 
 | Tool | What it does |
 |---|---|
-| `load_data` | Describes the price panel: dates, number of tickers, columns, a few rows with the ticker names hidden. |
+| `load_data` | Describes the price panel: dates, the universe, number of tickers, columns, a few rows with the ticker names hidden. |
 | `train_model` | Runs a strategy file's `build_features`, fits the chosen model on the fit window, stores scores for dev, and checks both the features and the finished scores for look-ahead. Costs one run. |
 | `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
 | `read_research_log` | Everything tried so far, ranked on dev, plus failures and notes. No validation results. |
@@ -318,6 +346,22 @@ average of z-scored features, no fitting), `linear`, `ridge`, `lasso`,
 `predict` are given plain arrays, with no dates or tickers). Model sizes are
 capped, and the prompt tells the agent to prefer the simplest thing that works.
 
+The neural net stops early by default, and not the way scikit-learn does it.
+scikit-learn holds out a random tenth of the rows. Here a row is one ticker on
+one day with a label that looks up to a month ahead, so a row drawn at random
+leaves near-copies of itself in the training set: the other tickers of the
+same day, and the same ticker a day either side, whose label covers almost the
+same days. The held-out score then keeps improving while the net memorises.
+The harness splits the days in time instead: the net trains on the early days
+of its window and is watched on the last tenth of them, with a gap as long as
+the label horizon in between. `train_model` reports the split and the epoch it
+kept. A `custom` model is the agent's own code and can still use a random
+holdout; the prompt says not to, and it is a thing for the auditor to catch.
+
+The `signal` model fits nothing, so the label settings (`target`, `horizon`)
+do not change its scores. The same signal asked for with other label settings
+is answered from the log as a repeat and costs no run.
+
 The harness, not the agent, builds the label: the return from the close of t+1
 to the close of t+1+horizon. The one-day skip matches the referee, where a
 score dated t trades at the close of t+1.
@@ -341,7 +385,10 @@ score dated t trades at the close of t+1.
 | A lucky lead passing for a finding | Every shortlisted configuration is tested against the baseline on their daily returns, and a lead that is not clear of noise caps the verdict at `caution`. The test is made from returns the referee saved itself; a file that does not reproduce the logged Sharpe ratio is not used. |
 | Spending too much | `--max-runs` and `--budget` are enforced three ways: the guard hook refuses new training once either is used up, the harness interrupts the session when its running cost count reaches the cap, and the same dollar cap is passed to Claude Code as `max_budget_usd`. |
 | Stopping early or asking questions | A `Stop` hook sends the agent back to work (at most twice) while budget remains. |
-| Repeating itself | An exact repeat of code and settings is answered from the log at no cost. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
+| Repeating itself | An exact repeat of code and settings is answered from the log at no cost, and so is a signal model asked for again with another target or horizon, which cannot change its scores. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
+| Ranking funds against stocks | A session's panel holds stocks or ETFs, never both (`--universe`), so no score, rank or z-score is computed across the two and the referee's book holds one kind. The referee itself warns when it is handed scores that mix them. |
+| Results from an older download | A dataset is identified by its prices, not only by its dates and size. Runs made before a new download are left out of every ranking and are not reused. |
+| A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
 
 Three honest limits:
 
@@ -379,7 +426,12 @@ Cost tracking: spend is counted from the token usage on each API response as it
 streams, using the price table in `agent/budget.py`, and at the end the figure
 Claude Code reports is shown next to it. The cap is checked between responses,
 so spend can pass it by at most one response. If you use a model that is not in
-the price table, only Claude Code's own cap applies. The auditor's spend is
+the price table, only Claude Code's own cap applies. Claude Haiku 5.5 has two
+sets of prices: a request whose prompt is over 100,000 tokens, cached tokens
+included, costs five times as much per token as a shorter one. A session sends
+its whole conversation again with every call, so a long one crosses that line
+and stays past it, and the count prices each response by the length of its own
+prompt. The auditor's spend is
 counted the same way against `--audit-budget` and reported on its own line. A
 review is one short conversation, a few cents on the default model.
 
@@ -430,7 +482,7 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 400 tests, around six minutes (every training run in them is two
+About 540 tests, around seven minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Two of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with

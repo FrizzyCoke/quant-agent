@@ -75,6 +75,14 @@ PHASES = ("dev", "validation")
 DEV_PREDICTIONS = "dev_predictions.parquet"
 VALIDATION_PREDICTIONS = "validation_predictions.parquet"
 PREDICTION_FILES = {"dev": DEV_PREDICTIONS, "validation": VALIDATION_PREDICTIONS}
+# Early stopping of the built-in neural net (see ``HoldoutMLP``): the share of
+# the days, the last ones, that are held out to watch; how many epochs without
+# improvement end the training; the improvement that counts, in R squared; and
+# the fewest days the net must be left with to train on.
+EARLY_STOP_HOLDOUT = 0.1
+EARLY_STOP_PATIENCE = 10
+EARLY_STOP_TOL = 1e-4
+EARLY_STOP_MIN_FIT_DAYS = 20
 # Early cut points catch leaks that only touch the start of the history, such
 # as back-filling a warm-up period.
 LOOKAHEAD_EARLY_CUTS = (40, 150)
@@ -427,7 +435,98 @@ def daily_rank_ic(scores: pd.Series, outcome: pd.Series) -> tuple[float | None, 
     return float(daily.mean()), len(daily)
 
 
-def make_estimator(model: str, params: dict[str, Any], n_jobs: int, seed: int) -> Any:
+class HoldoutMLP:
+    """The built-in neural net, with early stopping that watches the last days of its window.
+
+    scikit-learn's own early stopping sets aside a random tenth of the rows.
+    Here a row is one ticker on one day, and its label is a return over the
+    next ``horizon`` days. A row drawn at random has neighbours left in the
+    training set that tell the net its answer: the other tickers of the same
+    day, which share that day's market move, and the same ticker a day
+    earlier or later, whose label covers nearly the same days. The held-out
+    score then keeps improving while the net memorises, and the stop comes
+    late or not at all.
+
+    So the days are split in time instead. The net is trained on the early
+    days and watched on the last ``EARLY_STOP_HOLDOUT`` of them, with
+    ``horizon`` days dropped in between so that no training label reaches
+    into the days it is watched on. It stops when the held-out error has not
+    improved for ``EARLY_STOP_PATIENCE`` epochs, and keeps the weights of the
+    best epoch. Like scikit-learn's, it does not train on what it held out.
+
+    With too few days to split, it trains without early stopping and says so
+    in ``summary``.
+    """
+
+    def __init__(self, params: dict[str, Any], seed: int, horizon: int) -> None:
+        self.params = dict(params)
+        self.seed = seed
+        self.horizon = int(horizon)
+        self.scaler: Any = None
+        self.net: Any = None
+        self.summary: dict[str, Any] = {}
+
+    def fit(self, X: pd.DataFrame, y: Any) -> HoldoutMLP:
+        from sklearn.neural_network import MLPRegressor
+        from sklearn.preprocessing import StandardScaler
+
+        if not isinstance(X, pd.DataFrame) or "date" not in X.index.names:
+            raise TypeError("HoldoutMLP needs rows indexed by date to split them in time")
+        y = np.asarray(y, dtype=float).ravel()
+        values = X.to_numpy(dtype=float)
+        row_days = X.index.get_level_values("date")
+        days = row_days.unique().sort_values()
+        n_hold = max(1, round(len(days) * EARLY_STOP_HOLDOUT))
+        n_fit = len(days) - n_hold - self.horizon
+        self.scaler = StandardScaler()
+        self.net = MLPRegressor(**self.params, random_state=self.seed)
+
+        late = np.asarray(row_days >= days[-n_hold])
+        if n_fit < EARLY_STOP_MIN_FIT_DAYS or late.sum() < 2:
+            self.net.fit(self.scaler.fit_transform(values), y)
+            self.summary = {"used": False, "why": "too few days to hold some out"}
+            return self
+
+        early = np.asarray(row_days <= days[n_fit - 1])
+        x_fit, y_fit = self.scaler.fit_transform(values[early]), y[early]
+        x_hold, y_hold = self.scaler.transform(values[late]), y[late]
+        # The tolerance is in units of R squared, as scikit-learn's is.
+        tolerance = EARLY_STOP_TOL * float(np.var(y_hold))
+        best_error, best_epoch, best_weights, stale, epoch = np.inf, 0, None, 0, 0
+        for epoch in range(1, int(self.params.get("max_iter", 200)) + 1):
+            self.net.partial_fit(x_fit, y_fit)  # one pass over the early days
+            error = float(np.mean((self.net.predict(x_hold) - y_hold) ** 2))
+            if not np.isfinite(error):
+                error = np.inf
+            stale = 0 if error < best_error - tolerance else stale + 1
+            if best_weights is None or error < best_error:
+                best_error, best_epoch = error, epoch
+                best_weights = (
+                    [c.copy() for c in self.net.coefs_],
+                    [i.copy() for i in self.net.intercepts_],
+                )
+            if stale > EARLY_STOP_PATIENCE:
+                break
+        self.net.coefs_, self.net.intercepts_ = best_weights
+        self.summary = {
+            "used": True,
+            "fit_days": int(n_fit),
+            "gap_days": self.horizon,
+            "holdout_days": int(n_hold),
+            "epochs": epoch,
+            "best_epoch": best_epoch,
+        }
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        values = X.to_numpy(dtype=float) if isinstance(X, pd.DataFrame) else np.asarray(X)
+        return self.net.predict(self.scaler.transform(values))
+
+
+def make_estimator(
+    model: str, params: dict[str, Any], n_jobs: int, seed: int, horizon: int = 0
+) -> Any:
+    """A built-in model, unfitted. ``horizon`` is the label horizon in trading days."""
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
 
@@ -440,6 +539,9 @@ def make_estimator(model: str, params: dict[str, Any], n_jobs: int, seed: int) -
 
         params = dict(params)
         params["hidden_layer_sizes"] = tuple(params.get("hidden_layer_sizes", (32, 16)))
+        # Never scikit-learn's own early stopping: its random holdout leaks here.
+        if params.pop("early_stopping", False):
+            return HoldoutMLP(params, seed, horizon)
         return make_pipeline(StandardScaler(), MLPRegressor(**params, random_state=seed))
     from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
 
@@ -596,7 +698,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
 
     def new_estimator() -> Any:
         if not custom:
-            return make_estimator(model, params, n_jobs, seed)
+            return make_estimator(model, params, n_jobs, seed, horizon)
         # Built from its own fresh namespace: it has never seen the prices.
         builder = exec_strategy(code).get("build_model")
         if not callable(builder):
@@ -719,6 +821,8 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         "fit_seconds": round(time.monotonic() - started, 2),
         "params_used": params,
     }
+    if isinstance(fitted.estimator, HoldoutMLP):
+        result["early_stopping"] = fitted.estimator.summary
     stored = scores.rename("score").reset_index()
     stored["ticker"] = stored["ticker"].map(real_ticker)
     stored = stored.sort_values(["date", "ticker"], ignore_index=True)

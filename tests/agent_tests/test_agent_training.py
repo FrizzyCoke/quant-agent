@@ -103,6 +103,30 @@ def test_other_models_train(session, model):
     outcome = train(session, request(session, model=model, params=params.get(model, {})))
     assert outcome.ok, outcome.message
     assert outcome.record.train["n_pred_rows"] > 0
+    # Only the neural net stops early, and it says how it split the days.
+    assert ("early_stopping" in outcome.record.train) == (model == "mlp")
+
+
+def test_the_neural_net_stops_early_on_the_last_days_of_its_window(session):
+    params = {"max_iter": 30, "hidden_layer_sizes": [8]}
+    outcome = train(session, request(session, model="mlp", params=params, horizon=10))
+    assert outcome.ok, outcome.message
+    info = outcome.record.train
+    stopping = info["early_stopping"]
+    assert stopping["used"] is True
+    # A gap as long as the label horizon lies between the days it trains on
+    # and the days it is watched on, and together they are the labelled days.
+    assert stopping["gap_days"] == 10
+    assert stopping["fit_days"] + 10 + stopping["holdout_days"] == info["n_train_days"]
+    assert stopping["holdout_days"] == round(info["n_train_days"] * 0.1)
+    assert 1 <= stopping["best_epoch"] <= stopping["epochs"] <= 30
+
+    # Asked not to stop early, it is the plain net and holds nothing out.
+    plain = train(
+        session,
+        request(session, model="mlp", params={**params, "early_stopping": False}, horizon=10),
+    )
+    assert plain.ok and "early_stopping" not in plain.record.train
 
 
 def test_custom_model_from_strategy_file(session):
@@ -188,6 +212,33 @@ def test_exact_repeat_is_reused_without_budget(session):
     assert changed.ok and not changed.reused and session.budget.runs_used == 2
 
 
+def test_a_signal_with_other_label_settings_is_the_same_run(session):
+    """Nothing is fitted, so target and horizon cannot change a signal's scores."""
+    weights = {"weights": {"mom": 1.0}}
+    first = train(session, request(session, model="signal", params=weights))
+    assert first.ok and session.budget.runs_used == 1
+    for labels in ({"horizon": 5}, {"target": "xs_rank"}, {"target": "raw", "horizon": 1}):
+        again = train(session, request(session, model="signal", params=weights, **labels))
+        assert again.reused and again.record.run_id == first.record.run_id
+        assert "target and horizon do not change its scores" in again.message
+    assert session.budget.runs_used == 1 and len(session.log.runs()) == 1
+    # An exact repeat needs no explanation, and other settings are still new runs.
+    same = train(session, request(session, model="signal", params=weights))
+    assert same.reused and "not fitted" not in same.message
+    smoothed = train(session, request(session, model="signal", params=weights, smooth_halflife=5))
+    assert smoothed.ok and not smoothed.reused and session.budget.runs_used == 2
+
+
+def test_label_settings_still_make_a_fitted_model_a_new_run(session):
+    first = train(session, request(session, horizon=21))
+    shorter = train(session, request(session, horizon=5))
+    ranked = train(session, request(session, horizon=21, target="xs_rank"))
+    assert first.ok and shorter.ok and ranked.ok
+    assert not shorter.reused and not ranked.reused and session.budget.runs_used == 3
+    ids = {first.record.run_id, shorter.record.run_id, ranked.record.run_id}
+    assert len(ids) == 3
+
+
 def test_run_budget_stops_training(session):
     session.budget.runs_used = session.config.max_runs
     outcome = train(session, request(session))
@@ -247,7 +298,7 @@ def test_a_run_folder_left_by_a_crash_does_not_block_the_next_run(session):
     assert outcome.ok, outcome.message
     assert outcome.record.run_id == "r002"
     assert (stale / "job.json").read_text() == "{}"
-    again = train(session, request(session, model="signal", horizon=5))
+    again = train(session, request(session, model="signal", smooth_halflife=5))
     assert again.ok and again.record.run_id == "r003"
 
 

@@ -4,6 +4,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pandas as pd
@@ -343,3 +344,171 @@ def test_each_rebuild_starts_from_a_fresh_namespace():
     )
     assert runner.exec_strategy(code)["build_features"](None) == 1
     assert runner.exec_strategy(code)["build_features"](None) == 1
+
+
+# --- early stopping of the built-in neural net ---------------------------------------
+def day_rows(n_days: int, n_tickers: int = 4) -> tuple[pd.DataFrame, np.ndarray]:
+    """Feature rows for ``n_days`` days, and the number of the day each row belongs to."""
+    days = pd.bdate_range("2015-01-01", periods=n_days)
+    tickers = [f"T{i}" for i in range(n_tickers)]
+    index = pd.MultiIndex.from_product([days, tickers], names=["date", "ticker"])
+    day_number = np.repeat(np.arange(n_days, dtype=float), n_tickers)
+    noise = np.random.default_rng(0).normal(size=len(index))
+    return pd.DataFrame({"day": day_number, "other": noise}, index=index), day_number
+
+
+class ScriptedNet:
+    """Stands in for MLPRegressor: records what it is given and predicts what it is told to."""
+
+    made: ClassVar[list] = []
+    predictions: ClassVar[list] = []  # the constant it predicts after each epoch
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.epoch = 0
+        self.trained_on: list[np.ndarray] = []
+        self.watched_on: list[np.ndarray] = []
+        self.whole_fit_rows = None
+        self.coefs_ = [np.zeros(1)]
+        self.intercepts_ = [np.zeros(1)]
+        ScriptedNet.made.append(self)
+
+    def partial_fit(self, X, y):
+        self.epoch += 1
+        self.trained_on.append(np.array(y))
+        self.coefs_ = [np.array([float(self.epoch)])]
+        self.intercepts_ = [np.array([-float(self.epoch)])]
+        return self
+
+    def fit(self, X, y):
+        self.whole_fit_rows = len(X)
+        return self
+
+    def predict(self, X):
+        self.watched_on.append(np.array(X))
+        script = ScriptedNet.predictions
+        return np.full(len(X), script[min(self.epoch, len(script)) - 1] if script else 0.0)
+
+
+@pytest.fixture
+def scripted_net(monkeypatch):
+    import sklearn.neural_network
+
+    ScriptedNet.made, ScriptedNet.predictions = [], []
+    monkeypatch.setattr(sklearn.neural_network, "MLPRegressor", ScriptedNet)
+    return ScriptedNet
+
+
+def test_early_stopping_never_uses_scikit_learns_shuffled_holdout(scripted_net):
+    stopping = runner.make_estimator("mlp", {"early_stopping": True, "max_iter": 3}, 1, 0, 5)
+    assert isinstance(stopping, runner.HoldoutMLP)
+    X, day = day_rows(100)
+    stopping.fit(X, day)
+    assert "early_stopping" not in scripted_net.made[-1].kwargs
+    assert scripted_net.made[-1].kwargs["random_state"] == 0
+
+    plain = runner.make_estimator("mlp", {"early_stopping": False, "max_iter": 3}, 1, 0, 5)
+    assert not isinstance(plain, runner.HoldoutMLP)
+    assert "early_stopping" not in plain.steps[-1][1].kwargs
+
+
+@pytest.mark.parametrize("horizon", [1, 5, 21])
+def test_the_net_is_watched_on_the_last_days_after_a_gap(scripted_net, horizon):
+    n_days = 200
+    X, day = day_rows(n_days)
+    # Shuffled rows: the split goes by date, not by position.
+    order = np.random.default_rng(1).permutation(len(X))
+    model = runner.HoldoutMLP({"max_iter": 4}, seed=0, horizon=horizon).fit(
+        X.iloc[order], day[order]
+    )
+    net = scripted_net.made[-1]
+
+    n_hold = 20  # a tenth of the days
+    n_fit = n_days - n_hold - horizon
+    assert model.summary == {
+        "used": True,
+        "fit_days": n_fit,
+        "gap_days": horizon,
+        "holdout_days": n_hold,
+        "epochs": 4,
+        "best_epoch": 1,
+    }
+    # Every epoch trains on the early days only (the label of a row is its day number) ...
+    assert len(net.trained_on) == 4
+    for labels in net.trained_on:
+        assert sorted(set(labels)) == list(range(n_fit))
+    # ... and is watched on the last days only.
+    for scaled in net.watched_on:
+        watched_days = model.scaler.inverse_transform(scaled)[:, 0].round()
+        assert sorted(set(watched_days)) == list(range(n_days - n_hold, n_days))
+    # The days in between are used for neither. A label on the last training
+    # day looks `horizon` days ahead of the day after it, and must end before
+    # the first label of a watched day begins, the day after that one.
+    last_trained, first_watched = n_fit - 1, n_days - n_hold
+    assert (last_trained + 1) + horizon <= first_watched + 1
+    # The scaling is learnt from the training days alone.
+    assert model.scaler.mean_[0] == pytest.approx((n_fit - 1) / 2)
+
+
+def test_early_stopping_keeps_the_best_epoch_and_stops_after_ten_without_gain(scripted_net):
+    X, _ = day_rows(150)
+    y = np.zeros(len(X))  # with labels of zero, the held-out error is the prediction squared
+    scripted_net.predictions = [5.0, 4.0, 3.0, 3.5, 3.2, 3.1]  # then 3.1 for ever
+    model = runner.HoldoutMLP({"max_iter": 200}, seed=0, horizon=5).fit(X, y)
+    net = scripted_net.made[-1]
+    assert model.summary["best_epoch"] == 3
+    assert model.summary["epochs"] == 3 + runner.EARLY_STOP_PATIENCE + 1 == net.epoch
+    # The weights are those of the best epoch, not of the last one.
+    assert net.coefs_[0][0] == 3.0 and net.intercepts_[0][0] == -3.0
+
+
+def test_early_stopping_respects_max_iter_and_survives_a_diverged_epoch(scripted_net):
+    X, _ = day_rows(150)
+    y = np.zeros(len(X))
+    scripted_net.predictions = [9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+    model = runner.HoldoutMLP({"max_iter": 6}, seed=0, horizon=5).fit(X, y)
+    assert model.summary["epochs"] == 6 and model.summary["best_epoch"] == 6
+
+    scripted_net.predictions = [float("nan"), 4.0, float("inf"), 5.0]
+    model = runner.HoldoutMLP({"max_iter": 4}, seed=0, horizon=5).fit(X, y)
+    assert model.summary["best_epoch"] == 2 and scripted_net.made[-1].coefs_[0][0] == 2.0
+    # An error that is never finite still leaves a net with weights.
+    scripted_net.predictions = [float("nan")]
+    model = runner.HoldoutMLP({"max_iter": 3}, seed=0, horizon=5).fit(X, y)
+    assert model.summary["best_epoch"] == 1 and scripted_net.made[-1].coefs_[0][0] == 1.0
+
+
+def test_a_gain_below_the_tolerance_does_not_keep_the_net_training(scripted_net):
+    X, _ = day_rows(150)
+    # Held-out labels of +1 and -1: a constant prediction c has an error of 1 + c * c.
+    y = np.tile([1.0, -1.0], len(X) // 2)
+    scripted_net.predictions = [1.0 - 1e-7 * epoch for epoch in range(300)]
+    model = runner.HoldoutMLP({"max_iter": 200}, seed=0, horizon=5).fit(X, y)
+    # Each epoch is a hair better, which is kept as the best but is not progress.
+    assert model.summary["epochs"] == runner.EARLY_STOP_PATIENCE + 2
+    assert model.summary["best_epoch"] == model.summary["epochs"]
+
+
+def test_with_too_few_days_the_net_trains_without_a_holdout(scripted_net):
+    X, day = day_rows(40)
+    model = runner.HoldoutMLP({"max_iter": 5}, seed=0, horizon=21).fit(X, day)
+    net = scripted_net.made[-1]
+    assert model.summary == {"used": False, "why": "too few days to hold some out"}
+    assert net.whole_fit_rows == len(X) and net.trained_on == []
+    with pytest.raises(TypeError, match="indexed by date"):
+        runner.HoldoutMLP({"max_iter": 5}, seed=0, horizon=5).fit(X.to_numpy(), day)
+
+
+def test_the_real_net_trains_stops_and_repeats_itself():
+    X, _ = day_rows(300, n_tickers=6)
+    y = 0.5 * X["other"].to_numpy() + np.random.default_rng(2).normal(scale=0.5, size=len(X))
+    params = {"max_iter": 60, "hidden_layer_sizes": (8,), "alpha": 1e-3}
+    first = runner.HoldoutMLP(params, seed=0, horizon=5).fit(X, y)
+    again = runner.HoldoutMLP(params, seed=0, horizon=5).fit(X, y)
+    assert first.summary == again.summary and first.summary["used"]
+    assert 1 <= first.summary["best_epoch"] <= first.summary["epochs"] <= 60
+    predicted = first.predict(X)
+    assert np.array_equal(predicted, again.predict(X))
+    assert np.array_equal(predicted, first.predict(X.to_numpy()))
+    # It has learnt the one thing there was to learn.
+    assert np.corrcoef(predicted, X["other"])[0, 1] > 0.9

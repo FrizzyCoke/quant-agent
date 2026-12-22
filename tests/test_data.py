@@ -14,7 +14,7 @@ from data.checks import check_prices, format_report
 from data.checks import main as checks_main
 from data.loader import load_prices
 from data.seal import TEST_START
-from data.universe import UNIVERSE
+from data.universe import ASSET_GROUPS, ETFS, STOCKS, UNIVERSE, in_group, is_etf
 
 
 # --- reshaping what yfinance returns ------------------------------------------------
@@ -290,3 +290,19 @@ def test_download_does_not_print_details_of_the_sealed_period(monkeypatch, tmp_p
     assert "sealed test period has data problems" in out
     assert "2024-03-12" not in out and "AAPL" not in out  # ... but not described
     assert json.loads((tmp_path / store.META_FILE).read_text())["checks_ok"] is False
+
+
+# --- stocks and ETFs -----------------------------------------------------------------
+def test_every_ticker_is_a_stock_or_an_etf():
+    assert ASSET_GROUPS == ("stocks", "etfs")
+    assert all(is_etf(ticker) for ticker in ETFS)
+    assert not any(is_etf(ticker) for ticker in STOCKS)
+    for ticker in UNIVERSE:
+        assert in_group(ticker, "stocks") != in_group(ticker, "etfs")
+    assert [t for t in UNIVERSE if in_group(t, "etfs")] == sorted(ETFS)
+    # The funds that must never be ranked against stocks.
+    assert all(in_group(ticker, "etfs") for ticker in ("TLT", "IEF", "GLD", "SPY"))
+    # A ticker the list does not know (simulated data, say) counts as a stock.
+    assert in_group("S07", "stocks") and not in_group("S07", "etfs")
+    with pytest.raises(ValueError, match="asset group"):
+        in_group("AAPL", "bonds")

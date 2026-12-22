@@ -20,6 +20,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .config import UNIVERSE_NOTES
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
@@ -356,10 +357,41 @@ def _no_test_reason(record: RunRecord, baseline: RunRecord | None) -> str:
     )
 
 
+def _earlier_looks(left_out: list[RunRecord]) -> str | None:
+    """What the runs on other data in this workspace add to the counts of looks.
+
+    Results on other data are not comparable and stay out of the tables. But
+    when the other data is the same market over the same years (an earlier
+    download of the prices, most often), those runs were looks at the same dev
+    and validation periods, and leaving them out of the count would make the
+    search look shorter than it was.
+    """
+    on_dev = [r for r in left_out if r.evaluated and not r.baseline]
+    on_validation = [r for r in left_out if r.validated and not r.baseline]
+    if not on_dev and not on_validation:
+        return None
+    return (
+        f"- Earlier data: {len(left_out)} other run(s) in this workspace were made on other "
+        "data (an earlier download of the prices, another universe, or other tickers or "
+        f"dates). {len(on_dev)} of them were scored on dev and {len(on_validation)} on "
+        "validation. They are left out of the tables and of the counts and luck figures in "
+        "this section. If the data differed only by a newer download, they were looks at "
+        "these same periods: add them to the counts above when you judge how much searching "
+        "a result has survived."
+    )
+
+
 def _trust_section(
-    session: Session, order: list[RunRecord], baseline: RunRecord | None, test_start: str
+    session: Session,
+    order: list[RunRecord],
+    baseline: RunRecord | None,
+    test_start: str,
+    left_out: list[RunRecord] | None = None,
 ) -> list[str]:
-    """How much luck and hindsight could be in the numbers above."""
+    """How much luck and hindsight could be in the numbers above.
+
+    ``left_out`` are the runs in the log that were made on other data.
+    """
     lines = ["## How much to trust this", ""]
     picks = [r for r in order if r.validated and not r.baseline]
     reference = picks + ([baseline] if baseline is not None else [])
@@ -435,6 +467,9 @@ def _trust_section(
             f"- Dev: {len(tries)} configuration(s) were scored there, and the researcher saw "
             f"every result. {search} Dev numbers are for steering, not for believing."
         )
+    earlier = _earlier_looks(left_out or [])
+    if earlier:
+        lines.append(earlier)
     lines += [
         "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
         "and was not allowed to name a date, which stops the obvious ways of using that. It "
@@ -476,6 +511,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Goal: {cfg.goal}",
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
+        f"- Universe: {UNIVERSE_NOTES[cfg.universe]}.",
         f"- Splits: {splits.describe()}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",
@@ -507,7 +543,8 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
-    lines += _trust_section(session, order, baseline, splits.test_start)
+    left_out = [record for run_id, record in all_runs.items() if run_id not in runs]
+    lines += _trust_section(session, order, baseline, splits.test_start, left_out)
 
     lines += [f"## All configurations, ranked on dev by {metric}", ""]
     if not order:

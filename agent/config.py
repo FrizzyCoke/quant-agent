@@ -18,6 +18,22 @@ DEFAULT_SHORTLIST = 3
 
 RANK_METRICS = ("sharpe", "ic", "cagr")
 
+# What a session ranks: individual stocks, or the ETFs. Never both in one
+# cross-section (see data/universe.py for why). A session has one universe,
+# and runs on different universes are never compared.
+UNIVERSE_CHOICES = ("stocks", "etfs")
+DEFAULT_UNIVERSE = "stocks"
+UNIVERSE_NOTES = {
+    "stocks": (
+        "individual stocks only. ETFs (index, sector, bond and gold funds) are left out, so "
+        "every ranking is of stocks against stocks"
+    ),
+    "etfs": (
+        "ETFs only (index, sector, bond and gold funds). Individual stocks are left out, so "
+        "every ranking is of funds against funds"
+    ),
+}
+
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
 # little here, and a different model is less likely to share its blind spots.
@@ -103,6 +119,7 @@ class AgentConfig:
     rank_by: str = "sharpe"
     shortlist: int = DEFAULT_SHORTLIST
     train_timeout_s: int = 300
+    universe: str = DEFAULT_UNIVERSE
     tickers: list[str] | None = None
     start: str | None = None
     baseline: bool = True
@@ -127,6 +144,8 @@ class AgentConfig:
             raise ValueError(f"rank_by must be one of {RANK_METRICS}")
         if self.shortlist < 0:
             raise ValueError("shortlist must be 0 or more")
+        if self.universe not in UNIVERSE_CHOICES:
+            raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
         if self.audit_budget_usd <= 0:
             raise ValueError("audit_budget_usd must be positive")
 
