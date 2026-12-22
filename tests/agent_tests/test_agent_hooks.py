@@ -42,6 +42,7 @@ def test_file_tools_inside_sandbox_are_allowed(policy, sandbox):
     [
         "/etc/passwd",
         "../state/secret.parquet",
+        "../state/returns/r001_validation.parquet",
         "strategies/../../state/research_log.jsonl",
         "~/.ssh/id_rsa",
         "",

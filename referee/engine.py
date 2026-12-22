@@ -30,6 +30,9 @@ DEFAULT_COST_BPS = 10.0  # cost per dollar traded, in basis points (1 bp = 0.01%
 MODES = ("long_short", "weights")
 MAX_GROSS = 1.0  # no leverage: sum of |weights| may not exceed this
 MIN_IC_NAMES = 5  # a day needs this many scored tickers to get an IC
+# Columns of the daily returns: before costs, after costs, and the dollars
+# traded per dollar of capital that day.
+DAILY_COLUMNS = ("gross", "net", "traded")
 
 # Look-ahead tripwires. A real daily cross-sectional rank IC is around 0.02 to
 # 0.05 and a real multi-year Sharpe above 4 before costs is unheard of on a
@@ -206,6 +209,25 @@ def score_predictions(
     mode: str = "long_short",
     cost_bps: float = DEFAULT_COST_BPS,
 ) -> dict:
+    """Score wide predictions against a wide table of close prices: the metrics only.
+
+    See ``score_with_daily_returns``, which this calls, for the rules.
+    """
+    result, _ = score_with_daily_returns(
+        predictions, close, start, end, mode=mode, cost_bps=cost_bps
+    )
+    return result
+
+
+def score_with_daily_returns(
+    predictions: pd.DataFrame,
+    close: pd.DataFrame,
+    start,
+    end=None,
+    *,
+    mode: str = "long_short",
+    cost_bps: float = DEFAULT_COST_BPS,
+) -> tuple[dict, pd.DataFrame]:
     """Score wide predictions against a wide table of close prices.
 
     ``predictions`` and ``close`` are both date x ticker tables. Predictions
@@ -223,6 +245,13 @@ def score_predictions(
     with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
     traded, where the traded amount is the distance between the target weights
     and the weights the previous day's portfolio drifted to.
+
+    Returns the dict of metrics and the daily returns they were computed
+    from: one row per scored day with the columns ``DAILY_COLUMNS``. A row is
+    indexed by the date of the prediction; the return in it is earned
+    ``EXECUTION_LAG + 1`` trading days later. Two strategies scored on the
+    same prices and window get the same rows, which is what lets
+    ``referee.significance`` compare them day by day.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -358,7 +387,11 @@ def score_predictions(
     if (1.0 + net_return <= 0).any():
         flags.append("the portfolio lost all of its capital during the window")
 
-    return {
+    daily = pd.DataFrame({"gross": gross_return, "net": net_return, "traded": traded})[
+        list(DAILY_COLUMNS)
+    ]
+    daily.index.name = "date"
+    result = {
         "mode": mode,
         "start": dates[0].date().isoformat(),
         "end": dates[-1].date().isoformat(),
@@ -378,3 +411,4 @@ def score_predictions(
         "coverage": coverage,
         "cost_bps": cost_bps,
     }
+    return result, daily

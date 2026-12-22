@@ -96,6 +96,29 @@ def test_evaluate_only_sends_validation_dates(backend):
     assert type(metrics["valid"]) is bool and type(metrics["n_days"]) is int
 
 
+def test_evaluate_has_the_referee_save_daily_returns_only_when_asked(backend, tmp_path):
+    asked = []
+
+    def spy(predictions, split="validation", **kwargs):
+        asked.append(kwargs)
+        return {"sharpe": 1.0, "valid": True}
+
+    spied = type(backend)(
+        name="spy", synthetic=True, splits=backend.splits, load_fn=backend.load_fn, evaluate_fn=spy
+    )
+    scores = pd.Series(1.0, index=make_demo_prices(n_tickers=4).index)
+    spied.evaluate(scores, "dev")
+    spied.evaluate(scores, "dev", returns_path=tmp_path / "kept.parquet")
+    assert asked == [{}, {"returns_path": tmp_path / "kept.parquet"}]
+
+    # The real referee writes the file, and it holds the days of that window only.
+    backend.evaluate(scores.rename("score") * 0 + np.arange(len(scores)), "dev", tmp_path / "d.pq")
+    saved = pd.read_parquet(tmp_path / "d.pq")
+    assert list(saved.columns) == ["date", "gross", "net", "traded"]
+    assert saved["date"].min() >= pd.Timestamp(backend.splits.dev_start)
+    assert saved["date"].max() <= pd.Timestamp(backend.splits.dev_end)
+
+
 def test_evaluate_rejects_bad_input(backend):
     with pytest.raises(TypeError):
         backend.evaluate([1, 2, 3], "dev")

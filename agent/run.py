@@ -3,8 +3,9 @@
     python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
 
 Starts one unattended research session. When it ends, whether it finished or
-ran out of budget, the harness scores the shortlist on validation and writes
-the report. A session that failed gets its report but no look at validation.
+ran out of budget, the harness scores the shortlist on validation, has the
+auditor review it, and writes the report. A session that failed gets its
+report but no look at validation and no audit.
 """
 
 from __future__ import annotations
@@ -29,13 +30,18 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from .audit import overall_verdict, validation_noise
+from .auditor import audit_shortlist, describe
 from .config import (
     ALLOWED_TOOLS,
+    DEFAULT_AUDIT_BUDGET_USD,
+    DEFAULT_AUDIT_MODEL,
     DEFAULT_MODEL,
     DEFAULT_SHORTLIST,
     FILE_TOOLS,
     MAX_HORIZON,
     MCP_SERVER,
+    NEVER_TOOLS,
     RANK_METRICS,
     AgentConfig,
 )
@@ -43,23 +49,11 @@ from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
 from .prompts import kickoff_prompt, system_prompt
 from .report import write_report
+from .research_log import latest_baseline, on_data
 from .session import Session
 from .shortlist import score_shortlist
 from .tools import build_server
 from .training import ensure_baseline
-
-# Built-in tools that must never be available, even if a default changes.
-NEVER_TOOLS = [
-    "Bash",
-    "BashOutput",
-    "KillShell",
-    "WebFetch",
-    "WebSearch",
-    "Task",
-    "Agent",
-    "NotebookEdit",
-    "Skill",
-]
 
 STOP_REASONS = {
     "success": "the agent finished",
@@ -245,8 +239,34 @@ def _score_shortlist(session: Session, outcome: dict[str, Any], console: Console
         console.say(f"[harness] nothing was scored on validation: {done['reason']}")
 
 
+def _audit_shortlist(session: Session, outcome: dict[str, Any], console: Console) -> None:
+    """Have the auditor review the shortlist. A failure here must not cost the report."""
+    try:
+        done = audit_shortlist(session, say=console.say)
+    except Exception as exc:  # the report is still worth writing
+        outcome["audit"] = {"errors": {"audit": f"{type(exc).__name__}: {exc}"}}
+        console.say(f"[harness] the audit could not be run: {exc}")
+        return
+    outcome["audit"] = done
+    if not done["targets"]:
+        console.say("[harness] nothing to audit: no configuration has a validation result")
+        return
+    runs = on_data(session.log.runs(), session.data_tag())
+    baseline = latest_baseline(runs)
+    for run_id in done["audited"]:
+        noise = validation_noise(session, runs[run_id], baseline)
+        verdict = overall_verdict(runs[run_id], noise)
+        console.say(f"[auditor] {describe(runs[run_id], verdict)}")
+    for run_id, error in done["errors"].items():
+        console.say(f"[auditor] {run_id} was not audited: {error}")
+    console.say(
+        f"[harness] audit: {len(done['audited'])} reviewed now, {len(done['kept'])} reviewed "
+        f"earlier, about ${done['spent_usd']:.3f} of ${session.config.audit_budget_usd:.2f}"
+    )
+
+
 def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
-    """Whole workflow: baseline, agent loop, shortlist on validation, report. Blocking."""
+    """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking."""
     console = Console(config.quiet)
     session = Session.create(config)
     session.prices()  # fail here, with a clear message, if there is no price cache
@@ -274,13 +294,19 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
         try:
             if outcome and not (outcome.get("failed") or outcome.get("interrupted")):
                 _score_shortlist(session, outcome, console)
+                if config.audit:
+                    _audit_shortlist(session, outcome, console)
+                else:
+                    console.say("[harness] the audit is off (--no-audit)")
             else:
                 # A look at validation is spent only when a session ran to its
                 # end: not after a failure, and not after Ctrl-C, where the
-                # human may want to carry on first.
+                # human may want to carry on first. The audit follows the
+                # scoring, so it waits too.
                 console.say(
                     "[harness] the session did not run to an end, so validation was not "
-                    "scored (`--score-shortlist` does that without running the agent)"
+                    "scored and nothing was audited (`--score-shortlist --audit-shortlist` "
+                    "does both without running the agent)"
                 )
         finally:
             # Also reached when the scoring itself is interrupted.
@@ -367,10 +393,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Score the current shortlist on validation, rewrite the report and exit, "
         "without running the agent. For after a session that was cut short.",
     )
+    parser.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="Skip the independent audit of the shortlist when the session ends.",
+    )
+    parser.add_argument(
+        "--audit-model",
+        default=DEFAULT_AUDIT_MODEL,
+        help=f"Claude model for the auditor (default {DEFAULT_AUDIT_MODEL}).",
+    )
+    parser.add_argument(
+        "--audit-budget",
+        type=float,
+        default=DEFAULT_AUDIT_BUDGET_USD,
+        help="Hard cap on the auditor's spend in US dollars, on top of --budget "
+        f"(default {DEFAULT_AUDIT_BUDGET_USD:g}).",
+    )
+    parser.add_argument(
+        "--audit-shortlist",
+        action="store_true",
+        help="Have the auditor review the configurations already scored on validation, "
+        "rewrite the report and exit, without running the agent. Goes with "
+        "--score-shortlist to do both.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Print nothing but errors.")
     args = parser.parse_args(argv)
-    if not args.goal and not (args.report_only or args.score_shortlist):
-        parser.error("--goal is required (unless --report-only or --score-shortlist)")
+    offline = args.report_only or args.score_shortlist or args.audit_shortlist
+    if not args.goal and not offline:
+        parser.error(
+            "--goal is required (unless --report-only, --score-shortlist or --audit-shortlist)"
+        )
+    if args.no_audit and args.audit_shortlist:
+        parser.error("--no-audit and --audit-shortlist contradict each other")
     return args
 
 
@@ -395,15 +450,28 @@ def main(argv: list[str] | None = None) -> int:
             baseline=not args.no_baseline,
             demo=args.demo,
             quiet=args.quiet,
+            audit=not args.no_audit,
+            audit_model=args.audit_model,
+            audit_budget_usd=args.audit_budget,
         )
-        if args.report_only or args.score_shortlist:
+        if args.report_only or args.score_shortlist or args.audit_shortlist:
             session = Session.create(config)
-            outcome = {"stop_reason": "report rebuilt from the log; no agent was run"}
-            if args.score_shortlist:
-                _score_shortlist(session, outcome, Console(config.quiet))
-            write_report(session, outcome)
+            outcome: dict[str, Any] = {
+                "stop_reason": "report rebuilt from the log; the researcher was not run"
+            }
+            console = Console(config.quiet)
+            try:
+                if args.score_shortlist:
+                    _score_shortlist(session, outcome, console)
+                if args.audit_shortlist:
+                    _audit_shortlist(session, outcome, console)
+            finally:
+                write_report(session, outcome)
             print(f"report: {config.report_path}")
-            return 0
+            # An audit that was asked for and reviewed nothing it should have
+            # (no key, API failure) is a failure of this command.
+            audit = outcome.get("audit") or {}
+            return 1 if args.audit_shortlist and audit.get("errors") else 0
         _, outcome = run_research(config)
     except FileNotFoundError as exc:
         print(

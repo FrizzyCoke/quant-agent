@@ -21,6 +21,7 @@ from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
+from .paired import lead_test
 from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
 from .runner import hide_tickers
 from .session import Session
@@ -364,6 +365,15 @@ class ResearchTools:
         baseline = latest_baseline(runs)
         if baseline is not None and baseline.run_id != record.run_id:
             lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
+            # Dev only, like everything else shown here.
+            test = lead_test(session, record, baseline, "dev")
+            if test is not None:
+                lines.append(
+                    "Paired test against the baseline on the daily dev returns: Sharpe lead "
+                    f"{test['lead']:+.2f}, standard error {test['se']:.2f}, t "
+                    f"{test['tstat']:.2f}. Below a t of about 1.6 a lead cannot be told from "
+                    "luck, and the bar rises with every configuration you try."
+                )
         others = {r.run_id: r for r in ([baseline] if baseline else []) + order[:1]}
         others.pop(record.run_id, None)
         for other in others.values():

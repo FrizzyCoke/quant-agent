@@ -9,9 +9,9 @@ Read-only research. Nothing here places trades.
 
 ```
 data/        download, cache, check and load daily prices
-referee/     locked splits, the sealed test period, evaluate(), look-ahead checks
+referee/     locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
 baselines/   buy-and-hold, equal-weight, 12-1 momentum
-agent/       the LLM researcher: tools, guard hooks, budget, ranked report
+agent/       the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
 tests/       hand-calculated checks of everything above
 ```
 
@@ -34,8 +34,9 @@ An LLM, run through the Claude Agent SDK, that does the research loop unattended
 feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
 harness train it and score it with `evaluate` on the **dev** period (the last three years of
 train), reads the result and decides what to try next. When the budget is used up, the harness
-scores the best few configurations on validation, once each, and writes a report: that shortlist,
-how much of it luck could explain, and every configuration tried.
+scores the best few configurations on validation, once each, has a second model audit them, and
+writes a report: that shortlist, a verdict on each entry, a paired test of each entry against the
+baseline that says whether its lead is more than luck, and every configuration tried.
 
 ```bash
 pip install -e ".[dev,agent]"
@@ -47,7 +48,9 @@ python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --demo 
 ```
 
 `--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
-model is Claude Haiku (`--model` changes it). The report lands in `agent_workspace/report.md`.
+model is Claude Haiku (`--model` changes it). The audit has a model and a cap of its own
+(`--audit-model`, default Claude Opus; `--audit-budget`, default $1; `--no-audit` skips it). The
+report lands in `agent_workspace/report.md`.
 
 What the agent can and cannot do:
 
@@ -64,6 +67,13 @@ What the agent can and cannot do:
 - Every run is replayed on truncated history, with the agent's own check and with
   `referee.lookahead.check_no_lookahead`, before it can be scored.
 - Numbers in the report come from the harness's log, never from what the LLM writes.
+- Its shortlist is reviewed by an auditor: a separate session on another model that is shown the
+  code (comments removed), the settings and the referee's results, and none of the researcher's
+  reasoning. It checks for leakage, data snooping and bugs, the harness adds whether the lead
+  over the baseline is within noise (a paired test on the two strategies' daily returns, see
+  "Is a lead real?" below), and the report gives one verdict per configuration. The
+  auditor has no tools except the one that records its verdict, so it cannot load prices, score
+  anything, or reach validation or the test period. The researcher never sees its verdicts.
 
 Details, the full list of guards and their limits: [agent/README.md](agent/README.md).
 
@@ -115,6 +125,61 @@ Metrics that cannot be computed are NaN (for example the IC of a one-ticker stra
 Predictions can be a Series or one-column DataFrame indexed by `(date, ticker)`, or a wide
 DataFrame with dates as rows and tickers as columns. NaN means "no opinion". Dates outside the
 split are ignored, so you can pass predictions for the whole history.
+
+`evaluate(..., returns_path="somewhere.parquet")` also saves the daily returns behind the metrics
+(`read_daily_returns` reads them back; columns `gross`, `net`, `traded`), and
+`evaluate_with_returns` hands them back directly.
+
+## Is a lead real?
+
+Two Sharpe ratios do not say whether one strategy is better than the other or was luckier. A
+Sharpe ratio measured on four years has a standard error of about 0.5, and the difference between
+two of them can be known much better than that, or much worse. Both strategies trade the same
+stocks through the same market, so a variation on the benchmark shares most of its luck with it,
+while an unrelated strategy has luck of its own on top. The comparison has to be made day by day,
+on the two series of daily returns:
+
+```python
+from baselines.strategies import momentum_12_1
+from referee.evaluate import compare
+
+test = compare(scores, momentum_12_1(prices), split="dev")
+test["lead"], test["se"], test["p_value"]  # e.g. 0.42, 0.31, 0.09
+```
+
+`compare(predictions, benchmark, split="validation", *, mode="long_short", benchmark_mode=None,
+cost_bps=None)` scores both by the rules of `evaluate` (so it is two looks at the split, and
+logged as two; a call that fails returns nothing and logs nothing) and returns:
+
+| key | meaning |
+| --- | --- |
+| `lead` | Sharpe ratio minus the benchmark's, after costs. |
+| `se`, `tstat` | Standard error of the lead, and `lead / se`. |
+| `p_value` | How often a lead at least this large would turn up if the two were in truth equally good (one-sided). 0.05 is the usual line. |
+| `ci_low`, `ci_high` | 95% confidence interval of the true lead. |
+| `sharpe`, `benchmark_sharpe`, `correlation` | The two Sharpe ratios, and the correlation of the two series of daily returns. The closer to 1, the smaller `se`. |
+| `valid`, `flags` | As in `evaluate`, covering both sides. |
+| `split`, `n_days`, `lags` | What was compared. |
+
+This is the test of Ledoit and Wolf (2008), in its closed-form version. Each day's effect on an
+estimated Sharpe ratio can be written down, the lead is the average of the day-by-day difference
+between the two strategies, and its standard error is the standard error of that average. It
+allows for returns on neighbouring days being alike (Newey-West, 6 lags on a few years of daily
+data), because volatility clusters and positions are held for weeks. `referee/significance.py`
+explains the steps, and the tests check it against statsmodels, against the textbook formula for a
+single Sharpe ratio, and by simulation: equally good strategies with fat-tailed, clustered returns
+are called apart about one time in twenty, as a p-value of 0.05 promises.
+
+When you tried many things and report the best, that test is too kind: the best of twenty looks
+good with no edge anywhere. `referee.significance.best_lead_test(candidates, benchmark)` takes
+the daily returns of *every* candidate and asks how often the best of them would look as far
+ahead as the best one does if none were truly ahead. It redraws the history in blocks of days,
+the same days for all candidates, so near-copies of one idea count as one (White's reality
+check). "Best" means the lead that is largest in its own standard errors, which is not always the
+largest lead. The research agent's report uses it for the best dev result among everything tried.
+
+Neither test knows about look-ahead, hindsight or how many earlier attempts you did not keep.
+They answer one question: could luck alone, on these days, produce this lead?
 
 ## The rules the referee applies
 
@@ -276,6 +341,11 @@ A research result is interesting only if it beats these on the same split.
   the typical one. The agent therefore iterates on dev and its report says how many looks
   validation has had and what luck alone would give. If you use `evaluate` by hand, the
   evaluation log counts your looks. The test period exists because of this.
+- **Four years is not much.** The paired test is honest about what the data can show, and on a
+  validation window of four years that is little: a lead over the baseline has to be around 0.5
+  Sharpe for a close variation of it, and more than 1 for an unrelated strategy, before it stands
+  out from luck. Most real improvements are smaller than that. "Within noise" means "not shown",
+  not "shown to be useless".
 - **LLM hindsight.** The model that writes the strategies has read about these years. It knows
   which companies did well and when the crashes came, for validation and for the sealed test
   period alike. Hiding ticker names and refusing fixed dates stops the obvious routes (a table of
@@ -296,5 +366,13 @@ A research result is interesting only if it beats these on the same split.
   [The Deflated Sharpe Ratio](https://papers.ssrn.com/abstract=2460551) (2014).
 - A. Lo, "The Statistics of Sharpe Ratios", *Financial Analysts Journal* (2002), for the standard
   error of a Sharpe ratio.
+- O. Ledoit and M. Wolf,
+  [Robust performance hypothesis testing with the Sharpe ratio](https://doi.org/10.1016/j.jempfin.2008.03.002),
+  *Journal of Empirical Finance* (2008), for the paired test of two Sharpe ratios.
+- H. White, "A Reality Check for Data Snooping", *Econometrica* (2000), and P. Hansen, "A Test for
+  Superior Predictive Ability", *Journal of Business & Economic Statistics* (2005), for testing
+  the best of several strategies.
+- W. Newey and K. West, "A Simple, Positive Semi-definite, Heteroskedasticity and Autocorrelation
+  Consistent Covariance Matrix", *Econometrica* (1987), for the standard error under dependence.
 - [alphalens](https://github.com/quantopian/alphalens) for the rank IC convention, and
   [quantstats](https://github.com/ranaroussi/quantstats) for the performance statistics.

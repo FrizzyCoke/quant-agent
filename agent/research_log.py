@@ -7,7 +7,8 @@ how a new session knows what earlier ones already tried.
 
 A run can carry two results from the referee: one on dev, which the LLM sees
 and steers by, and, if it made the shortlist, one on validation, which only
-the human's report shows.
+the human's report shows. A shortlisted run can also carry the auditor's
+review, which only the human's report shows as well.
 """
 
 from __future__ import annotations
@@ -48,6 +49,10 @@ def fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+# What is kept of an "audit" event on the run it is about.
+AUDIT_FIELDS = ("status", "model", "checks", "summary", "error", "cost_usd", "tries", "ts")
+
+
 @dataclass
 class RunRecord:
     run_id: str
@@ -71,6 +76,14 @@ class RunRecord:
     # The referee's result on validation. Only shortlisted runs have one, the
     # harness records it when a session ends, and the researcher never sees it.
     validation: dict[str, Any] | None = None
+    # The auditor's review (see agent/auditor.py). It is written after the
+    # run was scored on validation, so the researcher never sees it either.
+    audit: dict[str, Any] | None = None
+
+    @property
+    def audited(self) -> bool:
+        """Reviewed by the auditor, with a verdict recorded."""
+        return self.audit is not None and self.audit.get("status") == "done"
 
     @property
     def evaluated(self) -> bool:
@@ -169,6 +182,11 @@ class ResearchLog:
                     records[event["run_id"]].metrics = metrics
                 else:
                     records[event["run_id"]].validation = metrics
+            elif event["kind"] == "audit" and event.get("run_id") in records:
+                record = records[event["run_id"]]
+                # A later attempt that failed does not wipe out a finished review.
+                if event.get("status") == "done" or not record.audited:
+                    record.audit = {k: event.get(k) for k in AUDIT_FIELDS}
         return records
 
     def notes(self) -> list[dict[str, Any]]:
@@ -217,7 +235,11 @@ def _fmt(value: float | None, digits: int = 3) -> str:
 
 
 def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
-    """Compact text view of the log for the LLM. Dev results only, never validation."""
+    """Compact text view of the log for the LLM. Dev results only.
+
+    Never validation results, and never the auditor's reviews, which were
+    written with the validation results in view.
+    """
     all_runs = log.runs()
     runs = on_data(all_runs, data_tag)
     notes = log.notes()

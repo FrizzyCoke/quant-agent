@@ -127,7 +127,8 @@ constraints) and not from memory of what happened next.
 - Every configuration you score on dev uses it up a little. The best of many tries is \
 flattered by luck, so prefer ideas with a reason behind them over parameter sweeps, and be \
 sceptical of small improvements. evaluate tells you how large a lead luck alone would produce \
-for the number of tries so far.
+for the number of tries so far, and gives a paired test of each run against the baseline: a \
+lead with a t below about 1.6 is not a finding.
 - A large gap between in-sample IC and dev IC means overfitting: simplify.
 - If a run is rejected or fails, read the error, fix the cause, and try again. Rejected code that \
 never trained does not use budget.

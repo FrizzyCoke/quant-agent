@@ -10,6 +10,10 @@ a list of content blocks, for example::
 
 Only what Claude Code needs is implemented: streaming and non-streaming
 message responses with text and tool_use blocks.
+
+A run has two agents, the researcher and then the auditor, and each has a
+script of its own. A request belongs to the auditor when the auditor's
+verdict tool is among the tools it offers.
 """
 
 from __future__ import annotations
@@ -44,16 +48,28 @@ def last_tool_results(body: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+AUDIT_TOOL = "mcp__audit__submit_verdict"
+
+
 class MockAnthropic:
     def __init__(
-        self, steps: list[Step], input_tokens: int = 1000, output_tokens: int = 200
+        self,
+        steps: list[Step],
+        input_tokens: int = 1000,
+        output_tokens: int = 200,
+        audit_steps: list[Step] | None = None,
     ) -> None:
         self.steps = list(steps)
+        self.audit_steps = list(audit_steps or [])
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
+        # The researcher's requests, and what it was shown after each step.
         self.requests: list[dict[str, Any]] = []
-        self.other_paths: list[str] = []
         self.tool_results: list[list[dict[str, Any]]] = []
+        # The same for the auditor.
+        self.audit_requests: list[dict[str, Any]] = []
+        self.audit_tool_results: list[list[dict[str, Any]]] = []
+        self.other_paths: list[str] = []
         self._lock = threading.Lock()
         self._counter = 0
         self._server: ThreadingHTTPServer | None = None
@@ -64,21 +80,33 @@ class MockAnthropic:
         """Claude Code also makes small side requests (titles and the like)."""
         return bool(body.get("tools"))
 
+    def _is_audit_request(self, body: dict[str, Any]) -> bool:
+        return any(t.get("name") == AUDIT_TOOL for t in body.get("tools") or [])
+
     def _respond(self, body: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         with self._lock:
             self._counter += 1
             if not self._is_agent_request(body):
                 return [{"type": "text", "text": "ok"}], "end_turn"
-            self.requests.append(body)
-            self.tool_results.append(last_tool_results(body))
-            index = len(self.requests) - 1
-        if index < len(self.steps):
-            blocks = self.steps[index](body)
+            if self._is_audit_request(body):
+                requests, results, steps = (
+                    self.audit_requests,
+                    self.audit_tool_results,
+                    self.audit_steps,
+                )
+            else:
+                requests, results, steps = self.requests, self.tool_results, self.steps
+            requests.append(body)
+            results.append(last_tool_results(body))
+            index = len(requests) - 1
+            serial = self._counter
+        if index < len(steps):
+            blocks = steps[index](body)
         else:
             blocks = [{"type": "text", "text": "Script finished."}]
         for n, block in enumerate(blocks):
             if block["type"] == "tool_use":
-                block.setdefault("id", f"toolu_mock_{index:03d}_{n}")
+                block.setdefault("id", f"toolu_mock_{serial:03d}_{n}")
         stop = "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn"
         return blocks, stop
 

@@ -4,11 +4,18 @@
 
     result = evaluate(predictions)                  # validation split
     result = evaluate(predictions, split="dev")     # the part of train kept for iterating
+    test = compare(predictions, benchmark)          # is the lead over a benchmark real?
 
 ``evaluate(predictions, split="test")`` scores the sealed test period and
 refuses to run unless the human owner has unsealed it (see data/seal.py).
 Every call is appended to an evaluation log next to the price cache, so the
 number of looks at each split is on record.
+
+A Sharpe ratio alone cannot say whether one strategy is ahead of another by
+more than luck. That takes the two series of daily returns, compared day by
+day (see referee/significance.py). ``evaluate(..., returns_path=...)`` saves
+the daily returns of a result, and ``compare`` scores two sets of predictions
+and runs the test in one go.
 """
 
 from __future__ import annotations
@@ -16,16 +23,32 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
 
 import pandas as pd
 
 from data import store
 from data.loader import load_prices
 from data.seal import SealedTestError, require_unsealed
-from referee.engine import DEFAULT_COST_BPS, MODES, score_predictions, to_wide
+from referee.engine import (
+    DAILY_COLUMNS,
+    DEFAULT_COST_BPS,
+    MODES,
+    score_with_daily_returns,
+    to_wide,
+)
+from referee.significance import sharpe_lead_test
 from referee.splits import WINDOWS, get_split_dates, split_bounds
 
-__all__ = ["SealedTestError", "evaluate", "get_split_dates"]
+__all__ = [
+    "SealedTestError",
+    "compare",
+    "evaluate",
+    "evaluate_with_returns",
+    "get_split_dates",
+    "read_daily_returns",
+]
 
 LOG_FILE = "evaluation_log.jsonl"
 _LOGGED_KEYS = ["split", "mode", "cost_bps", "start", "end", "n_days", "valid",
@@ -38,6 +61,7 @@ def evaluate(
     *,
     mode: str = "long_short",
     cost_bps: float | None = None,
+    returns_path: str | os.PathLike | None = None,
 ) -> dict:
     """Score predictions on one of the locked splits and return a dict of metrics.
 
@@ -58,6 +82,11 @@ def evaluate(
         "weights": values are portfolio weights, used as given.
     cost_bps : float, optional
         Transaction cost per dollar traded, in basis points. Default 10.
+    returns_path : path, optional
+        Where to save the daily returns behind the metrics (a parquet file,
+        read back with ``read_daily_returns``). They are what a paired test
+        against another strategy needs. If the file cannot be written the
+        result is still returned, with a warning in it.
 
     Returns
     -------
@@ -75,6 +104,47 @@ def evaluate(
     - ``split``, ``mode``, ``cost_bps``, ``start``, ``end``, ``n_days``.
 
     Metrics that cannot be computed are NaN.
+    """
+    result, daily = evaluate_with_returns(predictions, split, mode=mode, cost_bps=cost_bps)
+    if returns_path is not None:
+        try:
+            _write_daily_returns(daily, Path(returns_path))
+        except OSError as error:
+            # The look at the split has happened and is on record. Losing the
+            # result as well would only invite a second look.
+            result["warnings"].append(f"the daily returns could not be saved: {error}")
+    return result
+
+
+def evaluate_with_returns(
+    predictions: pd.DataFrame,
+    split: str = "validation",
+    *,
+    mode: str = "long_short",
+    cost_bps: float | None = None,
+) -> tuple[dict, pd.DataFrame]:
+    """``evaluate``, and the daily returns the metrics were computed from.
+
+    The second value has one row per scored trading day, indexed by the date
+    of the prediction, with the columns ``gross`` (return before costs),
+    ``net`` (after costs; this is what Sharpe and CAGR are made of) and
+    ``traded`` (dollars traded per dollar of capital). The return in a row is
+    earned two trading days after its date, see referee/engine.py.
+
+    One call is one look at the split, logged like any other.
+    """
+    result, daily, wide = _score(predictions, split, mode, cost_bps)
+    _log(result, wide)
+    return result, daily
+
+
+def _score(
+    predictions: pd.DataFrame, split: str, mode: str, cost_bps: float | None
+) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
+    """Score predictions on a split without logging: (result, daily returns, wide predictions).
+
+    Whoever calls this hands numbers of the split to the caller and has to
+    ``_log`` the look.
     """
     if split not in WINDOWS:
         raise ValueError(f"split must be one of {WINDOWS}, got {split!r}")
@@ -94,9 +164,71 @@ def evaluate(
     wide = to_wide(predictions)
     start, end = split_bounds(split)
     result = {"split": split}
-    result.update(score_predictions(wide, close, start, end, mode=mode, cost_bps=cost_bps))
-    _log(result, wide)
-    return result
+    scored, daily = score_with_daily_returns(wide, close, start, end, mode=mode, cost_bps=cost_bps)
+    result.update(scored)
+    return result, daily, wide
+
+
+def compare(
+    predictions: pd.DataFrame,
+    benchmark: pd.DataFrame,
+    split: str = "validation",
+    *,
+    mode: str = "long_short",
+    benchmark_mode: str | None = None,
+    cost_bps: float | None = None,
+) -> dict:
+    """Score two sets of predictions on a split and test the first one's lead.
+
+    Answers "is this really better than that, or is the lead luck?" with the
+    paired test of ``referee.significance.sharpe_lead_test`` on the two series
+    of daily returns after costs.
+
+    ``benchmark`` is scored with ``benchmark_mode`` (default: the same
+    ``mode``). Both are scored by the rules of ``evaluate``, so a call is two
+    looks at the split and is logged as two.
+
+    Returns the dict of ``sharpe_lead_test`` (``lead``, ``se``, ``tstat``,
+    ``p_value``, ``ci_low``, ``ci_high``, ``sharpe``, ``benchmark_sharpe``,
+    ``correlation``, ``n_days``, ``lags``) with three more keys: ``split``,
+    and ``valid`` and ``flags`` as in ``evaluate``, covering both sides. Do
+    not use the numbers when ``valid`` is False.
+
+    Raises ValueError when either side cannot be scored or the two cannot be
+    compared, for example when one of them is in cash throughout or both are
+    the same strategy. Nothing about the split is returned in that case, so
+    nothing is logged either: a call that fails has not used up a look.
+    """
+    ours, our_daily, our_wide = _score(predictions, split, mode, cost_bps)
+    theirs, their_daily, their_wide = _score(benchmark, split, benchmark_mode or mode, cost_bps)
+    test = sharpe_lead_test(our_daily["net"], their_daily["net"])
+    # Only now do numbers leave this function, so only now are the looks counted.
+    _log(ours, our_wide)
+    _log(theirs, their_wide)
+    out = {"split": split}
+    out.update(test)
+    out["valid"] = ours["valid"] and theirs["valid"]
+    out["flags"] = ours["flags"] + [f"benchmark: {flag}" for flag in theirs["flags"]]
+    return out
+
+
+def _write_daily_returns(daily: pd.DataFrame, path: Path) -> None:
+    """Write daily returns as a flat parquet table, replacing the file in one step."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    daily.reset_index().to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def read_daily_returns(path: str | os.PathLike) -> pd.DataFrame:
+    """Daily returns saved by ``evaluate(..., returns_path=...)``, indexed by date."""
+    frame = pd.read_parquet(path)
+    if list(frame.columns) != ["date", *DAILY_COLUMNS]:
+        raise ValueError(f"unexpected columns in {path}: {list(frame.columns)}")
+    frame["date"] = pd.to_datetime(frame["date"])
+    if frame["date"].duplicated().any():
+        raise ValueError(f"duplicate dates in {path}")
+    return frame.set_index("date").sort_index().astype("float64")
 
 
 def _log(result: dict, wide: pd.DataFrame) -> None:
