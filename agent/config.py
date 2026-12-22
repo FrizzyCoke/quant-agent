@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,6 +18,22 @@ MAX_HORIZON = 21
 DEFAULT_SHORTLIST = 3
 
 RANK_METRICS = ("sharpe", "ic", "cagr")
+
+# What a session ranks: individual stocks, or the ETFs. Never both in one
+# cross-section (see data/universe.py for why). A session has one universe,
+# and runs on different universes are never compared.
+UNIVERSE_CHOICES = ("stocks", "etfs")
+DEFAULT_UNIVERSE = "stocks"
+UNIVERSE_NOTES = {
+    "stocks": (
+        "individual stocks only. ETFs (index, sector, bond and gold funds) are left out, so "
+        "every ranking is of stocks against stocks"
+    ),
+    "etfs": (
+        "ETFs only (index, sector, bond and gold funds). Individual stocks are left out, so "
+        "every ranking is of funds against funds"
+    ),
+}
 
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
@@ -103,6 +120,7 @@ class AgentConfig:
     rank_by: str = "sharpe"
     shortlist: int = DEFAULT_SHORTLIST
     train_timeout_s: int = 300
+    universe: str = DEFAULT_UNIVERSE
     tickers: list[str] | None = None
     start: str | None = None
     baseline: bool = True
@@ -117,8 +135,9 @@ class AgentConfig:
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
-        if self.budget_usd <= 0:
-            raise ValueError("budget_usd must be positive")
+        # "not 0 < x < inf" also turns away nan, which every comparison lets through.
+        if not 0 < self.budget_usd < math.inf:
+            raise ValueError("budget_usd must be positive and finite: it is the hard cap on spend")
         if self.max_runs < 1:
             raise ValueError("max_runs must be at least 1")
         if not 1 <= self.horizon <= MAX_HORIZON:
@@ -127,8 +146,10 @@ class AgentConfig:
             raise ValueError(f"rank_by must be one of {RANK_METRICS}")
         if self.shortlist < 0:
             raise ValueError("shortlist must be 0 or more")
-        if self.audit_budget_usd <= 0:
-            raise ValueError("audit_budget_usd must be positive")
+        if self.universe not in UNIVERSE_CHOICES:
+            raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
+        if not 0 < self.audit_budget_usd < math.inf:
+            raise ValueError("audit_budget_usd must be positive and finite")
 
     # The agent may read and write here, and nowhere else.
     @property

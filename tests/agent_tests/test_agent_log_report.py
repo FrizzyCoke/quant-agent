@@ -137,6 +137,7 @@ def test_report_contents(tmp_path):
     session.budget.record_reported_cost(0.1234)
 
     report = build_report(session, {"stop_reason": "the agent finished", "final_text": "All done."})
+    assert "- Universe: individual stocks only." in report
 
     # The shortlist: runs with a validation result, in dev order, then the baseline.
     shortlist = section(report, "Shortlist on validation")
@@ -326,3 +327,21 @@ def test_log_lines_are_plain_json(log):
     add_run(log, "r001", 0.3)
     for line in log.path.read_text().splitlines():
         assert isinstance(json.loads(line), dict)
+
+
+def test_the_report_counts_looks_made_on_an_earlier_download(tmp_path):
+    session = Session.create(make_config(tmp_path))
+    tag = session.data_tag()
+    add_run(session.log, "run_001", 0.4, baseline=True, data_tag=tag)
+    add_run(session.log, "run_002", 0.6, data_tag=tag)
+    assert "- Earlier data:" not in build_report(session)
+
+    # Two runs from before a re-download: both scored on dev, one on validation.
+    add_run(session.log, "run_003", 0.9, validation=0.7, data_tag="older")
+    add_run(session.log, "run_004", 0.5, data_tag="older")
+    report = build_report(session)
+    line = next(text for text in report.splitlines() if text.startswith("- Earlier data:"))
+    assert "2 other run(s)" in line
+    assert "2 of them were scored on dev and 1 on validation" in line
+    # They are counted, not ranked: the leaderboard is on the current data only.
+    assert "run_003" not in report

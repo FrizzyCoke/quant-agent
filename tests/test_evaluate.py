@@ -154,6 +154,47 @@ def test_baseline_weights(cache):
         buy_and_hold(prices, "TSLA")
 
 
+def _mixed_ranking_notes(result: dict) -> list[str]:
+    return [note for note in result["warnings"] if "ETF" in note]
+
+
+def test_a_ranking_of_stocks_and_etfs_together_is_called_out(cache):
+    # The test cache holds seven made-up stocks and SPY, which is an ETF.
+    prices = load_prices()
+    tickers = prices.index.get_level_values("ticker")
+    mixed = evaluate(momentum_12_1(prices))
+    assert len(_mixed_ranking_notes(mixed)) == 1
+    assert "1 ETF (SPY)" in mixed["warnings"][-1] and "7 stocks" in mixed["warnings"][-1]
+    assert mixed["valid"] is True  # a warning, not a tripwire
+
+    # One kind at a time is what the referee is for: nothing to say.
+    assert not _mixed_ranking_notes(evaluate(momentum_12_1(prices[tickers != "SPY"])))
+    # A fund scored outside the window that is scored does not count.
+    scores = momentum_12_1(prices)
+    outside = scores.index.get_level_values("date") < "2019-01-01"
+    only_stocks_inside = scores[outside | (scores.index.get_level_values("ticker") != "SPY")]
+    assert not _mixed_ranking_notes(evaluate(only_stocks_inside))
+    # Weights are a portfolio someone chose, not a ranking: holding both is fine.
+    assert not _mixed_ranking_notes(evaluate(equal_weight(prices), mode="weights"))
+
+
+def test_the_ranked_baseline_is_scored_on_stocks_only(cache):
+    prices = load_prices()
+    stocks = prices[prices.index.get_level_values("ticker") != "SPY"]
+    results = run_baselines()
+    assert not _mixed_ranking_notes(results["momentum_12_1"])
+    expected = evaluate(momentum_12_1(stocks))
+    for key in ("ic", "sharpe", "cagr", "turnover"):
+        assert results["momentum_12_1"][key] == pytest.approx(expected[key])
+    # It is a different book from the one that ranks SPY along with them.
+    assert results["momentum_12_1"]["sharpe"] != pytest.approx(
+        evaluate(momentum_12_1(prices))["sharpe"]
+    )
+    # The baselines that hold given weights still see every ticker.
+    everything = evaluate(equal_weight(prices), mode="weights")
+    assert results["equal_weight"]["sharpe"] == pytest.approx(everything["sharpe"])
+
+
 def test_baselines_run_end_to_end(cache, capsys):
     results = run_baselines()
     assert list(results) == ["buy_and_hold_SPY", "equal_weight", "momentum_12_1"]

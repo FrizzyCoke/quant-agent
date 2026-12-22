@@ -8,11 +8,13 @@ decides whether they are any good, and is built so that it is hard to fool by ac
 Read-only research. Nothing here places trades.
 
 ```
-data/        download, cache, check and load daily prices
-referee/     locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
-baselines/   buy-and-hold, equal-weight, 12-1 momentum
-agent/       the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
-tests/       hand-calculated checks of everything above
+data/          download, cache, check and load daily prices
+referee/       locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
+baselines/     buy-and-hold, equal-weight, 12-1 momentum
+agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
+tests/         hand-calculated checks of everything above
+settings.toml  the agent's run settings: model, budgets, shortlist size. Edit this one.
+.env.example   copy to .env and put the API key there (.env is not in git)
 ```
 
 ## Setup
@@ -52,10 +54,70 @@ model is Claude Haiku (`--model` changes it). The audit has a model and a cap of
 (`--audit-model`, default Claude Opus; `--audit-budget`, default $1; `--no-audit` skips it). The
 report lands in `agent_workspace/report.md`.
 
+### Settings and the API key
+
+Everything a flag can set has a line in [`settings.toml`](settings.toml), with a comment on what
+it does: the model, the two budgets, the cap on runs, the size of the shortlist, the universe.
+Change it there and it holds for every run started from this folder. A flag on the command line
+still wins for that one run, and `--settings other.toml` uses another file. A name the file does
+not know is an error, so a typo cannot leave a budget at its default without you noticing.
+
+The API key is kept out of that file, because the file is in git. The agent takes the key from
+the `ANTHROPIC_API_KEY` environment variable, as above, or from a file named `.env` in the folder
+you run from:
+
+```bash
+cp .env.example .env         # then put your key in .env
+```
+
+`.env` is listed in `.gitignore`. A key in the environment wins over the file, the key is never
+printed or written to the log or the report, and the code the LLM writes is not allowed to read
+the file. A key written into `settings.toml` by mistake stops the run with a message.
+
+### A first run, step by step
+
+1. **Install and download**, as above: `pip install -e ".[dev,agent]"`, then
+   `python -m data.download`. The download needs to be done once. Doing it again later gives a
+   new dataset, and runs made on the old one are no longer ranked (see
+   [agent/README.md](agent/README.md)).
+2. **Give it the key**: `cp .env.example .env` and edit, or `export ANTHROPIC_API_KEY=...`.
+3. **Rehearse on simulated prices**, in a workspace of its own. This checks the install and the
+   key for a few cents, and the numbers mean nothing:
+
+   ```bash
+   python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --max-runs 8 \
+       --demo --workdir demo_workspace
+   ```
+
+   The first lines it prints say which settings file and which key it found.
+4. **Run it on real prices** with the settings as they come: Claude Haiku, $2 for the
+   researcher, up to $1 more for the auditor, 20 training runs, a shortlist of 3.
+
+   ```bash
+   python -m agent.run --goal "beat 12-1 momentum after costs"
+   ```
+
+5. **Read `agent_workspace/report.md`** from the top: the shortlist on validation, the auditor's
+   verdict on each entry, then "How much to trust this". The line that matters most is the
+   paired test of the pick against the baseline. Expect `caution` far more often than `pass`: on
+   four years of validation a lead has to be large (about half a Sharpe point or more over a
+   close relative of the baseline) before it is distinguishable from luck.
+6. **Then change one thing at a time** in `settings.toml`. Keep in mind that every extra run and
+   every extra shortlist entry is one more try at the same data, so `max_runs` and `shortlist`
+   are not free to raise: the report's luck allowance grows with them. Use a new `--workdir` for
+   a clean count.
+
+If a session is cut short, `python -m agent.run --score-shortlist --audit-shortlist` finishes
+the job from the log without running the researcher again. It works on the data the workspace's
+last session used, so there is nothing to retype.
+
 What the agent can and cannot do:
 
 - It has five research tools (describe the data, train, evaluate, read and write the research
   log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
+- It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
+  or gold fund ranked among stocks turns the long-short book into a bet between asset classes.
+  `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.
 - It can only score on dev, and never sees a validation result. A score it can see is a score it
   can tune to, so validation is scored by the harness, for a shortlist chosen on dev, after the
   agent has stopped. The training process is handed prices that stop at the end of validation, a
@@ -192,7 +254,9 @@ from, and without the wait, one-day noise in closing prices shows up as fake pro
 
 - `mode="long_short"` (default): predictions are scores. Each day the tickers are ranked, and the
   ranks become a dollar-neutral portfolio (half the capital long the top, half short the bottom,
-  weights proportional to rank). Only the ordering of the scores matters.
+  weights proportional to rank). Only the ordering of the scores matters. Rank one kind of asset
+  at a time: the referee ranks whatever it is given, and adds a warning to the result when the
+  scores put ETFs and stocks in one cross-section (`data/universe.py` says which is which).
 - `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
   absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
 
@@ -306,7 +370,9 @@ committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
 
 - Every run downloads the whole history again. Adjusted prices are rescaled each time a dividend
   is paid, so appending to an old file would mix two price bases. For the same reason scores can
-  move slightly between downloads; `meta.json` records when the cache was built.
+  move slightly between downloads; `meta.json` records when the cache was built. The research
+  agent treats a new download as a new dataset: runs it made on the earlier prices stay in its
+  log but are not ranked with, or reused in place of, runs on the new ones.
 - Today's bar is dropped (New York time), because during the session its "close" is only the
   latest trade.
 - After downloading, and with `python -m data.checks`, the data is checked for: missing tickers,
@@ -325,7 +391,7 @@ for raw output).
 | --- | --- | --- |
 | `buy_and_hold_SPY` | 100% in SPY, never traded | weights |
 | `equal_weight` | an equal share of every ticker, rebalanced daily | weights |
-| `momentum_12_1` | score = return from 12 months ago to 1 month ago | long_short |
+| `momentum_12_1` | score = return from 12 months ago to 1 month ago, ranked across the stocks only | long_short |
 
 A research result is interesting only if it beats these on the same split.
 

@@ -31,6 +31,7 @@ import pandas as pd
 from data import store
 from data.loader import load_prices
 from data.seal import SealedTestError, require_unsealed
+from data.universe import is_etf
 from referee.engine import (
     DAILY_COLUMNS,
     DEFAULT_COST_BPS,
@@ -166,7 +167,31 @@ def _score(
     result = {"split": split}
     scored, daily = score_with_daily_returns(wide, close, start, end, mode=mode, cost_bps=cost_bps)
     result.update(scored)
+    if mode == "long_short":
+        note = _mixed_ranking_warning(wide.loc[result["start"] : result["end"]])
+        if note:
+            result["warnings"].append(note)
     return result, daily, wide
+
+
+def _mixed_ranking_warning(window: pd.DataFrame) -> str | None:
+    """A warning when one ranking holds both stocks and ETFs, else None.
+
+    The referee ranks whatever it is given. A bond or gold fund ranked among
+    stocks turns the long-short book into a bet between asset classes, which
+    is rarely what a stock-selection score is meant to be, so say so.
+    """
+    scored = [str(ticker) for ticker in window.columns[window.notna().any(axis=0)]]
+    etfs = sorted(ticker for ticker in scored if is_etf(ticker))
+    if not etfs or len(etfs) == len(scored):
+        return None
+    shown = ", ".join(etfs[:5]) + (", ..." if len(etfs) > 5 else "")
+    n_stocks = len(scored) - len(etfs)
+    return (
+        f"the scores rank {len(etfs)} ETF{'s' if len(etfs) > 1 else ''} ({shown}) in one "
+        f"cross-section with {n_stocks} stock{'s' if n_stocks > 1 else ''}; a long-short book "
+        "across the two is a bet between asset classes, so score stocks and ETFs separately"
+    )
 
 
 def compare(

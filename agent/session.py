@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .budget import BudgetTracker
@@ -46,30 +47,48 @@ class Session:
         return self.backend.splits
 
     def prices(self) -> pd.DataFrame:
-        """The pre-test price panel for this session, loaded once."""
+        """The pre-test price panel for this session, loaded once.
+
+        It holds one universe, stocks or ETFs (``config.universe``), so every
+        ranking made from it is among assets of one kind.
+        """
         if self._prices is None:
             self._prices = self.backend.load_prices(
-                tickers=self.config.tickers, start=self.config.start
+                tickers=self.config.tickers,
+                start=self.config.start,
+                universe=self.config.universe,
             )
             if self._prices.empty:
                 raise RuntimeError("the data layer returned no prices")
         return self._prices
 
     def data_tag(self) -> str:
-        """Short identity of the dataset, so results on different data never mix."""
+        """Short identity of the dataset, so results on different data never mix.
+
+        It covers the prices themselves, not only their shape. A new download
+        rescales adjusted prices whenever a dividend has been paid since the
+        last one, without changing a single date or row count, and a run
+        trained on the old prices must not be handed back, or ranked, as if it
+        had been made on the new ones.
+        """
         if self._data_tag is None:
             prices = self.prices()
-            dates = prices.index.get_level_values("date")
-            parts = [
+            columns = sorted(prices.columns, key=str)
+            digest = hashlib.sha256()
+            header = [
                 self.backend.name,
                 self.splits.describe(),
-                str(len(prices)),
-                str(prices.index.get_level_values("ticker").nunique()),
-                str(dates.min().date()),
-                str(dates.max().date()),
-                ",".join(sorted(prices.columns.astype(str))),
+                self.config.universe,
+                *map(str, columns),
             ]
-            self._data_tag = hashlib.sha256("|".join(parts).encode()).hexdigest()[:10]
+            digest.update("|".join(header).encode())
+            dates = pd.DatetimeIndex(prices.index.get_level_values("date")).as_unit("ns")
+            digest.update(dates.asi8.tobytes())
+            digest.update("|".join(prices.index.get_level_values("ticker").astype(str)).encode())
+            for column in columns:
+                values = prices[column].to_numpy(dtype="float64", na_value=np.nan)
+                digest.update(np.ascontiguousarray(values).tobytes())
+            self._data_tag = digest.hexdigest()[:10]
         return self._data_tag
 
     def prices_file(self) -> Path:

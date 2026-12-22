@@ -42,3 +42,24 @@ ETFS = [
 UNIVERSE = sorted(STOCKS + ETFS)
 
 assert len(UNIVERSE) == len(set(UNIVERSE)) == 50
+
+# A cross-sectional ranking only means something among assets of one kind.
+# Ranked together with stocks, a bond or gold fund sits at one end of the
+# ranking for reasons that have nothing to do with picking stocks (it is far
+# less volatile, and it moves with rates, not earnings), and the long-short
+# book turns into a bet on stocks against bonds. So a ranking is made within
+# one of these groups, never across them.
+ASSET_GROUPS = ("stocks", "etfs")
+_ETF_SET = frozenset(ETFS)
+
+
+def is_etf(ticker: str) -> bool:
+    """True for the funds in ``ETFS``. Any other ticker counts as a stock."""
+    return ticker in _ETF_SET
+
+
+def in_group(ticker: str, group: str) -> bool:
+    """Whether ``ticker`` belongs to ``group``, one of ``ASSET_GROUPS``."""
+    if group not in ASSET_GROUPS:
+        raise ValueError(f"asset group must be one of {ASSET_GROUPS}, got {group!r}")
+    return is_etf(ticker) == (group == "etfs")

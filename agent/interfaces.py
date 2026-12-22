@@ -21,6 +21,9 @@ What it relies on:
   result has the keys ``train``, ``fit``, ``dev`` and ``validation``.
 * ``data.store.data_dir()`` is where the price cache lives, and
   ``data.seal.UNSEAL_ENV_VAR`` names the variable that opens the test period.
+* ``data.universe.in_group(ticker, group)`` says whether a ticker is one of
+  the ``"stocks"`` or one of the ``"etfs"``, and ``data.universe.ASSET_GROUPS``
+  lists those two names.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ import pandas as pd
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
 
-from .config import Splits
+from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, Splits
 
 
 class BackendError(RuntimeError):
@@ -77,6 +80,10 @@ def _clean_metric(value: Any) -> Any:
     return str(value)
 
 
+def _every_ticker_is_a_stock(ticker: str, group: str) -> bool:
+    return group == "stocks"
+
+
 @dataclass
 class Backend:
     """Sealed-test-safe access to prices and to the referee."""
@@ -87,6 +94,8 @@ class Backend:
     load_fn: Callable[..., pd.DataFrame]
     evaluate_fn: Callable[..., dict[str, Any]]
     protected_dirs: list[Path] = field(default_factory=list)
+    # (ticker, "stocks" or "etfs") -> whether the ticker is one of those.
+    in_group_fn: Callable[[str, str], bool] = _every_ticker_is_a_stock
 
     def check_date(self, value: str | None, what: str) -> pd.Timestamp | None:
         """Parse a user-supplied date and refuse anything in the test period."""
@@ -110,8 +119,18 @@ class Backend:
         tickers: list[str] | None = None,
         start: str | None = None,
         end: str | None = None,
+        universe: str = DEFAULT_UNIVERSE,
     ) -> pd.DataFrame:
-        """Prices up to the end of validation. Never returns test-period rows."""
+        """Prices of one universe up to the end of validation. Never returns test-period rows.
+
+        ``universe`` is ``"stocks"`` or ``"etfs"``. The panel holds tickers of
+        that kind only, so everything built on it (features, scores, the
+        referee's long-short book) ranks stocks against stocks or ETFs
+        against ETFs, never one against the other. ``tickers`` narrows the
+        universe further; naming a ticker of the other kind is an error.
+        """
+        if universe not in UNIVERSE_CHOICES:
+            raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
         self.check_date(start, "start")
         self.check_date(end, "end")
         last = pd.Timestamp(self.splits.validation_end)
@@ -120,7 +139,19 @@ class Backend:
         prices = validate_prices(prices)
         # Belt and braces: cut again here in case the loader returned more.
         dates = prices.index.get_level_values("date")
-        return prices[dates <= end_stamp]
+        prices = prices[dates <= end_stamp]
+
+        names = prices.index.get_level_values("ticker")
+        member = {ticker: bool(self.in_group_fn(ticker, universe)) for ticker in names.unique()}
+        outside = sorted(ticker for ticker, inside in member.items() if not inside)
+        if tickers is not None and outside:
+            raise ValueError(
+                f"{outside} are not {universe}. A session ranks stocks or ETFs, not a mix "
+                "of the two: drop them from --tickers, or choose the other --universe."
+            )
+        if outside and len(outside) == len(member):
+            raise BackendError(f"the price data holds no {universe}")
+        return prices[names.isin([ticker for ticker, inside in member.items() if inside])]
 
     def window(self, split: str) -> tuple[pd.Timestamp, pd.Timestamp]:
         """Inclusive bounds of the two windows this backend can score."""
@@ -173,6 +204,7 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         import data.loader as loader
         import data.seal as seal
         import data.store as store
+        import data.universe as universe
         import referee.evaluate as referee_evaluate
         import referee.splits as referee_splits
     except ImportError as exc:
@@ -210,6 +242,15 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
     except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
 
+    groups = getattr(universe, "ASSET_GROUPS", None)
+    if not callable(getattr(universe, "in_group", None)) or set(groups or ()) != set(
+        UNIVERSE_CHOICES
+    ):
+        raise BackendError(
+            "data.universe does not look as expected: it should have in_group(ticker, group) "
+            f"and ASSET_GROUPS = {UNIVERSE_CHOICES}"
+        )
+
     # Places strategy code must never read: the price cache (which holds the
     # sealed test file) and the referee's own code and logs.
     protected = [Path(store.data_dir()).resolve()]
@@ -226,4 +267,5 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         load_fn=loader.load_prices,
         evaluate_fn=referee_evaluate.evaluate,
         protected_dirs=protected,
+        in_group_fn=universe.in_group,
     )

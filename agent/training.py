@@ -29,6 +29,10 @@ from .strategy_check import StrategyError, check_source
 VALIDATION_WORK_DIR = "validation_fit"
 
 MAX_SMOOTH_HALFLIFE = 63.0
+# What stands in for target and horizon in the fingerprint of a run that fits
+# nothing (the signal model), where neither can change the scores.
+UNFITTED_TARGET = "(not fitted)"
+UNFITTED_HORIZON = 0
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 
 # The strategy subprocess gets a minimal environment: no API keys.
@@ -312,18 +316,35 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
 
     smooth = float(request.smooth_halflife)
     data_tag = session.data_tag()
+    # The signal model is not fitted, so the label settings cannot change its
+    # scores. They are left out of its identity: asking for the same signal
+    # with another target or horizon is a repeat, not a new configuration.
+    # Counted as new, it would cost a run and add a copy to the dev ranking.
+    fitted = request.model != "signal"
     mark = fingerprint(
-        source, request.model, params, request.target, request.horizon, smooth, data_tag
+        source,
+        request.model,
+        params,
+        request.target if fitted else UNFITTED_TARGET,
+        request.horizon if fitted else UNFITTED_HORIZON,
+        smooth,
+        data_tag,
     )
     previous = session.log.find_fingerprint(mark)
     if previous is not None:
+        same_labels = (previous.target, previous.horizon) == (request.target, request.horizon)
+        why = (
+            ""
+            if same_labels
+            else " The signal model is not fitted, so target and horizon do not change its scores."
+        )
         return TrainOutcome(
             ok=True,
             reused=True,
             record=previous,
             message=(
                 f"This exact configuration was already trained as {previous.run_id}; "
-                "no budget used. Change the code or the settings to run something new."
+                f"no budget used.{why} Change the code or the settings to run something new."
             ),
         )
 

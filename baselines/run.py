@@ -13,6 +13,7 @@ import sys
 from baselines.strategies import BASELINES
 from data.loader import load_prices
 from data.seal import SealedTestError
+from data.universe import ETFS
 from referee.engine import DEFAULT_COST_BPS
 from referee.evaluate import evaluate
 from referee.splits import WINDOWS
@@ -21,9 +22,15 @@ from referee.splits import WINDOWS
 def run_baselines(split: str = "validation", cost_bps: float | None = None) -> dict[str, dict]:
     """Evaluate every baseline on ``split``; returns {name: referee result}."""
     prices = load_prices(include_test=(split == "test"))
+    # A ranking is made among stocks only: a bond or gold fund ranked with
+    # them would turn the long-short book into a bet between asset classes.
+    # The baselines that hold given weights keep every ticker.
+    tickers = prices.index.get_level_values("ticker")
+    stocks = prices[~tickers.isin(ETFS)]
     results = {}
     for name, (make_predictions, mode) in BASELINES.items():
-        results[name] = evaluate(make_predictions(prices), split, mode=mode, cost_bps=cost_bps)
+        panel = stocks if mode == "long_short" else prices
+        results[name] = evaluate(make_predictions(panel), split, mode=mode, cost_bps=cost_bps)
     return results
 
 

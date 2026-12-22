@@ -17,7 +17,7 @@ import anyio
 import numpy as np
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
-from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
+from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES, UNIVERSE_NOTES
 from .interfaces import BackendError, SealedTestError
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
@@ -70,7 +70,8 @@ TRAIN_MODEL_SCHEMA = {
             "type": "string",
             "enum": list(MODEL_CHOICES),
             "description": (
-                "signal = weighted average of z-scored features, no fitting. "
+                "signal = weighted average of z-scored features, no fitting (so target and "
+                "horizon do not affect it). "
                 "linear/ridge/lasso/elasticnet = linear models on standardised features. "
                 "lightgbm = small gradient-boosted trees. mlp = small neural net. "
                 "custom = use build_model(params) from the strategy file."
@@ -183,6 +184,19 @@ def format_metrics(record: RunRecord) -> str:
     )
 
 
+def _early_stopping_line(stopping: dict[str, Any]) -> str:
+    """What the neural net's early stopping did, from the runner's summary of it."""
+    if not stopping.get("used"):
+        return f"Early stopping: not used ({stopping.get('why', 'no reason given')})."
+    return (
+        f"Early stopping: trained on the first {stopping.get('fit_days')} days of the fit "
+        f"window and watched on its last {stopping.get('holdout_days')}, "
+        f"{stopping.get('gap_days')} days apart so that no label overlaps; best epoch "
+        f"{stopping.get('best_epoch')} of {stopping.get('epochs')} run. The watched days are "
+        "not trained on."
+    )
+
+
 class ResearchTools:
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -250,6 +264,7 @@ class ResearchTools:
             f"Splits: {splits.describe()}",
             f"This selection: {view_dates.min().date()} to {view_dates.max().date()}, "
             f"{view_dates.nunique()} trading days, {n_tickers} tickers, {len(view)} rows",
+            f"Universe: {UNIVERSE_NOTES[session.config.universe]}.",
             "Tickers: names are hidden. Strategy code sees opaque ids (id000, id001, ...) "
             "that are reshuffled for every strategy file, so nothing can be keyed on which "
             "company a row belongs to.",
@@ -310,9 +325,14 @@ class ResearchTools:
                     f'It has not been evaluated yet: call evaluate with run_id="{record.run_id}".'
                 )
             return _result("\n".join(lines) + self._budget())
+        labels = (
+            "nothing is fitted, so target and horizon are not used"
+            if record.model == "signal"
+            else f"target {record.target}, horizon {record.horizon} days"
+        )
         lines += [
-            f"Model: {record.model} on {record.strategy_file}; target {record.target}, "
-            f"horizon {record.horizon} days, smoothing half-life {record.smooth_halflife:g}",
+            f"Model: {record.model} on {record.strategy_file}; {labels}, "
+            f"smoothing half-life {record.smooth_halflife:g}",
             f"Features ({info.get('n_features')}): {', '.join(info.get('features', [])[:30])}",
             f"Share missing in training, per feature: {info.get('feature_nan_frac_train')}",
             f"Training rows: {info.get('n_train_rows')} over {info.get('n_train_days')} days",
@@ -322,6 +342,9 @@ class ResearchTools:
         ]
         if info.get("importance"):
             lines.append(f"Importance or coefficients: {info['importance']}")
+        stopping = info.get("early_stopping")
+        if isinstance(stopping, dict):
+            lines.append(_early_stopping_line(stopping))
         lines += [
             f"Dev predictions: {info.get('n_pred_rows')} scores on {info.get('pred_days')} of "
             f"{info.get('dev_days')} dev days, coverage {info.get('pred_coverage')}",

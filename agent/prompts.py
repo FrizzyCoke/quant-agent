@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .config import MAX_HORIZON, MODEL_CHOICES
+from .config import MAX_HORIZON, MODEL_CHOICES, UNIVERSE_NOTES
 from .research_log import summarize
 from .session import Session
 from .training import BASELINE_FILE
@@ -56,7 +56,8 @@ A strategy file is plain Python that defines:
     def build_features(prices: pd.DataFrame) -> pd.DataFrame
 
 `prices` is indexed by (date, ticker), sorted, with columns such as open, high, low, close, \
-volume (adjusted). It covers every ticker from the first date to the end of validation. Return a \
+volume (adjusted). It covers every ticker from the first date to the end of validation. The \
+tickers are {UNIVERSE_NOTES[cfg.universe]}. Return a \
 DataFrame on the same index with one numeric column per feature (at most 100). \
 See {BASELINE_FILE} for a working example.
 
@@ -79,11 +80,16 @@ network or system access; no open, eval, exec, getattr.
 
 Models for train_model: {", ".join(MODEL_CHOICES)}.
 - signal: no fitting, a weighted average of same-day z-scored features. Use it to test a single \
-factor or a hand-weighted combination. params: weights (feature name to number), zscore.
+factor or a hand-weighted combination. params: weights (feature name to number), zscore. Since \
+nothing is fitted, target and horizon do not change its scores; the same signal with another \
+target or horizon is answered from the log as a repeat.
 - linear, ridge, lasso, elasticnet: linear models on standardised features.
-- lightgbm: small gradient-boosted trees. mlp: a small neural net.
+- lightgbm: small gradient-boosted trees. mlp: a small neural net. Its early stopping (on by \
+default) trains on the early days of the fit window and watches the last tenth of them.
 - custom: the strategy file also defines build_model(params) returning an object with \
-fit(X, y) and predict(X), built from sklearn or lightgbm.
+fit(X, y) and predict(X), built from sklearn or lightgbm. Do not let a custom model hold out \
+random rows to stop early or to tune itself (early_stopping=True in sklearn does): neighbouring \
+rows share days and overlapping labels, so a random holdout is not independent and stops too late.
 Prefer the simplest model that works. With a few thousand days and noisy returns, a linear \
 factor model or small trees usually beat anything larger, and fewer features generalise better.
 

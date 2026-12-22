@@ -36,6 +36,7 @@ def test_load_data_describes_without_dumping(tools, session):
     body = text(result)
     assert "is_error" not in result
     assert "12 tickers" in body and "close" in body and "sealed" in body
+    assert "Universe: individual stocks only" in body
     assert len(body) < 4000
     last_shown = body.split("This selection: ")[1].split(",")[0].split(" to ")[1]
     assert last_shown <= session.splits.validation_end
@@ -108,6 +109,39 @@ def test_full_research_round(tools, session):
     log_text = text(call(tools.read_research_log({})))
     assert "r002" in log_text and "[baseline]" in log_text
     assert "Ridge on momentum and reversal." in log_text and "hypothesis inconclusive" in log_text
+
+
+def test_train_output_says_what_the_settings_did(tools, session):
+    strategy = write_strategy(session, "mom.py", MOMENTUM)
+    # A fitted model names its label; the ridge run above shows the same line.
+    net = call(
+        tools.train_model(
+            {
+                "strategy_file": strategy,
+                "model": "mlp",
+                "params": {"max_iter": 10, "hidden_layer_sizes": [4]},
+                "horizon": 10,
+                "hypothesis": "a small net",
+            }
+        )
+    )
+    body = text(net)
+    assert "is_error" not in net, body
+    assert "target xs_demean, horizon 10 days" in body
+    assert "Early stopping: trained on the first" in body and "10 days apart" in body
+    assert "The watched days are not trained on." in body
+
+    # The signal model fits nothing, and the output does not pretend otherwise.
+    signal = {"strategy_file": strategy, "model": "signal", "hypothesis": "plain momentum"}
+    body = text(call(tools.train_model(signal)))
+    assert "nothing is fitted, so target and horizon are not used" in body
+    assert "Early stopping" not in body
+    # Asking again with another horizon is answered from the log, with the reason.
+    repeat = call(tools.train_model({**signal, "horizon": 5, "target": "raw"}))
+    body = text(repeat)
+    assert "is_error" not in repeat and "already trained as r002" in body
+    assert "target and horizon do not change its scores" in body
+    assert "2/5 training runs used" in body
 
 
 def test_train_model_errors_are_readable(tools, session):

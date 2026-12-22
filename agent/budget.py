@@ -12,19 +12,30 @@ from __future__ import annotations
 from typing import Any
 
 # USD per million tokens: (input, output, cache read). Cache writes are billed
-# at 1.25x input. Input and output prices are Anthropic's list prices as of
-# 2026-11-03. Cache-read prices for Haiku 5.5, Sonnet 5, Opus 5 and Haiku 4.5
-# are assumed to be 0.1x input. Long prompts on some models cost more per
-# token, which this ignores. It is an estimate: edit here if prices change.
-# Unknown models get no estimate and rely on the cap enforced by Claude Code.
+# at 1.25x input. Anthropic's list prices as of 2026-12-22, from
+# https://platform.claude.com/docs/en/about-claude/pricing. It is an estimate:
+# edit here if prices change. Unknown models get no estimate and rely on the
+# cap enforced by Claude Code.
 PRICES_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-sonnet-5": (2.00, 10.00, 0.20),
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-opus-5": (5.00, 25.00, 0.50),
     "claude-fable-5-2": (8.00, 40.00, 0.20),
     "claude-haiku-4-5": (1.00, 5.00, 0.10),
+}
+# Models with a second, higher rate card for long prompts: (prompt tokens up
+# to which the prices above apply, the prices beyond). Each request is priced
+# on its own. Its prompt length counts every input token, cache reads and
+# cache writes included, and a request over the line pays the higher prices
+# for all of its tokens, output too. A research session resends its whole
+# conversation with every call, so once it has grown past the line it stays
+# there, and Haiku 5.5 costs five times as much per token from then on.
+LONG_PROMPT_PRICES: dict[str, tuple[int, tuple[float, float, float]]] = {
+    "claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05)),
 }
 CACHE_WRITE_MULTIPLIER = 1.25
 USAGE_KEYS = (
@@ -39,22 +50,36 @@ USAGE_KEYS = (
 RESERVE_FRACTION = 0.05
 
 
-def price_for(model: str | None) -> tuple[float, float, float] | None:
+PROMPT_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _known_model(model: str | None) -> str | None:
+    """The entry of the price table that ``model`` falls under, or None."""
     if not model:
         return None
     # Longest prefix first, so "claude-sonnet-5-5" is not priced as "claude-sonnet-5".
     for name in sorted(PRICES_PER_MTOK, key=len, reverse=True):
         if model.startswith(name):
-            return PRICES_PER_MTOK[name]
+            return name
     return None
+
+
+def price_for(model: str | None, prompt_tokens: float = 0) -> tuple[float, float, float] | None:
+    """(input, output, cache read) prices for one response to a prompt of this length."""
+    name = _known_model(model)
+    if name is None:
+        return None
+    if name in LONG_PROMPT_PRICES:
+        limit, long_prices = LONG_PROMPT_PRICES[name]
+        if prompt_tokens > limit:
+            return long_prices
+    return PRICES_PER_MTOK[name]
 
 
 def estimate_cost(model: str | None, usage: dict[str, Any] | None) -> float | None:
     """Dollar cost of one API response, or None if the model's price is unknown."""
-    price = price_for(model)
-    if price is None or not usage:
+    if not usage:
         return None
-    per_in, per_out, per_cache_read = price
 
     def tokens(key: str) -> float:
         value = usage.get(key)
@@ -62,6 +87,10 @@ def estimate_cost(model: str | None, usage: dict[str, Any] | None) -> float | No
             float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
         )
 
+    price = price_for(model, sum(tokens(key) for key in PROMPT_KEYS))
+    if price is None:
+        return None
+    per_in, per_out, per_cache_read = price
     return (
         tokens("input_tokens") * per_in
         + tokens("output_tokens") * per_out
@@ -147,9 +176,8 @@ class BudgetTracker:
     def tokens(self) -> tuple[int, int]:
         """(input including cache, output) tokens seen so far."""
         usages = [usage for _, usage in self._messages.values()]
-        input_keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         return (
-            int(sum(usage.get(key, 0.0) for usage in usages for key in input_keys)),
+            int(sum(usage.get(key, 0.0) for usage in usages for key in PROMPT_KEYS)),
             int(sum(usage.get("output_tokens", 0.0) for usage in usages)),
         )
 

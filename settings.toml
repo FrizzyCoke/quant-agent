@@ -1,0 +1,60 @@
+# Settings for the research agent (python -m agent.run).
+#
+# Change a value here and it applies to every run started from this folder.
+# A flag on the command line wins over this file for that one run:
+#     python -m agent.run --goal "..." --budget 5
+# To keep several sets of settings, copy this file and name the copy:
+#     python -m agent.run --settings cautious.toml --goal "..."
+#
+# The API key does NOT go in this file, which is in git. Put it in .env
+# (copy .env.example to .env) or export ANTHROPIC_API_KEY in your shell.
+#
+# Every value below is the built-in default, so deleting a line changes nothing.
+
+# What the agent should try to achieve. Usually given per run with --goal.
+# goal = "beat 12-1 momentum after costs"
+
+# Where the sandbox, the research log and the report are written.
+workdir = "agent_workspace"
+
+[researcher]
+# The model that does the research. Model names and prices:
+# https://platform.claude.com/docs/en/about-claude/pricing
+#   claude-haiku-5-5    cheapest, fine for a first run
+#   claude-sonnet-5-6   about 20 times the price per token
+#   claude-opus-5-6     about 40 times the price per token
+model = "claude-haiku-5-5"
+# Hard cap on what the researcher may spend, in US dollars.
+budget_usd = 2.0
+# Hard cap on training runs. Every run is one more try, and more tries means
+# more luck in the best result, so raising this is not free.
+max_runs = 20
+# Safety cap on the number of steps the agent takes.
+max_turns = 200
+
+[search]
+# How many trading days ahead the label looks, 1 to 21.
+horizon = 21
+# What ranks configurations on dev and picks the shortlist: "sharpe", "ic" or "cagr".
+rank_by = "sharpe"
+# How many configurations, the best on dev, are scored on validation at the
+# end. Each one is a look at validation, so keep it small. 0 scores none.
+shortlist = 3
+# Seconds allowed for one training run.
+train_timeout_s = 300
+# Train the 12-1 momentum baseline first. Runs are judged against it.
+baseline = true
+
+[data]
+# What is ranked: "stocks" or "etfs". Never both in one session.
+universe = "stocks"
+# Leave these out to use every ticker of the universe and all of the history.
+# tickers = ["AAPL", "MSFT", "NVDA"]
+# start = "2012-01-01"
+
+[audit]
+# A second model reviews the shortlist for leaks, snooping and bugs.
+enabled = true
+model = "claude-opus-5-5"
+# Hard cap on the auditor's spend in US dollars, on top of the researcher's budget.
+budget_usd = 1.0

@@ -9,6 +9,7 @@ alone could account for.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .audit import (
@@ -20,6 +21,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .config import UNIVERSE_NOTES
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
@@ -356,10 +358,41 @@ def _no_test_reason(record: RunRecord, baseline: RunRecord | None) -> str:
     )
 
 
+def _earlier_looks(left_out: list[RunRecord]) -> str | None:
+    """What the runs on other data in this workspace add to the counts of looks.
+
+    Results on other data are not comparable and stay out of the tables. But
+    when the other data is the same market over the same years (an earlier
+    download of the prices, most often), those runs were looks at the same dev
+    and validation periods, and leaving them out of the count would make the
+    search look shorter than it was.
+    """
+    on_dev = [r for r in left_out if r.evaluated and not r.baseline]
+    on_validation = [r for r in left_out if r.validated and not r.baseline]
+    if not on_dev and not on_validation:
+        return None
+    return (
+        f"- Earlier data: {len(left_out)} other run(s) in this workspace were made on other "
+        "data (an earlier download of the prices, another universe, or other tickers or "
+        f"dates). {len(on_dev)} of them were scored on dev and {len(on_validation)} on "
+        "validation. They are left out of the tables and of the counts and luck figures in "
+        "this section. If the data differed only by a newer download, they were looks at "
+        "these same periods: add them to the counts above when you judge how much searching "
+        "a result has survived."
+    )
+
+
 def _trust_section(
-    session: Session, order: list[RunRecord], baseline: RunRecord | None, test_start: str
+    session: Session,
+    order: list[RunRecord],
+    baseline: RunRecord | None,
+    test_start: str,
+    left_out: list[RunRecord] | None = None,
 ) -> list[str]:
-    """How much luck and hindsight could be in the numbers above."""
+    """How much luck and hindsight could be in the numbers above.
+
+    ``left_out`` are the runs in the log that were made on other data.
+    """
     lines = ["## How much to trust this", ""]
     picks = [r for r in order if r.validated and not r.baseline]
     reference = picks + ([baseline] if baseline is not None else [])
@@ -435,6 +468,9 @@ def _trust_section(
             f"- Dev: {len(tries)} configuration(s) were scored there, and the researcher saw "
             f"every result. {search} Dev numbers are for steering, not for believing."
         )
+    earlier = _earlier_looks(left_out or [])
+    if earlier:
+        lines.append(earlier)
     lines += [
         "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
         "and was not allowed to name a date, which stops the obvious ways of using that. It "
@@ -476,6 +512,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Goal: {cfg.goal}",
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
+        f"- Universe: {UNIVERSE_NOTES[cfg.universe]}.",
         f"- Splits: {splits.describe()}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",
@@ -507,7 +544,8 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
-    lines += _trust_section(session, order, baseline, splits.test_start)
+    left_out = [record for run_id, record in all_runs.items() if run_id not in runs]
+    lines += _trust_section(session, order, baseline, splits.test_start, left_out)
 
     lines += [f"## All configurations, ranked on dev by {metric}", ""]
     if not order:
@@ -670,6 +708,43 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             "",
         ]
     return "\n".join(lines)
+
+
+def runs_on_other_data_only(session: Session) -> int:
+    """How many runs the log holds when none of them was made on the current data, else 0.
+
+    That is a workspace whose data has changed under it: the prices were
+    downloaded again, the code that identifies a dataset changed, or the
+    command names another universe, other tickers or another start. A report
+    written now would be empty.
+    """
+    runs = session.log.runs()
+    if not runs:
+        return 0
+    try:
+        tag = session.data_tag()
+    except Exception:
+        return 0  # no prices to compare with: the report then shows every run
+    return 0 if on_data(runs, tag) else len(runs)
+
+
+def set_aside_report(session: Session) -> Path | None:
+    """Move the existing report out of the way, under a name that says what it is.
+
+    For a new session in a workspace whose runs were all made on other data:
+    its report is about those runs and is the only readable record of them, so
+    the new report must not replace it.
+    """
+    path = session.config.report_path
+    if not path.is_file():
+        return None
+    kept = path.with_name("report_earlier_data.md")
+    number = 2
+    while kept.exists():
+        kept = path.with_name(f"report_earlier_data_{number}.md")
+        number += 1
+    path.rename(kept)
+    return kept
 
 
 def write_report(session: Session, outcome: dict[str, Any] | None = None) -> str:

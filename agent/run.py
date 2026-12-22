@@ -2,6 +2,10 @@
 
     python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
 
+Settings not given on the command line come from ``settings.toml`` in the
+current directory, if there is one, and otherwise from the built-in defaults.
+The API key comes from the environment or from ``.env`` (see agent/settings.py).
+
 Starts one unattended research session. When it ends, whether it finished or
 ran out of budget, the harness scores the shortlist on validation, has the
 auditor review it, and writes the report. A session that failed gets its
@@ -11,6 +15,7 @@ report but no look at validation and no audit.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,23 +39,30 @@ from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
 from .config import (
     ALLOWED_TOOLS,
-    DEFAULT_AUDIT_BUDGET_USD,
-    DEFAULT_AUDIT_MODEL,
-    DEFAULT_MODEL,
-    DEFAULT_SHORTLIST,
+    DEFAULT_UNIVERSE,
     FILE_TOOLS,
     MAX_HORIZON,
     MCP_SERVER,
     NEVER_TOOLS,
     RANK_METRICS,
+    UNIVERSE_CHOICES,
     AgentConfig,
 )
 from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
 from .prompts import kickoff_prompt, system_prompt
-from .report import write_report
-from .research_log import latest_baseline, on_data
+from .report import runs_on_other_data_only, set_aside_report, write_report
+from .research_log import ResearchLog, latest_baseline, on_data
 from .session import Session
+from .settings import (
+    DEFAULT_SETTINGS_FILE,
+    SettingsError,
+    describe_api_key,
+    env_file,
+    find_settings,
+    load_api_key,
+    load_settings,
+)
 from .shortlist import score_shortlist
 from .tools import build_server
 from .training import ensure_baseline
@@ -163,6 +175,9 @@ async def run_session(
         model=session.config.model,
         max_runs=budget.max_runs,
         budget_usd=budget.max_usd,
+        # Which data the session ran on, so that a later command on this
+        # workspace that does not say can pick up the same.
+        data=data_settings(session.config),
     )
     try:
         async with ClaudeSDKClient(options=options, transport=transport) as client:
@@ -271,8 +286,18 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     session = Session.create(config)
     session.prices()  # fail here, with a clear message, if there is no price cache
     console.say(f"[harness] data: {session.backend.name}")
+    console.say(f"[harness] universe: {config.universe}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] workspace: {config.workdir}")
+    stranded = runs_on_other_data_only(session)
+    if stranded:
+        kept = set_aside_report(session)
+        console.say(
+            f"[harness] the {stranded} earlier run(s) in this workspace were made on other data "
+            "(a new download of the prices, an earlier version of the code, or other data "
+            "settings). They stay in the log but are not ranked or reused."
+            + (f" Their report is kept as {kept.name}." if kept else "")
+        )
 
     outcome: dict[str, Any] = {}
     try:
@@ -317,64 +342,175 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     return session, outcome
 
 
+def data_settings(config: AgentConfig) -> dict[str, Any]:
+    """The settings that decide which prices a session works on."""
+    return {
+        "universe": config.universe,
+        "tickers": config.tickers,
+        "start": config.start,
+        "demo": config.demo,
+    }
+
+
+def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
+    """The data settings of the last session started in this workspace, or {}."""
+    for event in reversed(log.events()):
+        if event["kind"] == "session" and event.get("event") == "start":
+            data = event.get("data")
+            return data if isinstance(data, dict) else {}
+    return {}
+
+
+def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) -> list[str]:
+    """Point a command that only reads a workspace at the data its last session used.
+
+    ``--report-only``, ``--score-shortlist`` and ``--audit-shortlist`` work on
+    the runs already in the log, and runs are only ever matched with the data
+    they were made on. Run with other data settings than the session had, the
+    command would match none of them and write an empty report over the real
+    one. So each data setting that was not given on the command line is taken
+    from the log. Returns what was taken over, for the console.
+    """
+    recorded = recorded_data_settings(ResearchLog(config.log_path))
+    if not recorded:
+        return []  # a log from before sessions recorded this, or no session yet
+    taken: list[str] = []
+    universe = recorded.get("universe")
+    if args.universe is None and universe in UNIVERSE_CHOICES:
+        if universe != config.universe:
+            taken.append(f"universe {universe}")
+        config.universe = universe
+    # Tickers and start belong to the recorded universe. With another one
+    # asked for, they would be the wrong kind of ticker.
+    if config.universe == universe:
+        # "All tickers" and "all history" are recorded as None and are taken
+        # over as such: a narrower setting in the settings file, added since,
+        # must not stand in for what the session ran on.
+        tickers = recorded.get("tickers")
+        if not args.tickers and (tickers is None or isinstance(tickers, list)):
+            tickers = [str(ticker) for ticker in tickers] if tickers else None
+            if tickers != config.tickers:
+                taken.append(f"{len(tickers)} tickers" if tickers else "all tickers")
+            config.tickers = tickers
+        start = recorded.get("start")
+        if args.start is None and (start is None or isinstance(start, str)):
+            start = start or None
+            if start != config.start:
+                taken.append(f"start {start}" if start else "all history")
+            config.start = start
+    if not args.demo and recorded.get("demo") is True:
+        config.demo = True
+        taken.append("demo prices")
+    return taken
+
+
+# What each flag sets in AgentConfig. A flag that was not given is None, so
+# the settings file, and after it the built-in default, decides.
+FLAG_FIELDS = {
+    "goal": "goal",
+    "workdir": "workdir",
+    "model": "model",
+    "budget": "budget_usd",
+    "max_runs": "max_runs",
+    "max_turns": "max_turns",
+    "horizon": "horizon",
+    "rank_by": "rank_by",
+    "shortlist": "shortlist",
+    "train_timeout": "train_timeout_s",
+    "universe": "universe",
+    "start": "start",
+    "baseline": "baseline",
+    "audit": "audit",
+    "audit_model": "audit_model",
+    "audit_budget": "audit_budget_usd",
+}
+
+_DEFAULTS = {f.name: f.default for f in dataclasses.fields(AgentConfig)}
+
+
+def _default(field: str) -> str:
+    """How a help text states a built-in default."""
+    value = _DEFAULTS[field]
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m agent.run",
         description="Run an unattended LLM research session and write a report.",
+        epilog=f"Settings not given here are read from {DEFAULT_SETTINGS_FILE} in the current "
+        "directory, when there is one. The defaults named above are the built-in ones, used "
+        "when neither says.",
     )
     parser.add_argument("--goal", help="What the agent should try to achieve, in plain words.")
     parser.add_argument(
+        "--settings",
+        type=Path,
+        help=f"Settings file to use (default: {DEFAULT_SETTINGS_FILE} in the current directory, "
+        "if it exists). A flag given here wins over the file.",
+    )
+    parser.add_argument(
         "--budget",
         type=float,
-        default=2.0,
-        help="Hard cap on model spend in US dollars (default 2).",
+        help=f"Hard cap on model spend in US dollars (default {_default('budget_usd')}).",
     )
     parser.add_argument(
-        "--max-runs", type=int, default=20, help="Hard cap on training runs (default 20)."
+        "--max-runs",
+        type=int,
+        help=f"Hard cap on training runs (default {_default('max_runs')}).",
     )
     parser.add_argument(
-        "--model",
-        default=DEFAULT_MODEL,
-        help=f"Claude model for the researcher (default {DEFAULT_MODEL}).",
+        "--model", help=f"Claude model for the researcher (default {_default('model')})."
     )
     parser.add_argument(
         "--workdir",
         type=Path,
-        default=Path("agent_workspace"),
-        help="Where the sandbox, research log and report live.",
+        help=f"Where the sandbox, research log and report live (default {_default('workdir')}).",
     )
     parser.add_argument(
         "--rank-by",
         choices=RANK_METRICS,
-        default="sharpe",
-        help="Metric used to rank configurations on dev and to choose the shortlist.",
+        help="Metric used to rank configurations on dev and to choose the shortlist "
+        f"(default {_default('rank_by')}).",
     )
     parser.add_argument(
         "--shortlist",
         type=int,
-        default=DEFAULT_SHORTLIST,
         help="How many configurations, the best on dev, are scored on validation when the "
-        f"session ends (default {DEFAULT_SHORTLIST}; 0 scores none).",
+        f"session ends (default {_default('shortlist')}; 0 scores none).",
     )
     parser.add_argument(
         "--horizon",
         type=int,
-        default=MAX_HORIZON,
-        help=f"Default label horizon in trading days, 1 to {MAX_HORIZON}.",
+        help=f"Default label horizon in trading days, 1 to {MAX_HORIZON} "
+        f"(default {_default('horizon')}).",
     )
     parser.add_argument(
-        "--max-turns", type=int, default=200, help="Safety cap on agent turns (default 200)."
+        "--max-turns",
+        type=int,
+        help=f"Safety cap on agent turns (default {_default('max_turns')}).",
     )
     parser.add_argument(
         "--train-timeout",
         type=int,
-        default=300,
-        help="Seconds allowed per training run (default 300).",
+        help=f"Seconds allowed per training run (default {_default('train_timeout_s')}).",
     )
-    parser.add_argument("--tickers", help="Comma-separated tickers. Default: all the loader has.")
+    parser.add_argument(
+        "--universe",
+        choices=UNIVERSE_CHOICES,
+        help="What is ranked: individual stocks, or the ETFs. One session ranks one kind; "
+        f"stocks and ETFs are never ranked against each other (default {DEFAULT_UNIVERSE}).",
+    )
+    parser.add_argument(
+        "--tickers",
+        help="Comma-separated tickers, all from the chosen universe. "
+        "Default: every ticker of that universe in the price cache.",
+    )
     parser.add_argument("--start", help="First date to load, YYYY-MM-DD. Default: all history.")
     parser.add_argument(
-        "--no-baseline", action="store_true", help="Skip training the 12-1 momentum baseline first."
+        "--baseline",
+        action=argparse.BooleanOptionalAction,
+        help="Train the 12-1 momentum baseline first (default: yes). --no-baseline skips it.",
     )
     parser.add_argument(
         "--demo",
@@ -394,21 +530,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "without running the agent. For after a session that was cut short.",
     )
     parser.add_argument(
-        "--no-audit",
-        action="store_true",
-        help="Skip the independent audit of the shortlist when the session ends.",
+        "--audit",
+        action=argparse.BooleanOptionalAction,
+        help="Have the auditor review the shortlist when the session ends (default: yes). "
+        "--no-audit skips it.",
     )
     parser.add_argument(
         "--audit-model",
-        default=DEFAULT_AUDIT_MODEL,
-        help=f"Claude model for the auditor (default {DEFAULT_AUDIT_MODEL}).",
+        help=f"Claude model for the auditor (default {_default('audit_model')}).",
     )
     parser.add_argument(
         "--audit-budget",
         type=float,
-        default=DEFAULT_AUDIT_BUDGET_USD,
         help="Hard cap on the auditor's spend in US dollars, on top of --budget "
-        f"(default {DEFAULT_AUDIT_BUDGET_USD:g}).",
+        f"(default {_default('audit_budget_usd')}).",
     )
     parser.add_argument(
         "--audit-shortlist",
@@ -419,47 +554,74 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--quiet", action="store_true", help="Print nothing but errors.")
     args = parser.parse_args(argv)
+
+    args.settings_file = find_settings(args.settings)
+    try:
+        args.file_settings = load_settings(args.settings_file) if args.settings_file else {}
+    except SettingsError as exc:
+        parser.error(str(exc))
+
     offline = args.report_only or args.score_shortlist or args.audit_shortlist
-    if not args.goal and not offline:
+    if not args.goal and not args.file_settings.get("goal") and not offline:
         parser.error(
-            "--goal is required (unless --report-only, --score-shortlist or --audit-shortlist)"
+            "--goal is required (unless --report-only, --score-shortlist or --audit-shortlist). "
+            "It can also be set as goal in the settings file."
         )
-    if args.no_audit and args.audit_shortlist:
+    if args.audit is False and args.audit_shortlist:
         parser.error("--no-audit and --audit-shortlist contradict each other")
     return args
+
+
+def config_from(args: argparse.Namespace) -> AgentConfig:
+    """Built-in defaults, then the settings file, then the flags that were given."""
+    values: dict[str, Any] = dict(args.file_settings)
+    for flag, field in FLAG_FIELDS.items():
+        given = getattr(args, flag)
+        if given is not None:
+            values[field] = given
+    if args.tickers:
+        values["tickers"] = [t.strip() for t in args.tickers.split(",") if t.strip()]
+    values.setdefault("goal", "(report only)")
+    if args.audit_shortlist:
+        values["audit"] = True  # asked for by name, whatever the file says
+    return AgentConfig(**values, demo=args.demo, quiet=args.quiet)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        config = AgentConfig(
-            goal=args.goal or "(report only)",
-            workdir=args.workdir,
-            model=args.model,
-            budget_usd=args.budget,
-            max_runs=args.max_runs,
-            max_turns=args.max_turns,
-            horizon=args.horizon,
-            rank_by=args.rank_by,
-            shortlist=args.shortlist,
-            train_timeout_s=args.train_timeout,
-            tickers=[t.strip() for t in args.tickers.split(",") if t.strip()]
-            if args.tickers
-            else None,
-            start=args.start,
-            baseline=not args.no_baseline,
-            demo=args.demo,
-            quiet=args.quiet,
-            audit=not args.no_audit,
-            audit_model=args.audit_model,
-            audit_budget_usd=args.audit_budget,
-        )
+        config = config_from(args)
+        console = Console(config.quiet)
+        if args.settings_file:
+            console.say(f"[harness] settings: {args.settings_file.resolve()}")
+        # The key goes into this process's environment only. Strategy code runs
+        # with an environment of its own and is kept from reading the file.
+        key_source, key_file = load_api_key()
+        config.protected_dirs.extend(path for path in (env_file(),) if path is not None)
+        if args.audit_shortlist or not (args.report_only or args.score_shortlist):
+            console.say(f"[harness] {describe_api_key(key_source, key_file)}")
         if args.report_only or args.score_shortlist or args.audit_shortlist:
+            taken = use_recorded_data_settings(config, args)
+            if taken:
+                console.say(
+                    f"[harness] data settings of this workspace's last session: {', '.join(taken)}"
+                )
             session = Session.create(config)
+            stranded = runs_on_other_data_only(session)
+            if stranded:
+                raise ValueError(
+                    f"none of the {stranded} run(s) in {config.workdir} were made on the data "
+                    "this command selects, so there is nothing to report or score and the "
+                    "existing report was left as it is. Either the prices were downloaded "
+                    "again since, or the runs were made by an earlier version of the code, or "
+                    "the session used another --universe, --tickers, --start or --demo: in "
+                    "that last case, give the same flags. Results on other data cannot be "
+                    "compared, so a new session is the way forward; it keeps the old report "
+                    "as report_earlier_data.md."
+                )
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"
             }
-            console = Console(config.quiet)
             try:
                 if args.score_shortlist:
                     _score_shortlist(session, outcome, console)

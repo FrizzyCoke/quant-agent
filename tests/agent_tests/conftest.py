@@ -44,6 +44,21 @@ def _isolated_data_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(UNSEAL_ENV_VAR, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_local_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the settings.toml and .env of whoever runs the tests out of them.
+
+    The command line looks for both in the current directory. A test that
+    wants one names its own file.
+    """
+    if MISSING:
+        return
+    import agent.settings
+
+    monkeypatch.setattr(agent.settings, "DEFAULT_SETTINGS_FILE", tmp_path / "no-settings.toml")
+    monkeypatch.setattr(agent.settings, "DEFAULT_ENV_FILE", tmp_path / "no-env")
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> AgentConfig:
     return make_config(tmp_path)
