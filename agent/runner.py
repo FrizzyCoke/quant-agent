@@ -20,11 +20,19 @@ of train up to a purge gap before the period, and that model makes the scores
 of that period only. The features are built once; only the fitting is
 repeated.
 
+There is a third kind of job, ``live``, which is no part of a training run:
+it makes the scores of the latest days for a run that is followed day by day
+(``agent/predict.py``). It is the same code with one period, and it is the
+only job whose prices reach into the test period. It checks no outcome and
+reports no figure of how the fit did: only the scores, and how many rows
+they were fitted on.
+
 What this process enforces:
 
-* It is handed prices that stop at the end of validation, and in the dev
-  phase drops everything after dev before any strategy code runs. Test-period
-  data is never in its memory.
+* In a training run it is handed prices that stop at the end of validation,
+  and in the dev phase drops everything after dev before any strategy code
+  runs. Test-period data is never in its memory. (Only a ``live`` job, which
+  no research session can start, is handed later prices.)
 * Strategy code never sees a real ticker. Tickers are relabelled with opaque
   ids before ``build_features`` runs and put back when the scores are stored,
   so code cannot favour names its author remembers doing well.
