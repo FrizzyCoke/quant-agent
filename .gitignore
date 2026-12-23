@@ -12,6 +12,9 @@ dist/
 data/cache/
 # Files downloaded from Sharadar (`python -m data.sharadar`). Licensed data: never commit it.
 data/raw/
+# The latest prices daily predictions are made from (`python -m agent.predict --update`).
+# The same licensed data, downloaded again: never commit it.
+data/live/
 
 # API key for the research agent (copy .env.example to .env). Never commit it.
 .env

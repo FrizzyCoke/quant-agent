@@ -119,8 +119,9 @@ FORMAT_VERSION = 1
 
 # The day's data counts as incomplete when it has fewer than this share of the
 # tradable stocks of the day before: a download that caught the vendor halfway
-# through its update. Nothing is saved from such a day.
-MIN_SHARE_OF_YESTERDAY = 0.8
+# through its update. Nothing is saved from such a day. (A stock list changes
+# by a few names in a hundred at a month end, never by this much.)
+MIN_SHARE_OF_YESTERDAY = 0.95
 # The check made when a model is chosen (see ``self_check``): the least rank
 # correlation with the run's stored scores, and the least share of the stocks
 # that have a stored score for which there must be a new one.
@@ -237,7 +238,10 @@ def verify_record(pred_dir: Path) -> tuple[list[str], list[str]]:
         return problems, ["there is no record yet"]
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):
-        problems.append("the last line of the record is cut off")
+        problems.append(
+            "the last line of the record is cut off (if the computer stopped while it was "
+            "being written, delete that last, unfinished line and nothing else)"
+        )
     previous = ""
     seen: dict[str, int] = {}
     last_date = ""
@@ -1187,6 +1191,12 @@ def run(args: argparse.Namespace, now: datetime | None = None) -> int:
             # The working copy of the prices holds the sealed period. It goes,
             # with every score of a day other than the one that was saved.
             shutil.rmtree(work, ignore_errors=True)
+            if work.exists():
+                print(
+                    f"Could not delete {work} (a file in it is open elsewhere). It holds a "
+                    "copy of the latest prices: delete it yourself.",
+                    file=sys.stderr,
+                )
 
 
 def _predict(
@@ -1415,7 +1425,12 @@ def _predict(
     _say(
         f"LATE: the close of {trade_date.isoformat()} these predictions were for has passed "
         f"({_local(close)} on this computer's clock). The entry is marked late and does not "
-        "count as made beforehand. The prices are probably out of date: add --update."
+        "count as made beforehand. "
+        + (
+            "The made-up prices of a demo end in 2025: name a day with --as-of."
+            if data["demo"]
+            else "The prices are probably out of date: add --update."
+        )
     )
     return 1
 

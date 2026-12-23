@@ -1192,6 +1192,7 @@ ranking, and a comparison with a size-weighted index.
 | An ensemble fitted to the period it is scored on | A blend's members and weights are chosen by the harness before each dev period, from earlier periods only, and for validation from dev only. A recipe that is not ahead of the plain mean of its pool on the last dev period is replaced by the plain mean; a blend that is not ahead of its best member there cannot be shortlisted. Every blend counts as a try. |
 | A model of the agent's own that looks ahead | A custom model's `predict` is called one day at a time, with that day's rows, so no score can depend on a later day whatever the code does. Its `fit` sees only its fit window, with labels the harness built from inside it. It is handed arrays, never dates or tickers. What stays open: the length of the fit window tells a model which period it is being fitted for, and behaviour that switches on it is left to the auditor, whose brief names it. |
 | A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
+| Daily predictions opening the test period | `python -m agent.predict` reads prices after 2023 as inputs only, through a door that leaves the seal in place and logs every read. It never calls the referee and computes no return of any pick; the training process it starts reports no figure of how a fit did. Only the scores of the latest day are kept, and its working copy of the prices is deleted when it ends, so no ranking of a past test-period day exists to be scored. No research session can start it or read what it writes: the researcher has no tool for it, and strategy code is refused the `predictions/` folder. See "Daily predictions". |
 
 Three honest limits:
 
@@ -1515,6 +1516,189 @@ referee changes. It takes the universe, tickers, start, label horizon and
 training timeout from `settings.toml`, like a research session, and
 `--universe`, `--tickers` and `--start` override them.
 
+## Daily predictions: a record made before the fact
+
+```bash
+# Once: choose the run to follow. --update downloads today's prices first.
+python -m agent.predict --workdir runs/real1 --run r012 --update
+# Every trading day after that:
+python -m agent.predict --workdir runs/real1 --update
+# What is followed and how far the record goes; and whether it is as it was written.
+python -m agent.predict --workdir runs/real1 --status
+python -m agent.predict --workdir runs/real1 --verify
+# On made-up prices (a workspace started with --demo), pretending it is some day:
+python -m agent.predict --workdir runs/demo1 --run r002 --as-of 2025-06-02
+```
+
+In PowerShell the same commands work with `runs\real1`.
+
+Every figure in a report is a backtest: a score on days that had already
+happened when the model was chosen. However carefully dev, validation and
+the count of tries are kept, the model, the researcher and you were all
+picked or built by people who know roughly how those years went. The one
+test nobody can have seen is the days that have not happened yet. This
+command starts that test. Each day it writes down what the run you chose
+would hold next, **before** the close at which it would be traded, in a
+record that is only ever added to. After some months the record is a set of
+predictions with no way for hindsight to have got in, and scoring it is a
+test in the strict sense: the held-out set is the future.
+
+It only writes predictions down. It buys and sells nothing, connects to no
+broker, and does not score the record. Scoring it is the next step (trading
+with pretend money) and is not built yet.
+
+### What it writes
+
+In `<workdir>/predictions/`:
+
+| File | What it is |
+|---|---|
+| `latest.md` | Today's page for you: the day the scores are from, the close they are for, whether they were saved in time, what to buy and sell against the book of the day before, and the book. |
+| `picks/2026-12-22.csv` | One file per day, named by the last close the scores use. A row per stock: `ticker, score, rank, weight, previous_weight, action`. All scored stocks are there, not only the ones held. |
+| `record.jsonl` | One line per day, and one each time a run is chosen. Each line names the picks file and carries its fingerprint (SHA-256) and the fingerprint of the line before. |
+| `following.json`, `model/` | The run that is followed: its code, settings, trade rules and the data settings of its session, copied when you chose it. The daily command reads these, not the workspace, so later research cannot change what is followed. |
+
+The command prints the same summary, and exits with 0 (saved in time, or the
+day was already saved), 1 (saved, but late) or 2 (nothing saved, with the
+reason).
+
+### Timing
+
+Scores dated day *t* use prices up to the close of *t*. The referee trades
+them at the close of *t+1*, and this command keeps to that: it works out the
+next day the exchanges are open and the hour they close (16:00 New York
+time, 13:00 on the three short days), and marks the entry `on_time` only if
+it was on disk before that close. So there are two good moments to run it:
+in the evening once Sharadar has the day's prices, or the next morning. Run
+after the close it was meant for, the entry is still saved, marked late, and
+left out of later books.
+
+A day has one entry, the first. A day you miss is a day on which the book of
+the day before is kept. Whoever scores the record later has to read it the
+same way: a late or missing day means "no new instructions", not "sold
+everything".
+
+The clock is your computer's, and the calendar is the exchanges' regular
+one (`agent/market_days.py`); a day they close out of turn is not known to
+it, which can only make an entry look due earlier than it was.
+
+### Which model makes the scores
+
+The run's recipe, fitted the way it was tested. In dev and validation a
+model is fitted again every two years on everything before its period, less
+a gap of 35 days, and scores that period only. The same rule is carried on:
+periods start on 1 January 2024, 2026, 2028 and so on
+(`referee.splits.live_period`). In December 2026 the scores come from the
+recipe fitted on 2008 up to 26 November 2025.
+
+Two other choices were possible, and both would follow something else than
+what was tested. Keeping the last validation model (fitted up to November
+2021) would leave it five years stale. Fitting up to yesterday every day
+would be a refit schedule no backtest of this project has measured. So the
+weights change every second January and on no other day.
+
+The fit is repeated every day from the code and the prices (no fitted model
+is stored), so each run costs one training run's fit: minutes for a ridge
+or trees on 1,500 stocks, more for a neural net.
+
+- A **blend** fits each member and combines them with the members and
+  weights the harness chose for the time after dev.
+- A run made by the **`trade_rules`** tool uses the scores of the run it is
+  based on and its own rules.
+- The **book** is built by the referee's own rule code from the scores
+  written down so far, because a held stock is kept until it leaves the keep
+  zone and so yesterday's book matters. No prices go into it: weights are
+  not let drift with what the stocks did. For rules that look at the ranking
+  every day (the standard ones) that is exactly the referee's book; with
+  `rebalance_every` above 1 or a `band` it is the book as last set.
+
+When you choose a run, the command first checks itself: it makes the scores
+of the last day of validation by the same path and compares them with the
+scores the run stored when it was trained (rank correlation of at least
+0.98 over at least 90% of the stocks). Scores against scores, so it is no
+look at validation results. On the prices the run was trained on they are
+identical. On a later download, dividends paid since have rescaled the
+adjusted history a little, so a small difference is normal; a miss means the
+predictions would come from other data or another stock list than the test
+did, and nothing is followed. `--no-check` skips it.
+
+### The sealed test period
+
+Prices from 2024 on are the test period, which research code cannot read.
+Tomorrow's prediction needs them as **inputs**: last week's prices for
+today's features, and from 2026 on also as training data for the scheduled
+fit. It never needs them as **outcomes**. The command is built on that
+difference:
+
+- It reads them through a door of its own
+  (`data.store.read_sealed_inputs`), which leaves the seal in place and
+  writes every read to the cache's `test_access_log.jsonl`. `load_prices`
+  and the referee refuse test dates exactly as before, and the command will
+  not start with `QUANT_UNSEAL_TEST` set.
+- It never scores anything. The referee is not called. No return of a pick
+  is computed, for today or for an earlier day. The training process
+  reports how many rows it fitted on and nothing about how well.
+- It keeps the scores of the latest day only. Scores of earlier days that a
+  fit makes in passing (a smoothing needs them) are deleted with the rest of
+  the working files when the command ends, and so is its copy of the prices.
+  There is never a stored ranking of a day that has already happened, so
+  there is nothing to backtest on 2024 to today by accident.
+
+In deep-learning terms: the test set's inputs are used for inference and,
+on the fixed schedule, for training; its labels are never compared with a
+prediction. What you give up is small and worth knowing. Once a model has
+been fitted on 2024 and 2025 (from 2026 on), a later one-off exam of *that
+fitted model* on 2024 and 2025 would be in-sample. The exam of the *recipe*
+on the test period, walked forward the same way, stays as clean as it was.
+And the record you are building is a better exam than either.
+
+### Where the prices come from
+
+A new download changes the adjusted history (every dividend rescales the
+past), which gives the price cache a new identity and sets every run of a
+workspace apart from runs made on the old one. So the daily prices are kept
+away from the research cache:
+
+- `--update` downloads the Sharadar tables into `data/live/raw` and builds
+  `data/live/cache` with the stock list settings of the research cache (and
+  the financials and events, if the run reads them). `data/cache` is not
+  touched. It fetches the whole price table again each time, as the first
+  download did.
+- `--live-dir` names another folder; `--data-dir` names a price cache you
+  built yourself.
+- A workspace started with `--demo` uses the made-up prices and needs none
+  of this. They end in 2025, so `--as-of` says which day to pretend it is.
+
+### The record, and what it proves
+
+`--verify` reads the record from the first line: each line must carry the
+fingerprint of the one before, and each picks file must have the content its
+line names. A changed score, a removed day, a line put in or a file replaced
+all show. The daily command runs the same check and adds nothing to a record
+that fails it.
+
+That guards against accidents and against fooling yourself. It is not proof
+for anyone else: whoever can write the folder can write all of it again.
+`--status` prints the fingerprint of the last line; mailing that to yourself
+now and then pins the record up to that day.
+
+To follow another run, name it with `--run` and add `--switch`. The record
+keeps everything saved so far, notes the change, and the new model starts
+from an empty book.
+
+### Limits
+
+- One run is followed per workspace.
+- A run that reads the announcement scores cannot be followed yet: new
+  announcements would have to be downloaded and scored every day.
+- The command warns and saves nothing when the last day in the prices has
+  fewer than 95% of the tradable stocks of the day before (a download that
+  caught the vendor mid-update), and when the prices end before the record
+  does.
+- Not run so far: a real Sharadar download through `--update`, Windows, and
+  real prices. The tests cover the made-up prices, including a workspace on
+  a price cache on disk.
+
 ## Tests
 
 ```bash
@@ -1754,7 +1938,7 @@ not take it out of the library: the tries were made either way.
 | `examples/` | Example strategy files with a model of their own (`two_models.py`, `torch_net.py`), copied into every session's sandbox. |
 | `hooks.py` | Guard policy: the `PreToolUse` and `Stop` hooks. |
 | `training.py` | Validates a request, snapshots the code, launches the runner for each phase, records the run. |
-| `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead and price-level checks, then for each period labels, fit and predict. |
+| `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead and price-level checks, then for each period labels, fit and predict. A third kind of job, `live`, makes the latest scores for `predict.py` and checks no outcome. |
 | `strategy_check.py` | Static check of strategy code: imports (PyTorch among them, without its routes to files and compilers), file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
 | `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
@@ -1772,6 +1956,8 @@ not take it out of the library: the tries were made either way.
 | `budget.py` | Run and dollar caps, cost from token usage. |
 | `research_log.py` | Append-only log, ranking on dev, the summary the agent reads (dev results only). |
 | `report.py` | The markdown report. |
+| `predict.py` | `python -m agent.predict`: saves what a run you follow would hold next, before the close it is for, in a record that is only added to. Reads the latest prices as inputs; scores nothing. |
+| `market_days.py` | The exchanges' regular calendar: trading days and closing times, for saying whether a prediction was saved in time. |
 | `sanity.py` | `python -m agent.sanity`: runs the pipeline on a shuffled and a planted copy of the prices, where the right answer is known. Dev only; writes nothing to the real research. |
 | `dashboard.py`, `dashboard_page.html` | `python -m agent.dashboard`: reads workspaces and writes one self-contained page of charts for the human. Scores nothing. |
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |

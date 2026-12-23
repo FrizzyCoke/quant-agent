@@ -23,7 +23,7 @@ error is always on that side.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -104,4 +104,4 @@ def close_utc(day) -> datetime:
     if not is_trading_day(day):
         raise ValueError(f"{day} is not a trading day")
     local = datetime.combine(day, EARLY_CLOSE if closes_early(day) else CLOSE, EXCHANGE_ZONE)
-    return local.astimezone(ZoneInfo("UTC"))
+    return local.astimezone(timezone.utc)
