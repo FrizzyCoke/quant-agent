@@ -347,6 +347,13 @@ def main() -> None:
                 "validation_rules": (record.validation or {}).get("rules"),
                 "error": record.error,
                 "audit": record.audit,
+                # The guards against look-ahead, as the training processes recorded them.
+                "lookahead_check": record.train.get("lookahead_check"),
+                "isolation": record.train.get("isolation"),
+                "validation_fit": {
+                    key: (record.train.get("validation_fit") or {}).get(key)
+                    for key in ("ok", "lookahead_check", "isolation")
+                },
             }
             for run_id, record in runs.items()
         },

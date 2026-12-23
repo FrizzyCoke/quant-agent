@@ -82,6 +82,77 @@ def test_dangerous_constructs_are_rejected(snippet):
         check_source(snippet + "\n" + BODY)
 
 
+# Ways from a strategy file to the harness's own variables, or to text run as
+# code, that the check let through until they were tried (see also
+# test_agent_guards.py, where the first is run for real).
+WALKS_THE_STACK = """
+def build_features(prices):
+    def walk():
+        yield me.gi_frame.f_back
+    me = walk()
+    frame = next(me)
+    found = {}
+    while frame is not None:
+        found.update(frame.f_locals)
+        frame = frame.f_back
+    return prices[["close"]] * len(found["real_ticker"])
+"""
+
+
+@pytest.mark.parametrize(
+    ("snippet", "refused"),
+    [
+        (WALKS_THE_STACK, ".gi_frame"),
+        (WALKS_THE_STACK, ".f_back"),
+        (WALKS_THE_STACK, ".f_locals"),
+        ("async def later():\n    pass\nx = later().cr_frame", ".cr_frame"),
+        ("x = (i for i in [1]).gi_code", ".gi_code"),
+        ("def f(frame):\n    return frame.f_globals, frame.f_builtins", ".f_globals"),
+        ("def f(trace):\n    return trace.tb_next.tb_frame", ".tb_frame"),
+        # A template names its attributes in text, dunders included.
+        ('x = "{0.__traceback__.tb_frame.f_locals}".format(ValueError())', ".format"),
+        ('x = ("{0." + "__" + "class" + "__}").format(1)', ".format"),
+        ('x = "{a.__class__}".format_map({"a": 1})', ".format_map"),
+        ("x = str.format", ".format"),
+        # An annotation written as text is evaluated, with the real builtins.
+        (
+            "import typing\nclass A:\n    x: \"__import__('os')\"\ny = typing.get_type_hints(A)",
+            ".get_type_hints",
+        ),
+        ("from typing import get_type_hints", "importing 'get_type_hints'"),
+        ("import typing\nx = typing.ForwardRef('1')", ".ForwardRef"),
+        ("import functools\nf = functools.singledispatch(len)", ".singledispatch"),
+        ("from functools import singledispatch", "importing 'singledispatch'"),
+    ],
+)
+def test_ways_up_the_call_stack_and_text_run_as_code_are_rejected(snippet, refused):
+    problems = find_problems(snippet + "\n" + BODY)
+    assert any(refused in problem for problem in problems), problems
+    with pytest.raises(StrategyError):
+        check_source(snippet + "\n" + BODY)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'name = f"mom_{21}_{252:03d}"',
+        'name = "mom_%d" % 21',
+        "text = format(0.5, '.2f')",
+        "def gen():\n    yield 1\nx = sum(gen())",
+        "from typing import Any, Optional\nx: Optional[Any] = None",
+        "import functools\nf = functools.partial(max, 0)\ng = functools.reduce(max, [1, 2])",
+        "import functools\n@functools.lru_cache\ndef f(n):\n    return n",
+    ],
+)
+def test_what_honest_code_uses_instead_still_passes(snippet):
+    assert find_problems(snippet + "\n" + BODY) == []
+
+
+def test_the_message_about_a_template_says_what_to_write_instead():
+    (problem,) = find_problems('x = "{}_{}".format(1, 2)\n' + BODY)
+    assert "line 1: use of '.format' is not allowed" in problem and "f-string" in problem
+
+
 def test_missing_build_features_is_rejected():
     assert any("build_features" in p for p in find_problems("x = 1\n"))
 

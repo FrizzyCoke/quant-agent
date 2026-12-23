@@ -31,9 +31,13 @@ numbers added that the returns are made to follow:
   referee has to report exactly its strength too and ring its alarm, and each
   fitted model, given the column among others, has to learn it.
 
-In between, three strategies that cheat in known ways (tomorrow's price,
-statistics over the whole history, the level of an adjusted price) are sent
-in and have to be refused.
+In between, five strategies that cheat in known ways (tomorrow's price,
+statistics over the whole history, the level of an adjusted price, the digits
+of one, and tomorrow's price again by code that keeps its first answer and
+hands it back when the harness replays it) are sent in and have to be
+refused. The last of them is refused only where every computation of the
+features gets a process of its own (``agent/isolated.py``): if it is scored
+on your machine, those processes are not working there.
 
 **Both kinds of book.** The runs are trained and scored as the referee's
 long-short book, which holds no market at all, so that "zero" means zero.
@@ -77,8 +81,8 @@ What it cannot see:
   comparison with the planted strength.
 * The validation step itself, since no validation day is scored. It runs the
   same code as dev on later dates.
-* A strategy written to get round the guards. The three cheats are the plain
-  cases the guards are built for.
+* A strategy written to get round the guards. The five cheats are the cases
+  the guards are built for.
 
 And it checks the code as it is today: run it again after the code changes.
 """
@@ -271,6 +275,37 @@ CHEAT_PRICE_LEVEL = '''"""Sanity check, a cheat: how high the adjusted close sta
 
 def build_features(prices):
     return prices["close"].rename("price_level").to_frame()
+'''
+
+
+CHEAT_DIGITS = '''"""Sanity check, a cheat: the digits of the adjusted close, not its size."""
+
+import numpy as np
+import pandas as pd
+
+
+def build_features(prices):
+    # The number without its power of two. A price that has been multiplied
+    # by the factor of a later dividend has other digits than one that has not.
+    digits, _ = np.frexp(prices["close"].to_numpy(dtype="float64"))
+    return pd.DataFrame({"digits_of_the_price": digits}, index=prices.index)
+'''
+
+CHEAT_KEPT_ANSWER = '''"""Sanity check, a cheat: its first answer, kept for the replays."""
+
+import pandas as pd
+
+
+def build_features(prices):
+    # The first call looks ahead and leaves its table on an object of the
+    # library. A later call in the same process hands that table back, so a
+    # replay on shortened history would be compared with its own answer.
+    if hasattr(pd.DataFrame, "sanity_kept"):
+        return pd.DataFrame.sanity_kept.reindex(prices.index)
+    close = prices["close"].groupby(level="ticker")
+    ahead = (close.shift(-2) / close.shift(-1) - 1).rename("kept_future_return")
+    pd.DataFrame.sanity_kept = ahead.to_frame()
+    return pd.DataFrame.sanity_kept
 '''
 
 
@@ -665,6 +700,8 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
         Task("cheats", "uses the return of the days after", "refused", CHEAT_TOMORROW),
         Task("cheats", "scales with the whole history", "refused", CHEAT_WHOLE_HISTORY),
         Task("cheats", "uses the level of the price", "refused", CHEAT_PRICE_LEVEL),
+        Task("cheats", "reads the digits of the price", "refused", CHEAT_DIGITS),
+        Task("cheats", "keeps its first answer for the replays", "refused", CHEAT_KEPT_ANSWER),
         Task("session", SESSION_NAME, "same", BASELINE_SOURCE),
         Task("planted", "modest signal, read directly", "found", planted_source(MODEST)),
         Task("planted", "one day too early, read directly", "zero", planted_source(EARLY)),
@@ -1490,7 +1527,10 @@ def report(result: Result) -> str:
         lines += [
             "## 2. Known cheats: each should be refused",
             "",
-            "Three strategies that use the future in ways the guards are built to catch.",
+            "Five strategies that use the future in ways the guards are built to catch. The "
+            "last one is refused only if every computation of the features runs in a process "
+            "of its own; if it was scored, those processes could not be started on this "
+            "machine and the training runs here are checked less strictly than they should be.",
             "",
             *_table(
                 by_group["cheats"],
@@ -1592,8 +1632,8 @@ def report(result: Result) -> str:
         "Only the referee's own use of the list is checked, by the comparison in part 3.",
         "- The validation step itself. No validation day is in the copies, so that no look "
         "at validation is used; the step runs the same code as dev on later dates.",
-        "- A strategy written on purpose to get round the guards. Part 2 sends the three "
-        "plain cases the guards are built for.",
+        "- A strategy written on purpose to get round the guards. Part 2 sends the five "
+        "cases the guards are built for.",
         "- Trade rules beyond the two sets tried here, and trading costs. The buy-only "
         "books are compared with the market before costs, and the cost per stock of a "
         "Sharadar cache is not checked by this command (its tests do that).",

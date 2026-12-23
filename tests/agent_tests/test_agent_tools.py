@@ -82,7 +82,7 @@ def test_full_research_round(tools, session):
     assert "Trained r002" in body and 'run_id="r002"' in body and "Look-ahead check: passed" in body
     assert "Price-level check: passed" in body
     assert "1/5 training runs used" in body
-    assert "features at 4 cut dates, finished scores at 2" in body
+    assert "features at 5 cut dates; 2 of them are days inside the scored periods" in body
     assert "validation_fit" not in body
     # No backtest result of any kind is in the training output.
     assert "sharpe" not in body.lower()

@@ -19,7 +19,7 @@ import pytest
 
 import referee.engine
 import referee.evaluate
-from agent import sanity
+from agent import sanity, training
 from agent.demo_data import make_demo_prices
 from agent.sanity import (
     EARLY,
@@ -323,11 +323,11 @@ def test_the_report_says_plainly_whether_it_passed():
 
 def test_the_models_can_be_left_out_and_the_rest_still_runs():
     every = sanity.tasks(sanity.MODEL_CHOICES)
-    assert len(every) == 16
-    assert [task.expect for task in every if task.group == "cheats"] == ["refused"] * 3
+    assert len(every) == 18
+    assert [task.expect for task in every if task.group == "cheats"] == ["refused"] * 5
     # Momentum without fitting and the tree that memorises run whatever is left out.
     without = sanity.tasks(())
-    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 10
+    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 12
     # One check trains nothing: it trades the scores of the momentum run by other rules.
     (wired,) = [task for task in every if task.expect == "same"]
     assert wired.name == SESSION_NAME and wired in without
@@ -351,9 +351,9 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     code = sanity.main(["--demo", "--workdir", str(workdir), *small])
     out = capsys.readouterr().out
     assert code == 0, out
-    assert "Sanity check PASSED: all 16 checks" in out
+    assert "Sanity check PASSED: all 18 checks" in out
     result = json.loads((workdir / sanity.RESULT_FILE).read_text())
-    assert result["passed"] is True and len(result["checks"]) == 16
+    assert result["passed"] is True and len(result["checks"]) == 18
     assert {check["verdict"] for check in result["checks"]} == {"pass"}
     by_name = {check["name"]: check for check in result["checks"]}
     # A model that memorises its rows scores them well and dev not at all.
@@ -385,7 +385,7 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     assert (workdir / "shuffled" / sanity.BUY_ONLY_WORKSPACE / "state").is_dir()
     assert not (workdir / "shuffled" / sanity.BUY_ONLY_WORKSPACE / "state" / "data").exists()
     report = (workdir / sanity.REPORT_FILE).read_text()
-    assert "PASSED: all 16 checks" in report
+    assert "PASSED: all 18 checks" in report
     assert "## 4. A buy-only session" in report
     assert "buy-only" in report and OTHER_RULES_NAME in report
     # The copies of the prices are gone; the code and the scores are kept.
@@ -728,12 +728,47 @@ runner.check_no_lookahead = lambda *a, **k: 0
 runner.check_price_level = lambda *a, **k: None
 """,
     )
-    checks = run_only(tmp_path, "days after", "whole history", "level of the price")
-    assert len(checks) == 3
+    checks = run_only(tmp_path, *EVERY_CHEAT)
+    assert len(checks) == 5
     for check in checks.values():
         assert check.verdict == "fail" and check.happened == "scored"
         assert "the guards let it through" in check.detail
     assert broken  # the training processes ran with the break
+
+
+EVERY_CHEAT = ("days after", "whole history", "level of the price", "digits", "first answer")
+KEPT_ANSWER = "keeps its first answer for the replays"
+
+
+def test_each_cheat_is_refused_by_the_guard_it_is_there_for(tmp_path):
+    base = make_config(tmp_path)
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=EVERY_CHEAT)
+    checks = {check.name: check for check in result.checks}
+    assert len(checks) == 5 and result.passed, [(c.name, c.detail) for c in result.checks]
+    assert {check.happened for check in checks.values()} == {"refused"}
+    said = {name: check.detail for name, check in checks.items()}
+    assert "Look-ahead detected" in said["uses the return of the days after"]
+    assert "Look-ahead detected" in said[KEPT_ANSWER]
+    # The digits of a price are refused by the second pass of the level
+    # check, which the first pass (powers of two) cannot be: it leaves them alone.
+    assert "not a power of two" in said["reads the digits of the price"]
+    assert "not a power of two" not in said["uses the level of the price"]
+
+
+def test_the_cheat_that_keeps_its_answer_is_scored_where_the_processes_are_off(
+    tmp_path, monkeypatch
+):
+    # What the sanity check says on a machine where the worker processes
+    # cannot be started: every other check is as before, this one fails.
+    monkeypatch.setenv(training.ISOLATION_ENV_VAR, "off")
+    base = make_config(tmp_path)
+    only = ("days after", "first answer")
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=only)
+    checks = {check.name: check for check in result.checks}
+    assert checks["uses the return of the days after"].verdict == "pass"
+    kept = checks[KEPT_ANSWER]
+    assert kept.verdict == "fail" and kept.happened == "scored"
+    assert not result.passed
 
 
 # --- the buy-only book, which a research session trades by default --------------------------

@@ -31,6 +31,8 @@ from .book import (
 )
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
+from .isolated import MODES as ISOLATION_MODES
+from .isolated import is_off
 from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
@@ -47,6 +49,11 @@ MAX_SMOOTH_HALFLIFE = 63.0
 UNFITTED_TARGET = "(not fitted)"
 UNFITTED_HORIZON = 0
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
+# How the training process starts the processes that compute the features
+# (``agent/isolated.py``): "fork", "spawn" or "off". Not set, the system
+# decides, which is what a run should use. The setting is for finding out
+# whether those processes are behind a problem, and "off" gives up a guard.
+ISOLATION_ENV_VAR = "QUANT_AGENT_ISOLATION"
 
 # The strategy subprocess gets a minimal environment: no API keys.
 _ENV_ALLOWLIST = (
@@ -200,6 +207,44 @@ def ticker_seed(session: Session, source: str) -> int:
     return int(digest[:15], 16)
 
 
+def isolation_setting() -> str | None:
+    """What ``QUANT_AGENT_ISOLATION`` asks for, or None when it is not set.
+
+    Read before a run is counted, so that a misspelt value costs nothing.
+    """
+    value = os.environ.get(ISOLATION_ENV_VAR, "").strip().lower()
+    if not value:
+        return None
+    if value not in ISOLATION_MODES:
+        raise RequestError(
+            f"the environment variable {ISOLATION_ENV_VAR} is {value!r}; it must be one of "
+            f"{', '.join(ISOLATION_MODES)}, or not set"
+        )
+    return value
+
+
+# How long to wait for the pipes of a training process that was killed.
+KILLED_WAIT_S = 10.0
+_WARNED_NOT_ISOLATED = False
+
+
+def _warn_if_not_isolated(note: Any) -> None:
+    """Tell the person, once, that a guard is not in force on this machine."""
+    global _WARNED_NOT_ISOLATED
+    if _WARNED_NOT_ISOLATED or not is_off(note):
+        return
+    _WARNED_NOT_ISOLATED = True
+    print(
+        "WARNING: the features of a strategy are being computed in one process instead of a "
+        f"process of its own for every computation ({note}). The look-ahead checks still run, "
+        "but code that keeps a result from one call to the next can get past them. Runs "
+        "trained this way are marked in the report and for the auditor. See 'A process for "
+        "every computation' in agent/README.md.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 # Training processes in flight, and which of them a stop has ended. A stop
 # comes from another thread than the one waiting for the process.
 _RUNNING: dict[int, subprocess.Popen] = {}
@@ -318,7 +363,12 @@ def _launch(
             _, stderr = process.communicate(json.dumps({"ticker_seed": seed}), timeout=timeout_s)
         except subprocess.TimeoutExpired:
             _end(process)
-            process.communicate()
+            try:
+                # Not for ever: whatever the process started may hold its
+                # pipes open for a while after it is gone.
+                process.communicate(timeout=KILLED_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
             return None, "", False
         except BaseException:
             _end(process)
@@ -375,6 +425,7 @@ _VALIDATION_FIT_KEYS = (
     "n_train_rows",
     "n_train_days",
     "lookahead_check",
+    "isolation",
     "n_pred_rows",
     "pred_days",
     "validation_days",
@@ -452,6 +503,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     else:
         strategy_file = request.strategy_file
     check_source(source)
+    isolation = isolation_setting()
     for package, how in missing_packages(source).items():
         raise RequestError(
             f"this strategy imports {package}, which is not installed on this machine "
@@ -534,6 +586,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "protected_dirs": [str(p) for p in session.protected_dirs()],
         "private_dirs": [str(p) for p in _private_dirs()],
     }
+    if isolation:
+        job["isolation"] = isolation
     seed = ticker_seed(session, source)
 
     if not request.baseline:
@@ -556,6 +610,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
     }
     train_info["duration_s"] = duration
+    _warn_if_not_isolated(train_info.get("isolation"))
     if ok:
         # Phase two: the same on validation, period by period, in a process
         # and a folder of its own. Whatever happens there is kept for

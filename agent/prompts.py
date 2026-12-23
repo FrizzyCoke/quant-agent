@@ -507,7 +507,9 @@ every strategy file. Group by them freely; never key anything on a particular id
 
 Rules the harness enforces on strategy code:
 - A feature dated t may use data up to and including the close of t, nothing later. The harness \
-re-runs your function on truncated history and rejects the run if any past value changes. Use \
+re-runs your function on history cut short at several days, some of them drawn at random inside \
+every period that is scored, and rejects the run if any past value changes. Every such call is \
+made in a process of its own, so nothing a call leaves behind is there for the next. Use \
 positive shifts and rolling or expanding windows per ticker \
 (`prices["close"].groupby(level="ticker")`); never statistics over the whole history. \
 Same-day cross-sectional operations (`.groupby(level="date")`, ranks, z-scores) are fine.
@@ -516,7 +518,10 @@ down all of a stock's earlier prices, and a split scales its earlier volume up. 
 close stands on day t, or how many shares traded, depends on what happened to the stock after t, \
 and using it is look-ahead that the truncation check cannot see. The harness re-runs your \
 function on prices restated as if each ticker's shares had been split later (its prices times a \
-constant, its volume divided by it) and rejects the run if any feature changes. Use returns and \
+constant, its volume divided by it) and rejects the run if the features change. The digits of a \
+price are part of its level: whether a price falls on whole cents, or a volume is a whole number \
+of shares, says whether a dividend or a split is still to come, so remainders, rounding and \
+decimals of a price or a volume are rejected the same way. Use returns and \
 ratios of a ticker's own prices or volumes (close / close.shift(n), high / low, volume over its \
 rolling mean). close * volume, the dollars traded, is not changed by a split and may be used as \
 a level, for liquidity or as a rough measure of size.
@@ -528,7 +533,7 @@ so is anything measured relative to each row.
     } and a few standard modules (math, random, copy, statistics, itertools, functools, \
 collections, dataclasses, typing, warnings). No file, network or system access; no open, eval, \
 exec, getattr. A name that begins with an underscore can be used on self only (self._net), not \
-on a library or another object.
+on a library or another object. No "...".format(...): write an f-string.
 - Keep it deterministic and reasonably fast (there is a {cfg.train_timeout_s}-second limit per \
 run, and a run fits the model {len(dev_periods)} time(s) for dev, on a longer window each time).
 

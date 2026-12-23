@@ -25,6 +25,7 @@ from .audit import (
 from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
 from .column_groups import SPECS
+from .isolated import is_off
 from .keepgoing import report_lines as search_lines
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
@@ -744,6 +745,9 @@ def _trust_section(
     earlier = _earlier_looks([r for r in left_out or [] if r.run_id not in on_file])
     if earlier:
         lines.append(earlier)
+    not_isolated = _not_isolated_line(order)
+    if not_isolated:
+        lines.append(not_isolated)
     lines += [
         "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
         "and was not allowed to name a date, which stops the obvious ways of using that. It "
@@ -760,6 +764,37 @@ def _trust_section(
         "",
     ]
     return lines
+
+
+def _not_isolated_line(records: list[RunRecord]) -> str | None:
+    """A caveat for runs whose features were all computed in one process, if there are any."""
+    marked = [
+        record.run_id
+        for record in records
+        if is_off(record.train.get("isolation"))
+        or is_off((record.train.get("validation_fit") or {}).get("isolation"))
+    ]
+    if not marked:
+        return None
+    first = next(
+        note
+        for record in records
+        for note in (
+            record.train.get("isolation"),
+            (record.train.get("validation_fit") or {}).get("isolation"),
+        )
+        if is_off(note)
+    )
+    shown = ", ".join(marked[:12]) + (f" and {len(marked) - 12} more" if len(marked) > 12 else "")
+    return (
+        f"- A guard was not in force for {len(marked)} of the runs above ({shown}): their "
+        "features were computed in one process, not in a process of its own for every "
+        f"computation ({first}). The look-ahead checks ran, but in one process code that keeps "
+        "a result from one call to the next can pass them. The auditor was told for each run "
+        "it read. If that was not meant, see 'A process for every computation' in "
+        "agent/README.md, and run `python -m agent.sanity`, whose last cheat shows whether "
+        "the processes work on this machine."
+    )
 
 
 def _dev_periods_line(session: Session) -> str:

@@ -714,6 +714,27 @@ for the ridge at 500 and 472 s and 8.6 GB at 1,500, slower and lighter. A
 machine with 16 GB that is also running other things is at its limit with the
 default list; build the cache with `--size 1000` or `--size 500` there.
 
+Since the guards against look-ahead were strengthened, a run computes its
+features more often (at seven cut days instead of four on a history with four
+dev periods, and on restated prices twice instead of once) and each time in a
+worker process of its own (see "A process for every computation"). Measured
+here on made-up caches, a ridge on the same 11 features built per ticker,
+both phases together, memory as the peak of the whole family of processes:
+
+| Rows in the cache | Before | Workers forked (Linux) | Workers started afresh (the way Windows and macOS do it) |
+|---|---|---|---|
+| 5.1 million | 91 s, 4.4 GB | 110 s, 4.9 GB | 116 s, 4.2 GB |
+| 11.0 million | 245 s, 9.8 GB | 268 s, 9.5 GB | 274 s, 8.5 GB |
+
+So a tenth to a quarter more time and no more memory: the training process no
+longer builds the features itself, and only one worker computes at a time.
+The second and third columns were measured on Linux; on Windows starting a
+Python process and loading the libraries is slower than there, and no run has
+been timed on it. A strategy file that imports PyTorch makes every freshly
+started worker load PyTorch, about four seconds each, most of it while the
+worker before it is still computing; on the small demo panel, where a
+computation takes less than that, such a run took 20 seconds against 8.
+
 `--train-timeout` is a limit for each phase, and its default is 1,800 seconds
 (it was 900) so that a neural net on the default list fits inside it: its dev
 phase took 902 seconds and its validation phase about 1,000 here. On a slower
@@ -1167,15 +1188,16 @@ ranking, and a comparison with a size-weighted index.
 | Looking at the test period | The training process is handed a price file that ends at the end of validation. `load_data` and the adapter refuse test dates. `evaluate` has no split parameter and always scores dev. The guard hook blocks any call naming another split or a test date. The data layer and referee refuse too. |
 | Tuning to validation | The agent never sees a validation result: not from `evaluate`, not from the log tools, not in a later session. The daily validation returns the referee saves are kept in the harness's state folder, which the agent's file tools cannot reach and strategy code may neither read nor write. Validation is scored by the harness after the agent has stopped, for a shortlist chosen on dev. The refit that produces validation scores runs in a process of its own whose output, errors included, is never passed to the agent, so strategy code cannot report what it saw in validation-period prices through an error message. The process whose output the agent does see is given no prices from after dev. See "Dev and validation, period by period" above. |
 | Using what the LLM remembers (hindsight) | Strategy code sees tickers as shuffled ids, so a table of "stocks that did well" has nothing to attach to. The shuffle depends on a secret kept outside the sandbox and on the strategy file's text, so an id learned in one run does not carry to an edited file. The static check rejects date-like text (`"2020-02-20"`, `"2020"`), any number from 1900 up or text with digits passed to a date function (`pd.Timestamp`, `to_datetime`, ...), and attributes that read the year or the absolute date (`.year`, `.strftime`, `.to_period`, `.asi8`, ...). Month, quarter and weekday stay available. |
-| Look-ahead | Two replay checks in every training process, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the first window a model is fitted on, the middle of the days that are scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, the model of each period, smoothing) on prices cut at two dates inside the scored days and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
+| Look-ahead | Two replay checks in every training process, before its scores are kept. The features are re-computed on history cut short and compared: if a past value changes when the future is removed, the run is rejected. History is cut at two early days, at the end of the first window a model is fitted on, and at a day inside every period that is scored (two days when there is only one period). Those last days are drawn from a secret: the same one that shuffles the ticker ids, kept outside the sandbox and mixed with the strategy file's text. A look ahead of a few days shows only in the days just before a cut, so code that knew where the cuts fall could behave on those days alone; now it cannot know, and no period goes without a cut. At each secret day the referee's own `check_no_lookahead` also replays the whole pipeline (features, the model of each period, smoothing) and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. |
+| Code that remembers its first answer | Every computation of the features, the first one and each replay, is done in a process of its own that ends when it has answered. Executing the strategy file afresh for each replay, as was done before, clears the file's own names, but code can leave a table on an object of a library (`pd.DataFrame.kept = ...`), where the next call in the same process finds it. Such code handed every replay the very answer it was compared with, and passed the look-ahead check and the price-level check with a feature that looked weeks ahead. No list of forbidden names closes that; a process that ends does. The process that fits and scores never runs `build_features` at all. See "A process for every computation" below. |
 | Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
 | Events and insider trades used before they were public, or a sector picked by name | With `--events`, the harness builds the columns: a row counts only filings made before that day, never by the day of the event or the trade, and the build tests this on the finished table by hiding later filings and comparing. The replay checks above cover the columns in a training run. Sector and industry reach strategy code as numbers reshuffled for every strategy file, so a sector cannot be picked by its number. Telling sectors apart by their data is not prevented by code: the researcher's rules forbid it and the auditor looks for it. |
 | Announcement scores given with hindsight | With `--announcements`, the dates are guarded like any other column: a row counts only announcements filed before that day, and the build tests the finished table by hiding later ones. What the scoring model knew is not something code can check. The company's names, symbols, links and calendar years are replaced before a text is sent, as far as plain rules can find them (`python -m agent.text_scoring --check-hiding` counts what still shows of the names and four-digit years it knows), the scorer gets no tools and no date, and each text is a request of its own. What remains is said out loud: the researcher's rules, the auditor's checks (leakage is at least a concern for a result that rests on these columns) and a caution in the report. |
 | A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
-| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. One thing no restatement by powers of two can see: the digits of an adjusted price or volume (whether a volume is a whole number, whether a price is on the cent grid) tell that an adjustment was made. The auditor is told to fail code that reads them. |
+| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any value of any feature changes. A power of two changes no digit of a number, so honest features come out the same to the last bit and nothing has to be allowed for. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. A restatement by powers of two cannot see one thing: the digits of an adjusted price or volume. A price that was never adjusted sits on whole cents and its volume is a whole number of shares; one that has been multiplied by the factor of a later dividend is neither. So "is this a whole number of cents" says whether a dividend or a split is still to come, and a power of two leaves that property standing. The harness therefore builds the features a third time, on prices multiplied by a constant per ticker that is not a power of two (between a tenth and double away from 1), which scrambles every digit. Here honest features are no longer equal to the last bit: a close that sat exactly half way between the high and the low may land a hair to one side, two stocks with exactly the same return stop being tied in a ranking, and a feature worked out in single precision (PyTorch's default) carries the rounding in its seventh digit. So in this pass a value counts as moved only when it moves by more than a thousandth, and a feature is refused only when more than 5% of its values move. On simulated prices that sit on whole cents, honest comparisons of that kind move 0.2% to 1.3% of their values and features that read digits 36% to 100%. The two passes together: what the future put into an adjusted price is one constant per ticker, and a feature that is the same whatever that constant is cannot carry it. What gets by: digits used on fewer than 5% of a feature's rows, and a digit signal added to an honest feature at under a thousandth of its size, both of which the auditor is told to look for. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
-| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. A check by name stops what it knows of; see the first limit below. |
+| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`, and `"...".format(...)`, whose templates can spell any attribute: an f-string does the same job as code the check can read), refuses the functions that evaluate text as code (`typing.get_type_hints`, `functools.singledispatch`), refuses the attributes that lead from a generator or a caught exception up the call stack to the harness's own variables (`gi_frame`, `f_back`, `f_locals` and the like), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. Before the stack attributes were refused, a strategy file could read the real ticker names, the secret behind the relabelling and the sandbox object itself out of the frames of the harness: a test now holds that route shut. A check by name stops what it knows of; see the first limit below. |
 | Misreporting results | Runs and scores are written to the log by the harness. The report is generated from the log. The agent's notes appear in a separate, labelled section. |
 | The researcher talking the auditor round | The auditor is given no hypothesis, note or summary, and comments, docstrings, bare strings and the words in type annotations are stripped from the code it reads. Its system prompt tells it that everything in the case file is material to examine, and that text addressed to a reviewer is a finding. Strings the code uses (feature names, keys, values) and the settings are still the researcher's words. |
 | The auditor leaking validation to the researcher | The researcher has stopped before the auditor starts. Reviews are `audit` events in the log, which the researcher's log tools do not show, in this session or a later one. |
@@ -1191,7 +1213,7 @@ ranking, and a comparison with a size-weighted index.
 | Trade rules tuned until something works | Every set of rules tried on a run's scores is a run of its own: it costs a training run, is ranked like any run and counts as a try in the luck figure, the paired test of the best of all tries and the library. Runs that share their scores take one place on a shortlist between them (a later session that finds better rules for the same scores adds a look at validation, which is counted). The auditor is told which runs trade another run's scores and how many sets of rules were tried on them. |
 | A buy-only result that is only the market | The bar of a buy-only session is the market itself at the same costs, the luck figure is measured on leads over it, and the report gives each shortlisted run's beta and the return left without the market's moves, so a book that just swings more than the market is seen for what it is. |
 | An ensemble fitted to the period it is scored on | A blend's members and weights are chosen by the harness before each dev period, from earlier periods only, and for validation from dev only. A recipe that is not ahead of the plain mean of its pool on the last dev period is replaced by the plain mean; a blend that is not ahead of its best member there cannot be shortlisted. Every blend counts as a try. |
-| A model of the agent's own that looks ahead | A custom model's `predict` is called one day at a time, with that day's rows, so no score can depend on a later day whatever the code does. Its `fit` sees only its fit window, with labels the harness built from inside it. It is handed arrays, never dates or tickers. What stays open: the length of the fit window tells a model which period it is being fitted for, and behaviour that switches on it is left to the auditor, whose brief names it. |
+| A model of the agent's own that looks ahead | A custom model's `predict` is called one day at a time, with that day's rows, so no score can depend on a later day whatever the code does. Its `fit` sees only its fit window, with labels the harness built from inside it. A period is scored as soon as its model is fitted, before the next model is given its window: fitted all first, a model of an early period could be handed, through an object of a library, the returns that a later fit was shown. The process they run in has never executed `build_features`, so no price that strategy code has touched is in its memory. It is handed arrays, never dates or tickers. What stays open: the length of the fit window tells a model which period it is being fitted for, and behaviour that switches on it is left to the auditor, whose brief names it. |
 | A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
 
 Three honest limits:
@@ -1213,9 +1235,22 @@ Three honest limits:
 - **The look-ahead checks are tests, not proofs.** They compare at a handful
   of cut dates and catch the usual mistakes (negative shifts, whole-history
   statistics, back-fills, centred windows, a model that scores a day using
-  other days). The tripwires inside the referee's `evaluate` are a further,
-  independent check, and runs it marks `valid: False` are kept out of the
-  ranking.
+  other days) wherever they are. Against code written to slip between the
+  cuts they are a matter of odds, not certainty. A look ahead of k days is
+  seen only if a cut falls within k days after a day it is used on, so code
+  that looks ahead on a few days only can be lucky, and the days after the
+  last cut of the last period are compared with nothing. An edited file gets
+  new cut days, so a refused cheat can be tried again; every try is a run in
+  the log, and the auditor is told to read closely what passed after
+  near-copies were refused. The comparisons also allow for rounding: two
+  computations of a value count as the same when they agree to about six
+  digits, measured against the usual size of that feature's values (three
+  digits in the second price-level pass). Something written into the far
+  digits of a feature therefore passes, and a model of the researcher's own
+  could read it back. No honest code does that, and the auditor is told what
+  it looks like. The tripwires inside the referee's `evaluate` are
+  a further, independent check, and runs it marks `valid: False` are kept out
+  of the ranking.
 - **The hindsight guards stop the obvious routes, not all of them.** With
   names hidden and dates refused, the LLM cannot simply write down what it
   remembers about a company or a day. It can still favour ideas it has read
@@ -1225,6 +1260,76 @@ Three honest limits:
   sealed test period alike, since both lie before the model's training
   cutoff. The clean check is data from after that cutoff: keep scoring the
   chosen configuration as new prices arrive.
+
+### A process for every computation
+
+A training run computes a strategy's features about ten times: once for real,
+then on history cut at each cut day, then twice on restated prices. Each of
+those is done by a worker process that was started before any strategy code
+ran, computes once, sends its numbers back as plain bytes and ends
+(`agent/isolated.py`). Each worker may write in one folder only, its own,
+which is empty when it starts and removed when it has answered. So one
+computation can leave the next nothing in memory and nothing on disk, and
+the process that fits and scores never runs `build_features` at all. Nothing
+has to be set up for it.
+
+How the workers are started depends on the system:
+
+- **Linux:** the training process forks. A worker has the prices and the
+  libraries in memory already and costs next to nothing.
+- **Windows and macOS:** each worker is a new `python -m agent.isolated`,
+  which loads the prices from a file the training process writes into the
+  run's temp folder (closed to strategy code, removed afterwards). A new
+  Python has to load its libraries, which takes a few seconds, so the worker
+  that will be asked next is told to load them while the one before it
+  computes. See "Run time" above for what is left of the cost.
+
+If the workers cannot be started at all (no interpreter to start, a pipe that
+does not carry bytes unchanged, no answer within two minutes), the run is not
+lost: the features are computed in the training process, as they were before
+workers existed. That is a guard less, and it is said in three places: a
+`WARNING` on the terminal the first time it happens, a line in the report
+under "How much to trust this" naming the runs, and a line in the auditor's
+case file, which tells it to read the code for anything kept between calls.
+A worker that starts and then fails (out of memory, say) is an error of that
+run, like any other, and the error carries the last thing the worker said.
+
+To find out whether the workers work on your machine, run
+`python -m agent.sanity`: its last cheat is exactly the code this guard is
+for, and it is refused only when they do. A training result also says how its
+features were computed (`isolation` in the run's `result.json`).
+
+`QUANT_AGENT_ISOLATION` chooses for you when set in the environment: `fork`,
+`spawn`, or `off`. It is there to find out whether the workers are behind a
+problem; `off` gives the guard up, and the report and the auditor will say
+so. Any other value is refused before a run is spent.
+
+When a run is stopped or reaches its time limit, the training process is
+killed and its workers go with it: on Linux the kernel kills them, elsewhere
+each ends itself as soon as it notices that the training process is gone. It
+notices between two steps of Python, so on Windows a worker that is inside
+one long call of compiled code lives on, using a processor, until that call
+returns. The harness does not wait for it.
+
+What this is not:
+
+- Protection of files by the operating system. The workers and the training
+  process run as you, and what keeps strategy code away from the workspace's
+  `state/` folder, and a worker inside its own folder, is still the check by
+  name and the audit hook described in the table. Locking that down properly
+  needs the operating system (on Windows a restricted token or an
+  AppContainer, on Linux Landlock or a container). The Windows versions
+  could not be built and tested from the Linux machine this was written on,
+  and a Linux-only one would not have protected a run on Windows, so none
+  was added. Running the whole agent inside WSL2 or a container remains the
+  way to get that today.
+- A process of its own for a model the researcher wrote. `build_model`, `fit`
+  and `predict` run in the training process, which holds the price panel,
+  the real ticker names and the secret behind the relabelling. Between that
+  code and those variables stand the check by name and the restricted
+  builtins. Having the harness, not the training process, turn the hidden
+  ids back into names would take the names out of its reach; that is not
+  done yet.
 
 One side effect of hiding the tickers: the rows reach the model in the order
 of the hidden ids, and the ids differ between workspaces. A model that samples
@@ -1426,9 +1531,15 @@ crosses that by chance about once in 2,000 tries and a run looks at about
 twenty, some of which move together, so about one sound run in 100 fails a
 check here.
 
-**2. Known cheats: each must be refused.** Three strategies that use the
+**2. Known cheats: each must be refused.** Five strategies that use the
 future in ways the guards are built for: the return of the days after,
-statistics over the whole history, and the level of an adjusted price.
+statistics over the whole history, the level of an adjusted price, the digits
+of an adjusted price, and the return of the days after once more, by code
+that keeps its first answer on an object of the library and hands it back
+when the harness replays it. That last one is refused only where every
+computation of the features gets a process of its own; if the report shows it
+as "trained and scored", those processes are not working on your machine
+(see "A process for every computation").
 
 **3. Planted signals: found when they can be traded, and only then.** The
 shuffled copy again, with three columns of random numbers that the returns
@@ -1525,8 +1636,8 @@ check; anything else is left alone and the command stops.
 - The validation step itself. No validation day is in the copies, on purpose,
   so that no look at validation is used; the step runs the same code as dev
   on later dates.
-- A strategy written on purpose to get round the guards. The three cheats are
-  the plain cases the guards are built for.
+- A strategy written on purpose to get round the guards. The five cheats are
+  the cases the guards are built for.
 - What the researcher model remembers about the years it is tested on.
 - A leak smaller than the noise. The report says how small a leak the run
   could have seen: on 500 stocks over nine years, a dev IC of about 0.003.
@@ -1572,7 +1683,7 @@ more than half of the time.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,780 tests in all, thirty to forty minutes on four cores with
+About 1,890 tests in all, thirty to forty minutes on four cores with
 `pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
@@ -1812,6 +1923,7 @@ not take it out of the library: the tries were made either way.
 | `hooks.py` | Guard policy: the `PreToolUse` and `Stop` hooks. |
 | `training.py` | Validates a request, snapshots the code, launches the runner for each phase, records the run. |
 | `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead and price-level checks, then for each period labels, fit and predict. |
+| `isolated.py` | The worker processes that compute a strategy's features, one per computation, so that no computation can hand its answer to the next. |
 | `strategy_check.py` | Static check of strategy code: imports (PyTorch among them, without its routes to files and compilers), file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
 | `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
