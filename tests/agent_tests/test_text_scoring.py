@@ -263,6 +263,22 @@ def test_an_error_that_comes_as_the_text_of_an_answer_is_an_error(archive):
     assert archive.scorers() == {SCORER: 2}  # nothing was saved for the two errors
 
 
+def test_a_usage_limit_told_in_plain_words_is_not_an_answer_about_the_text(archive):
+    # Claude Code can say this as the text of a normal reply. It must stop the
+    # job, not be saved as "the model's answer could not be read".
+    def reply(n, message):
+        return answer(tone=1) if n < 2 else "You've hit your usage limit. It resets at 5pm."
+
+    model = Model(reply)
+    outcome = run(archive, model, parallel=1)
+    assert outcome.scored == 1 and outcome.unreadable == 0 and outcome.failed == 1
+    assert outcome.stopped.startswith("Claude refused further requests: You've hit your usage")
+    assert archive.scorers() == {SCORER: 1}
+    # A real answer may speak of limits: it has the numbers in it.
+    spoken = T._checked(T.Reply(text='The company hit a credit limit. {"tone": -1}'))
+    assert not spoken.error
+
+
 def test_a_text_the_model_calls_no_news_is_recorded_as_such(archive):
     model = Model(lambda n, message: answer(usable=False) if n == 1 else answer(tone=1))
     outcome = run(archive, model, parallel=1)

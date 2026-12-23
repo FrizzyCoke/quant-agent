@@ -790,12 +790,17 @@ was trained on text written years later. If it recognises the company and the qu
 score the text knowing how things went on, and a backtest would then look better than the
 signal is ([Glasserman and Lin, 2023](https://arxiv.org/abs/2309.17322) measured this). So
 before a text is sent, the company's names (present and former, from the SEC and from
-Sharadar), its stock symbols, links, phone numbers and every calendar year are replaced:
+Sharadar), its stock symbols, links, phone numbers and calendar years are replaced:
 "Acme Holdings (NASDAQ: ACME) reported 2017 revenue" becomes "the Company ([symbol]) reported
 year T revenue". Tables of figures are left out. That reduces the problem and does not remove
-it: a well-known company can be recognised from what it sells, and a brand that is in neither
-source's records (a nickname, a product) stays visible. `--check-hiding` counts how often a
-name or a year still shows, with examples. **Only announcements published after the scoring
+it. The hiding is done by plain rules that have to tell a name from an ordinary word ("Target
+said" from "our target", "Fifth Third" from "third quarter") and a year from a count ("2017
+revenue" from "2000 jobs"), and they err on both sides. A well-known company can be
+recognised from what it sells, and a name written differently from both sources' records (a
+nickname, a product, "BNY" for Bank of New York Mellon) stays visible. `--check-hiding`
+counts how often a word of the recorded names or a four-digit year still shows, with
+examples. It cannot see a nickname, a year written with two digits, or an ordinary word
+that was replaced by mistake, so read a few texts with `--show` as well. **Only announcements published after the scoring
 model's training ended are free of this doubt.** With the default split that is the sealed test
 period at the earliest, not dev or validation. The researcher is told, the auditor is told to
 treat any result that rests on these columns as a standing concern, and the report says so
@@ -809,7 +814,7 @@ and, behind the seal, `announcements_test.parquet`):
 | `earn_text_tone`, `earn_text_surprise`, `earn_text_outlook`, `earn_text_hype`, `earn_text_risk` | the five scores of the company's latest results announcement |
 | `earn_text_tone_change` | its tone minus the tone of the results announcement before it (blank if that was more than 135 days earlier or has no score) |
 | `earn_text_age` | calendar days since it was filed |
-| `news_text_tone`, `news_text_outlook`, `news_text_risk`, `news_text_count` | only with `--kinds earnings,other`: means over the other press releases of the last 30 days, and how many there were |
+| `news_text_tone`, `news_text_outlook`, `news_text_risk`, `news_text_count` | only with `--kinds earnings,other`: means over the other press releases of the last 30 days, and how many there were (0 when none) |
 
 - **A row dated t uses only announcements with an SEC filing date before t**, the same rule
   as for the financials. Most results come out after the close or before the open, so the
@@ -817,12 +822,18 @@ and, behind the seal, `announcements_test.parquet`):
   The build checks the finished table by hiding later announcements and building it again.
 - **Results scores are used for 120 days**, then blank. If the latest results announcement
   had no press release that could be scored, the scores are blank (they do not fall back to
-  the quarter before) and `earn_text_age` is still counted.
+  the quarter before) and `earn_text_age` is still counted. A second filing without a
+  scoreable text within 45 days of a scored one (slides, a correction) belongs to the same
+  quarter and changes nothing.
+- **Blank is not zero.** Every column is blank for a stock whose company the SEC's records
+  could not be matched to, so "nothing was looked at" is never shown as "no news".
 - **Only while a stock is on the tradable list**, and from 265 days before it joins, so
   that the first rows already know the last results and the one before.
 - **Results announcements only by default** (item 2.02 of form 8-K, about four a year per
-  company). `--kinds earnings,other` on all three commands adds every other 8-K with a press
-  release, several times as many texts.
+  company). `--kinds earnings,other` on the download and on the scoring adds every other 8-K
+  with a press release, several times as many texts. `--build` takes every kind that has
+  scores; `--build --kinds earnings` keeps the table to the results announcements, for
+  instance after a trial of the others.
 
 **Size and cost.** For about 1,500 stocks since 2007 expect on the order of 120,000 results
 announcements. `--estimate` prints the number for your cache before anything is sent, and

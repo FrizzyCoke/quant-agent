@@ -119,10 +119,10 @@ ANNOUNCEMENTS_RULES = """
 {rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
 you use the close of t. Source: {source}. What this means for your code:
 - What the numbers are. A language model read the press release of each announcement, with \
-the company's name, its stock symbol and every calendar year hidden, and answered with whole \
-numbers: tone, surprise and outlook from -2 to 2, hype and risk from 0 to 2. They are one \
-model's reading, coarse (three or five levels) and noisy. Rank or z-score them across the \
-day's tickers, and expect a weak signal.
+the company's name, its stock symbol and the calendar years hidden as far as plain rules \
+can find them, and answered with whole numbers: tone, surprise and outlook from -2 to 2, \
+hype and risk from 0 to 2. They are one model's reading, coarse (three or five levels) and \
+noisy. Rank or z-score them across the day's tickers, and expect a weak signal.
 - This is the one group of columns made by a model that may know the future. The model that \
 gave the scores was trained on text written after most of these announcements, so it may \
 have recognised a company and its quarter in spite of the hiding, and scored the text with \
@@ -141,12 +141,13 @@ less than how it compares: with the company's own last announcement (earn_text_t
 with the other companies of the day, or with the hype in the same text.
 - Blanks. The earn_text_ score columns are blank when the company has not announced results \
 in the last months, and also when its latest announcement had no press release that could be \
-scored, while earn_text_age is still counted. The news_text_ means are blank when there was \
-no other announcement in the window, and news_text_count is then 0. Decide on purpose what \
-a blank becomes. Left in a feature, it depends on the model: linear, ridge, lasso, \
-elasticnet, mlp and custom models get the median of the day in its place; lightgbm gets the \
-blank as it is and may split on it; a signal leaves the feature out of that ticker's average, \
-and a ticker whose features are all blank gets no score.
+scored, while earn_text_age is still counted. If the list above has news_text_ columns: \
+their means are blank when there was no other announcement in the window, and \
+news_text_count is then 0. Every column is blank for a company whose announcements could \
+not be looked up. Decide on purpose what a blank becomes. Left in a feature, it depends on \
+the model: linear, ridge, lasso, elasticnet, mlp and custom models get the median of the \
+day in its place; lightgbm gets the blank as it is and may split on it; a signal leaves the \
+feature out of that ticker's average, and a ticker whose features are all blank gets no score.
 - If the panel also has the company events: earn_text_age and days_since_earnings count \
 from the same announcement and can differ by a day or two, because the two sources date a \
 filing differently around weekends and late filings. Use one of them, not their difference.

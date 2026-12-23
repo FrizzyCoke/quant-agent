@@ -134,6 +134,176 @@ def test_a_name_that_is_an_everyday_word_is_left_alone_in_lower_case():
     assert out == f"{A.COMPANY} reported sales. Our target for margins is unchanged."
 
 
+ORDINARY_WORDS = [
+    # (names, tickers, text, what must still be there, how often the name is hidden)
+    (
+        ["FIFTH THIRD BANCORP"],
+        ["FITB"],
+        "Fifth Third Bancorp reported third quarter net income. Third quarter results "
+        "rose, said Fifth Third.",
+        ["third quarter net income", "Third quarter results"],
+        2,
+    ),
+    (
+        ["FIVE BELOW, INC"],
+        ["FIVE"],
+        "Results were below expectations in the five weeks. Five Below opened stores.",
+        ["below expectations", "five weeks"],
+        1,
+    ),
+    (
+        ["Six Flags Entertainment Corp"],
+        ["SIX"],
+        "For the six months ended June 30, Six Flags grew.",
+        ["six months"],
+        1,
+    ),
+    (
+        ["RANGE RESOURCES CORP"],
+        ["RRC"],
+        "Above the high end of the guidance range. Range expects growth, said Range's CEO.",
+        ["guidance range"],
+        2,
+    ),
+    (["BASIC ENERGY SERVICES INC"], ["BAS"], "Basic and diluted loss per share", ["Basic"], 0),
+    (
+        ["PROGRESS SOFTWARE CORP /MA"],
+        ["PRGS"],
+        "We made good progress on costs. Progress Software grew.",
+        ["good progress on costs"],
+        1,
+    ),
+    (
+        ["BED BATH & BEYOND INC"],
+        ["BBBY"],
+        "Factors beyond our control. Bed Bath & Beyond Inc. said.",
+        ["beyond our control"],
+        1,
+    ),
+    (
+        ["FIRST SOLAR, INC."],
+        ["FSLR"],
+        "Net sales of solar modules rose. First Solar said.",
+        ["solar modules"],
+        1,
+    ),
+    (
+        ["UNITED STATES STEEL CORP"],
+        ["X"],
+        "Shipments in the United States rose. United States Steel Corporation said.",
+        ["the United States rose"],
+        1,
+    ),
+    (
+        ["INTERNATIONAL BUSINESS MACHINES CORP"],
+        ["IBM"],
+        "Its international business grew 5%. IBM said.",
+        ["international business grew"],
+        1,
+    ),
+    (
+        ["BANK OF NEW YORK MELLON CORP"],
+        ["BK"],
+        "The Bank of England raised rates in New York. The Bank of New York Mellon said.",
+        ["Bank of England", "in New York"],
+        1,
+    ),
+    (
+        ["DOLLAR GENERAL CORP"],
+        ["DG"],
+        "Each dollar spent. Dollar General opened 900 stores. A general increase.",
+        ["Each dollar spent", "A general increase"],
+        1,
+    ),
+    (
+        ["WHOLE FOODS MARKET INC"],
+        ["WFM"],
+        "For the whole year. Whole Foods Market said. Whole Foods grew.",
+        ["the whole year"],
+        2,
+    ),
+    (
+        ["TRACTOR SUPPLY CO"],
+        ["TSCO"],
+        "Our supply chain. Tractor Supply Company said.",
+        ["supply chain"],
+        1,
+    ),
+    (
+        ["WASTE MANAGEMENT INC"],
+        ["WM"],
+        "Our waste management services grew. Waste Management said.",
+        ["waste management services"],
+        1,
+    ),
+    (
+        ["CHENIERE ENERGY INC"],
+        ["LNG"],
+        "We exported 60 LNG cargoes. LNG shares rose. Cheniere said.",
+        ["60 LNG cargoes"],
+        2,
+    ),
+    (
+        ["COOPER COMPANIES INC"],
+        ["COO"],
+        "Said Jane Doe, COO and CFO. Cooper said.",
+        ["COO and CFO"],
+        1,
+    ),
+    (
+        ["SALESFORCE COM INC"],
+        ["CRM"],
+        "The global leader in CRM. Salesforce said.",
+        ["leader in CRM"],
+        1,
+    ),
+    (["3M CO"], ["MMM"], "Sales of $3M and 3M said.", ["$3M"], 1),
+    (
+        ["AGILENT TECHNOLOGIES INC"],
+        ["A"],
+        "A stock split was declared. Agilent said.",
+        ["A stock split"],
+        1,
+    ),
+]
+
+
+@pytest.mark.parametrize(("names", "tickers", "text", "kept", "hidden"), ORDINARY_WORDS)
+def test_a_name_does_not_take_ordinary_words_with_it(names, tickers, text, kept, hidden):
+    # A company's name is hidden and the same words in their ordinary sense
+    # are not: a text with "the Company quarter" in it would read as nonsense
+    # to the model that scores it.
+    out = prepare(text, names=names, tickers=tickers)
+    for words in kept:
+        assert words in out
+    assert out.count(A.COMPANY) == hidden
+
+
+def test_a_lone_word_of_a_name_is_hidden_only_where_the_text_uses_it_as_the_name():
+    names, tickers = ["TARGET CORP"], ["TGT"]
+    out = prepare("Target Corporation said. Target. Our target is.", names=names, tickers=tickers)
+    assert out == f"{A.COMPANY} said. {A.COMPANY}. Our target is."
+    # A short word that begins a sentence is the name only if the text shows it elsewhere.
+    names = ["FIFTH THIRD BANCORP"]
+    assert prepare("Third quarter sales rose.", names=names) == "Third quarter sales rose."
+    out = prepare("Third quarter sales rose, said Third's chief.", names=names)
+    assert out == f"{A.COMPANY} quarter sales rose, said {A.COMPANY}'s chief."
+    # A company that writes its own name small is hidden in small letters too.
+    out = prepare(
+        "lululemon athletica inc. said lululemon's sales grew at lululemon.",
+        names=["lululemon athletica inc."],
+    )
+    assert out == f"{A.COMPANY} said {A.COMPANY}'s sales grew at {A.COMPANY}."
+
+
+def test_only_a_short_legal_ending_takes_the_full_stop():
+    names = ["WALT DISNEY CO"]
+    out = prepare("The Walt Disney Company. Disney's parks grew.", names=names)
+    assert out == f"{A.COMPANY}. {A.COMPANY}'s parks grew."
+    out = prepare("Walt Disney Co. said parks grew at Disney Inc. today.", names=names)
+    assert out == f"{A.COMPANY} said parks grew at {A.COMPANY} today."
+
+
 def test_a_name_made_only_of_legal_words_hides_nothing():
     out = prepare("The trust company grew.", names=["THE TRUST CO"], tickers=["TTC"])
     assert out == "The trust company grew."
@@ -169,7 +339,12 @@ REAL_NAMES = [
     (["AMAZON COM INC"], ["AMZN"], "Amazon.com, Inc. today. Amazon announced", "Amazon"),
     (["COCA COLA CO"], ["KO"], "The Coca-Cola Company; Coca\u2011Cola said", "Coca"),
     (["WAL MART STORES INC"], ["WMT"], "Wal-Mart Stores, Inc. said Wal-Mart's", "Wal"),
-    (["EXXON MOBIL CORP"], ["XOM"], "Exxon Mobil Corporation. ExxonMobil said. Exxon", "Exxon"),
+    (
+        ["EXXON MOBIL CORP"],
+        ["XOM"],
+        "Exxon Mobil Corporation. ExxonMobil said. Exxon expects",
+        "Exxon",
+    ),
     (["BERKSHIRE HATHAWAY INC"], ["BRK.B"], "BRK.B and BRK-B shares; Berkshire said", "BRK"),
     (["ACME HOLDINGS INC"], ["ACME"], "AcmeCare launched. See acme.com/ir", "cme"),
     (["TEXAS INSTRUMENTS INC"], ["TXN"], "Texas Instruments Incorporated said", "Instruments"),
@@ -233,11 +408,31 @@ def test_years_become_distances_from_the_year_of_the_announcement():
         "2016-2017 we expect growth. FY2017, FY17, Q3'17 and Q4 18 are fiscal periods."
     )
     out = prepare(text)
-    assert "201" not in out.replace("Q4 18", "")
+    assert "201" not in out
     assert "September 30, year T, against year T-1." in out
     assert "For year T+1 and year T-1 to year T we expect" in out
-    # "Q4 18" with a space could be "18 stores in the fourth quarter": left alone.
-    assert "FY year T, FY year T, Q3 year T and Q4 18 are" in out
+    assert "FY year T, FY year T, Q3 year T and Q4 year T+1 are" in out
+
+
+def test_short_years_beside_a_quarter_or_a_month_are_hidden():
+    text = "3Q 17; Q3 17 vs Q3 16; Dec-17; 30-Sep-17; Q4/17; Q3FY17; FYE17; FY09; since FY05."
+    out = prepare(text)
+    assert out == (
+        "3Q year T; Q3 year T vs Q3 year T-1; Dec year T; 30-Sep year T; Q4 year T; "
+        f"Q3FY year T; FYE year T; FY {A.OTHER_YEAR}; since FY {A.OTHER_YEAR}."
+    )
+    # A number after a quarter that is no year, or is followed by what it counts, stays.
+    kept = "In Q1 20 new stores opened and in Q4 15% more. Q2 44 of them closed."
+    assert prepare(kept) == kept
+
+
+def test_counts_that_look_like_years_are_kept():
+    text = (
+        "We will cut approximately 2000 jobs and close 1950 outlets. We serve 2000+ "
+        "dealers and delivered 2020 megawatt-hours."
+    )
+    assert prepare(text) == text
+    assert prepare("Growth over 2016 was strong.") == "Growth over year T-1 was strong."
 
 
 def test_numbers_that_are_not_years_are_kept():
@@ -481,10 +676,10 @@ def test_the_news_columns_agree_with_a_slow_count():
             & (clean["filed"] < day)
             & (clean["filed"] >= day - pd.Timedelta(days=A.NEWS_WINDOW_DAYS))
         ]
-        assert panel.loc[(day, ticker), "news_text_count"] == len(window)
+        assert panel.loc[(day, ticker), "news_text_count"] == window["n"].sum()
         if len(window):
             assert panel.loc[(day, ticker), "news_text_tone"] == pytest.approx(
-                window["tone"].mean(), abs=1e-6
+                np.average(window["tone"], weights=window["n"]), abs=1e-6
             )
         else:
             assert np.isnan(panel.loc[(day, ticker), "news_text_tone"])
@@ -579,6 +774,56 @@ def test_a_results_announcement_without_scores_blanks_the_scores_and_keeps_the_a
     assert np.isnan(at(panel, "2021-09-09", "AAA", "earn_text_tone_change"))
     check = A.check_point_in_time(make_prices(), table, panel)
     assert check["ok"]
+
+
+def test_a_second_filing_of_the_same_quarter_without_scores_does_not_wipe_the_scores():
+    # Slides or a correction filed under the same item a week after the press
+    # release: the scores of the release stay. A quarter later they would not.
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 1, 1, 0, 0),
+        ("AAA", "2021-03-12", A.OTHER, -2, 0, 0, 0, 0),
+    )
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-03-17"), A.EARNINGS, *[np.nan] * 5]
+    prices = make_prices()
+    panel, notes = A.build_panel(prices, table)
+    assert notes["earnings_without_score"] == 0
+    assert at(panel, "2021-03-18", "AAA", "earn_text_tone") == 2
+    assert at(panel, "2021-03-18", "AAA", "earn_text_age") == 8
+    assert A.check_point_in_time(prices, table, panel)["ok"]
+    # Only a scored results announcement counts, not other scored news before it.
+    table = scored(("AAA", "2021-03-12", A.OTHER, -2, 0, 0, 0, 0))
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-03-17"), A.EARNINGS, *[np.nan] * 5]
+    panel, notes = A.build_panel(prices, table)
+    assert notes["earnings_without_score"] == 1
+    assert at(panel, "2021-03-18", "AAA", "earn_text_age") == 1
+    # The limit lies well inside a quarter.
+    assert 20 <= A.SAME_QUARTER_DAYS <= 60
+
+
+def test_the_count_of_other_announcements_counts_each_one():
+    # Two on one day are two announcements, and the mean weighs them so.
+    table = scored(
+        ("AAA", "2021-03-10", A.OTHER, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-10", A.OTHER, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-12", A.OTHER, -1, 0, 0, 0, 0),
+    )
+    panel, _ = A.build_panel(make_prices(), table)
+    assert at(panel, "2021-03-11", "AAA", "news_text_count") == 2
+    assert at(panel, "2021-03-15", "AAA", "news_text_count") == 3
+    assert at(panel, "2021-03-15", "AAA", "news_text_tone") == 1
+
+
+def test_a_company_whose_announcements_were_never_looked_for_is_blank_not_quiet():
+    prices = make_prices(("AAA", "BBB"))
+    table = scored(("AAA", "2021-03-10", A.OTHER, 2, 0, 0, 0, 0))
+    panel, _ = A.build_panel(prices, table, covered=["AAA"])
+    assert at(panel, "2021-03-15", "AAA", "news_text_count") == 1
+    assert at(panel, "2021-06-15", "AAA", "news_text_count") == 0
+    assert panel.xs("BBB", level="ticker").isna().all().all()
+    assert A.check_point_in_time(prices, table, panel, covered=["AAA"])["ok"]
+    # Without the list every company in the prices is taken as looked for.
+    panel, _ = A.build_panel(prices, table)
+    assert at(panel, "2021-03-15", "BBB", "news_text_count") == 0
 
 
 def test_a_scored_release_beside_an_unscored_one_on_the_same_day_is_used():
@@ -685,7 +930,7 @@ def test_the_check_passes_on_the_table_as_built():
     panel, _ = A.build_panel(prices, table)
     found = A.check_point_in_time(prices, table, panel)
     assert found["ok"] and not found["violations"]
-    assert len(found["cuts"]) == 3 and found["tickers"] == 4
+    assert len(found["cuts"]) == 5 and found["tickers"] == 4
     assert found["n_compared"] > 1000
 
 
@@ -701,6 +946,21 @@ def test_the_check_catches_a_table_that_shows_an_announcement_on_its_filing_day(
     first = found["violations"][0]
     assert first["n_changed"] > 0 and first["first_ticker"] in tickers
     assert first["first_column"] in A.COLUMNS
+
+
+def test_the_check_cuts_on_days_with_announcements_so_few_of_them_are_enough():
+    # One announcement in the whole table, shown a day early. A cut on a day
+    # without announcements could not see it.
+    prices = make_prices()
+    table = scored(("AAA", "2021-06-16", A.EARNINGS, 2, 1, 1, 0, 0))
+    good, _ = A.build_panel(prices, table)
+    found = A.check_point_in_time(prices, table, good)
+    assert found["ok"] and "2021-06-16" in found["cuts"]
+    early = table.assign(filed=table["filed"] - pd.Timedelta(days=1))
+    leaky, _ = A.build_panel(prices, early)
+    found = A.check_point_in_time(prices, table, leaky)
+    assert not found["ok"]
+    assert found["violations"][0]["first_column"].startswith("earn_text")
 
 
 def test_the_check_catches_a_single_value_from_the_future():

@@ -378,7 +378,14 @@ def list_filings(sec: Sec, cik: int, since: str) -> tuple[list[dict], list[str]]
             continue
         if not re.fullmatch(r"[A-Za-z0-9._-]+\.json", entry["name"]):
             continue
-        more = _json(sec.fetch(OLDER_SUBMISSIONS_URL.format(name=entry["name"])))
+        try:
+            more = _json(sec.fetch(OLDER_SUBMISSIONS_URL.format(name=entry["name"])))
+        except NotFound:
+            # The company is there, one page of its older filings is not: a
+            # fault to try again, not a company the SEC does not know.
+            raise EdgarError(
+                f"the SEC's list of older filings {entry['name']} could not be found"
+            ) from None
         rows.extend(parse_submissions(more)[0])
     seen: dict[str, dict] = {}
     for row in rows:
@@ -602,6 +609,10 @@ def fetch_release(sec: Sec, cik: int, accession: str, kind: str) -> tuple[str, s
     body = sec.fetch(url, stop=stop, max_bytes=MAX_FILING_BYTES, whole=whole)
     if found["release"] is not None:
         return found["release"]
+    if not whole(body) and len(body) < MAX_FILING_BYTES:
+        # An answer that arrived whole and is no filing (an error page sent
+        # with status 200): "no press release" would be recorded for good.
+        raise EdgarError(f"what the SEC sent for filing {accession} is not a filing")
     return pick_release(split_documents(_decode(body)), kind)
 
 
@@ -736,6 +747,19 @@ class Archive:
 
     def tickers(self) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM tickers ORDER BY ticker", self.db)
+
+    def covered_tickers(self) -> list[str]:
+        """The tickers whose company the SEC knows and whose filings have been listed.
+
+        Only for these does "no announcement in the archive" mean that there
+        was none. A ticker the SEC's records could not be matched to, or one
+        not listed yet, is left blank in the daily table.
+        """
+        rows = self.db.execute(
+            "SELECT t.ticker FROM tickers t JOIN companies c ON c.cik = t.cik "
+            "WHERE c.names != '[]' ORDER BY t.ticker"
+        ).fetchall()
+        return [str(ticker) for (ticker,) in rows]
 
     def companies_to_list(self, refresh: bool) -> list[tuple[int, str]]:
         """``(cik, first day needed)`` of the companies whose filings must be listed.
@@ -884,19 +908,23 @@ class Archive:
         self, accession: str, scorer: str, scores: dict, input_tokens: int, output_tokens: int
     ) -> None:
         values = [int(scores[name]) for name in rules.FIELDS]
+        usable = int(bool(scores.get("usable", True)))
+        self._put_score(accession, scorer, usable, values, input_tokens, output_tokens)
+
+    def _put_score(
+        self,
+        accession: str,
+        scorer: str,
+        usable: int,
+        values: list[int],
+        input_tokens: int,
+        output_tokens: int,
+    ) -> None:
         marks = ", ".join("?" * (len(values) + 6))
         with self.db:
             self.db.execute(
                 f"INSERT OR REPLACE INTO scores VALUES ({marks})",
-                (
-                    accession,
-                    scorer,
-                    int(bool(scores.get("usable", True))),
-                    *values,
-                    int(input_tokens),
-                    int(output_tokens),
-                    _now(),
-                ),
+                (accession, scorer, usable, *values, int(input_tokens), int(output_tokens), _now()),
             )
 
     def add_unreadable(
@@ -908,13 +936,9 @@ class Archive:
         text is out of the daily table either way, but this one can be asked
         for again (``texts_without_score(retry_unreadable=True)``).
         """
-        blank = dict.fromkeys(rules.FIELDS, 0)
-        self.add_score(accession, scorer, blank, input_tokens, output_tokens)
-        with self.db:
-            self.db.execute(
-                "UPDATE scores SET usable = ? WHERE accession = ? AND scorer = ?",
-                (UNREADABLE, accession, scorer),
-            )
+        # One write: stopped half-way, zeros must never be left standing as scores.
+        blank = [0] * len(rules.FIELDS)
+        self._put_score(accession, scorer, UNREADABLE, blank, input_tokens, output_tokens)
 
     def unreadable(self, scorer: str) -> int:
         return int(
@@ -1056,7 +1080,7 @@ def download(
         return cik, since, OK, filings, names
 
     try:
-        results = _parallel(listing, todo, workers)
+        results = _parallel(listing, todo, workers, sec.halt)
         for number, (cik, since, status, filings, names) in enumerate(results, 1):
             if status == "failed":
                 done["companies_failed"] += 1  # not recorded: the next run lists it again
@@ -1092,7 +1116,7 @@ def download(
             except EdgarError:
                 return accession, "failed", None
 
-        results = _parallel(release, wanted, workers)
+        results = _parallel(release, wanted, workers, sec.halt)
         for number, (accession, status, found) in enumerate(results, 1):
             if status == "failed":
                 done["failed"] += 1  # not recorded: the next run tries it again
@@ -1119,11 +1143,13 @@ def download(
     return done
 
 
-def _parallel(work: Callable, jobs: list, workers: int):
+def _parallel(work: Callable, jobs: list, workers: int, on_error: Callable | None = None):
     """Run ``work`` over ``jobs`` on a few threads and yield results as they finish.
 
     At most a few jobs per thread are waiting at any time, so that stopping
-    the program does not leave thousands of requests in flight.
+    the program does not leave thousands of requests in flight. ``on_error``
+    is called as soon as anything goes wrong (Ctrl-C too), before the threads
+    are waited for: it is the place to tell the jobs under way to give up.
     """
     if not jobs:
         return
@@ -1142,6 +1168,11 @@ def _parallel(work: Callable, jobs: list, workers: int):
                 finished, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in finished:
                     yield future.result()
+        except BaseException:
+            # Also when the caller stops taking results (GeneratorExit).
+            if on_error is not None:
+                on_error()
+            raise
         finally:
             for future in pending:
                 future.cancel()
@@ -1154,19 +1185,43 @@ def scorer_name(model: str) -> str:
 
 
 def build_table(
-    archive: Archive, prices: pd.DataFrame, scorer: str, *, partial: bool = False
+    archive: Archive,
+    prices: pd.DataFrame,
+    scorer: str,
+    *,
+    kinds: tuple[str, ...] | None = None,
+    partial: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     """The daily table for ``prices`` from the scores of ``scorer``, and a summary of it.
 
-    A kind of announcement goes into the table when the scorer has scored
-    any of it. If texts of such a kind are still waiting to be scored, the
-    table would have holes that look like "no announcement", so this refuses
-    unless ``partial`` is given. The finished table is put through
-    ``data.announcements.check_point_in_time``; a failure raises ``EdgarError``.
+    Without ``kinds`` a kind of announcement goes into the table when the
+    scorer has scored any of it; with ``kinds`` exactly those go in, and one
+    of them without any score is an error. If texts of a kind in the table
+    are still waiting to be scored, the table would have holes that look like
+    "no announcement", so this refuses unless ``partial`` is given. The
+    finished table is put through ``data.announcements.check_point_in_time``;
+    a failure raises ``EdgarError``.
     """
     scored = archive.scored(scorer)
     with_score = scored.dropna(subset=list(rules.FIELDS))
-    kinds = tuple(kind for kind in rules.KINDS if (with_score["kind"] == kind).any())
+    has_scores = tuple(kind for kind in rules.KINDS if (with_score["kind"] == kind).any())
+    if kinds is None:
+        kinds = has_scores
+    else:
+        kinds = tuple(kind for kind in rules.KINDS if kind in kinds)
+        missing = [kind for kind in kinds if kind not in has_scores]
+        if missing and has_scores:
+            raise EdgarError(
+                f"{scorer} has no usable score for any announcement of the kind "
+                f"{' or '.join(missing)} in {archive.path}, so --kinds {','.join(kinds)} "
+                f"cannot be built. Scored kinds: {', '.join(has_scores)}. Score them with "
+                f"`python -m agent.text_scoring --kinds {','.join(kinds)}`, or leave --kinds "
+                "out to build from what is scored."
+            )
+        if missing:
+            kinds = ()
+        scored = scored[scored["kind"].isin(kinds)]
+        with_score = with_score[with_score["kind"].isin(kinds)]
     if not kinds:
         known = ", ".join(f"{name} ({n:,})" for name, n in archive.scorers().items()) or "none"
         if scorer in archive.scorers():
@@ -1184,15 +1239,24 @@ def build_table(
     not_fetched = counts["filings"] - counts["fetched"]
     not_listed = len(archive.companies_to_list(refresh=False))
     if (waiting or not_fetched or not_listed) and not partial:
+        asked = ",".join(kinds)
+        only = ""
+        if len(kinds) > 1:
+            only = (
+                f" To leave a kind out of the table, name the ones to keep: `--build --kinds "
+                f"{rules.EARNINGS}`."
+            )
         raise EdgarError(
             f"{not_listed:,} companies of the price cache have not had their filings listed, "
-            f"{not_fetched:,} announcements are not downloaded yet and {waiting:,} are not "
-            "scored yet. A table built now would have holes that look like days without "
-            "news. Finish the download (`python -m data.edgar`) and the scoring (`python -m "
-            "agent.text_scoring`), or build what there is with --partial."
+            f"{not_fetched:,} announcements ({asked}) are not downloaded yet and {waiting:,} "
+            "are not scored yet. A table built now would have holes that look like days "
+            f"without news. Finish the download (`python -m data.edgar --kinds {asked}`) and "
+            f"the scoring (`python -m agent.text_scoring --kinds {asked}`), or build what "
+            f"there is with --partial.{only}"
         )
-    panel, notes = rules.build_panel(prices, scored, kinds=kinds)
-    check = rules.check_point_in_time(prices, scored, panel, kinds=kinds)
+    covered = archive.covered_tickers()
+    panel, notes = rules.build_panel(prices, scored, kinds=kinds, covered=covered)
+    check = rules.check_point_in_time(prices, scored, panel, kinds=kinds, covered=covered)
     if not check["ok"]:
         first = check["violations"][0]
         raise EdgarError(
@@ -1235,6 +1299,9 @@ def build_table(
         "companies_not_listed": int(not_listed),
         "not_downloaded": int(not_fetched),
         "not_scored": int(waiting),
+        # Answers that could not be read twice: out of the table, like a text
+        # the model could not use. `--retry-unreadable` asks for them again.
+        "unreadable": archive.unreadable(scorer),
         "coverage": {str(name): round(float(share), 4) for name, share in filled.items()},
         "coverage_column": str(lead),
         "coverage_by_year": coverage_by_year,
@@ -1263,6 +1330,12 @@ def format_build_summary(summary: dict) -> str:
             f"  PARTIAL: {summary.get('companies_not_listed', 0):,} companies were not "
             f"listed, {summary['not_downloaded']:,} announcements not downloaded and "
             f"{summary['not_scored']:,} not scored when this was built."
+        )
+    if summary.get("unreadable"):
+        lines.append(
+            f"  {summary['unreadable']:,} answers of the model could not be read and are left "
+            "out, like a text without news. `python -m agent.text_scoring --retry-unreadable` "
+            "asks for them again."
         )
     check = summary["point_in_time_check"]
     lines.append(
@@ -1332,10 +1405,11 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--kinds",
         type=_parse_kinds,
-        default=(rules.EARNINGS,),
+        default=None,
         metavar="LIST",
         help="which announcements: earnings (quarterly results), other (every other press "
-        "release), or both as earnings,other (default: earnings)",
+        "release), or both as earnings,other (default: earnings; with --build or --status: "
+        "the kinds that have been scored)",
     )
     parser.add_argument(
         "--limit",
@@ -1405,8 +1479,9 @@ def main(argv=None) -> int:
                 if args.build:
                     raise
                 scorer = None  # several models' scores: no matter for a download
+            asked = args.kinds or (rules.EARNINGS,)
             if args.status:
-                kinds = _status_kinds(archive, args.kinds)
+                kinds = args.kinds or _status_kinds(archive)
                 print(format_status(archive.counts(kinds, scorer), kinds, scorer))
                 return 0
             panel = cached_panel(raw, directory)
@@ -1417,7 +1492,9 @@ def main(argv=None) -> int:
             companies = read_companies(sharadar.find_raw(raw, "tickers"))
             n = archive.set_tickers(companies, scope(panel))
             if args.build:
-                table, summary = build_table(archive, panel, scorer, partial=args.partial)
+                table, summary = build_table(
+                    archive, panel, scorer, kinds=args.kinds, partial=args.partial
+                )
                 store.save_announcements(table, directory)
                 sharadar.add_to_meta(directory, summary, "announcements")
                 print(format_build_summary(summary))
@@ -1434,13 +1511,13 @@ def main(argv=None) -> int:
             done = download(
                 archive,
                 Sec(user_agent),
-                kinds=args.kinds,
+                kinds=asked,
                 refresh=args.refresh,
                 limit=args.limit,
                 workers=args.workers,
             )
-            counts = archive.counts(args.kinds, scorer)
-            print(format_status(counts, args.kinds, scorer))
+            counts = archive.counts(asked, scorer)
+            print(format_status(counts, asked, scorer))
             if done["companies_failed"]:
                 print(
                     f"The filings of {done['companies_failed']:,} companies could not be "
@@ -1499,17 +1576,15 @@ def archive_problem(path: Path, error: Exception) -> str:
     return f"the archive {path} could not be read or written: {error}"
 
 
-def _status_kinds(archive: Archive, asked: tuple[str, ...]) -> tuple[str, ...]:
-    """The kinds to report on: the ones asked for, or all that have texts."""
-    if asked != (rules.EARNINGS,):
-        return asked
+def _status_kinds(archive: Archive) -> tuple[str, ...]:
+    """The kinds to report on when none was asked for: all that have texts."""
     found = {
         str(kind)
         for (kind,) in archive.db.execute(
             "SELECT DISTINCT f.kind FROM filings f JOIN texts x ON x.accession = f.accession"
         )
     }
-    return tuple(kind for kind in rules.KINDS if kind in found) or asked
+    return tuple(kind for kind in rules.KINDS if kind in found) or (rules.EARNINGS,)
 
 
 DEFAULT_MODEL = "claude-haiku-5-5"

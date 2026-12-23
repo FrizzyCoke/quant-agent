@@ -189,9 +189,11 @@ ANNOUNCEMENTS = """\
 - prices also has scores of company announcements as columns ({columns}). The harness, not \
 the strategy, decides what a row holds. {rule}. So reading such a column on its own row, or \
 on earlier rows of the same ticker, is not look-ahead by date. The numbers themselves are \
-another matter. Each is a whole number that a language model gave after reading the \
-company's press release, with the company's name, its symbol and every calendar year hidden: \
-tone, surprise and outlook from -2 to 2, hype and risk from 0 to 2. Source: {source}. That \
+another matter. They come from whole numbers that a language model gave after reading the \
+company's press release, with the company's name, its symbol and the calendar years hidden \
+as far as plain rules can find them: tone, surprise and outlook from -2 to 2, hype and risk \
+from 0 to 2 (the news_text_ columns are means of several, and earn_text_tone_change is a \
+difference of two). Source: {source}. That \
 model was trained on text written after most of these announcements. It may have recognised \
 a company and its quarter in spite of the hiding and scored the text knowing what followed, \
 and no check of the harness can see that: the replay checks cover dates, not what the scorer \

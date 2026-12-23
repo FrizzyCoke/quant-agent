@@ -13,6 +13,7 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -319,6 +320,18 @@ def test_the_older_files_are_read_only_as_far_back_as_needed():
     assert fake.calls[0] == "https://data.sec.gov/submissions/CIK0000001111.json"
 
 
+def test_an_older_list_the_sec_does_not_find_is_a_fault_not_an_unknown_company(archive):
+    pages = make_pages()
+    del pages[edgar.OLDER_SUBMISSIONS_URL.format(name="CIK0000001111-submissions-001.json")]
+    sec, _ = make_sec(pages)
+    with pytest.raises(edgar.EdgarError, match="older filings") as caught:
+        edgar.list_filings(sec, 1111, "2015-01-01")
+    assert not isinstance(caught.value, edgar.NotFound)
+    done = edgar.download(archive, sec, say=lambda line: None)
+    assert done["companies_failed"] == 1 and done["companies_missing"] == 1  # GAMA only
+    assert 1111 in [cik for cik, _ in archive.companies_to_list(refresh=False)]
+
+
 # --- reading a filing ----------------------------------------------------------------------
 def test_a_filing_is_split_into_its_documents():
     raw = filing_text("0001111111-18-000002", "Acme Holdings", 2018)
@@ -459,6 +472,34 @@ def test_half_a_filing_is_not_taken_for_a_filing_without_a_press_release(archive
     looked_at = {row[0] for row in archive.db.execute("SELECT accession FROM texts")}
     assert "0001111111-17-000001" not in looked_at
     sec, _ = make_sec({**pages, url: whole})
+    assert edgar.download(archive, sec, say=lambda line: None)["texts"] == 1
+
+
+class Sized(FakeSec):
+    """A made-up SEC that states the length of every answer, as the real one mostly does."""
+
+    def __call__(self, request, timeout=None):
+        response = super().__call__(request, timeout)
+        response.headers = {"Content-Length": str(len(response.getvalue()))}
+        return response
+
+
+def test_a_whole_answer_that_is_no_filing_is_not_taken_for_one_without_a_press_release(archive):
+    # An error page sent as a normal answer, complete and with its length
+    # stated. Recorded as "no press release", it would never be asked for again.
+    pages = make_pages()
+    accession = "0001111111-17-000001"
+    url = filing_url(1111, accession)
+    real = pages[url]
+    pages[url] = "<html><body><h1>Request Rate Threshold Exceeded</h1></body></html>"
+    sec = edgar.Sec(AGENT, opener=Sized(pages), sleep=lambda s: None)
+    with pytest.raises(edgar.EdgarError, match="is not a filing"):
+        edgar.fetch_release(sec, 1111, accession, A.EARNINGS)
+    done = edgar.download(archive, sec, say=lambda line: None)
+    assert done["failed"] == 1 and done["no_release"] == 1
+    looked_at = {row[0] for row in archive.db.execute("SELECT accession FROM texts")}
+    assert accession not in looked_at
+    sec = edgar.Sec(AGENT, opener=Sized({**pages, url: real}), sleep=lambda s: None)
     assert edgar.download(archive, sec, say=lambda line: None)["texts"] == 1
 
 
@@ -710,6 +751,34 @@ def test_a_network_that_is_down_stops_the_download_after_a_few_failures(archive,
     assert archive.counts(BOTH)["fetched"] <= 1  # only the one the SEC does not have
 
 
+def test_jobs_under_way_are_told_to_give_up_before_they_are_waited_for():
+    # Ctrl-C with the network down: the requests in flight must hear of it at
+    # once, not after each has sat out its own waits.
+    halted = threading.Event()
+    heard: list[bool] = []
+
+    def work(job: int) -> int:
+        if job == 0:
+            raise KeyboardInterrupt
+        heard.append(halted.wait(20))
+        return job
+
+    with pytest.raises(KeyboardInterrupt):
+        list(edgar._parallel(work, list(range(4)), 2, halted.set))
+    assert halted.is_set() and all(heard)
+
+    # The same when the caller stops taking results.
+    halted.clear()
+    results = edgar._parallel(lambda job: job, list(range(8)), 2, halted.set)
+    assert next(results) in range(8)
+    results.close()
+    assert halted.is_set()
+    # A run that ends by itself tells nobody to give up.
+    halted.clear()
+    assert sorted(edgar._parallel(lambda job: job, list(range(8)), 2, halted.set)) == list(range(8))
+    assert not halted.is_set()
+
+
 def test_a_refusal_by_the_sec_stops_the_download(archive):
     pages = make_pages()
     pages[filing_url(1111, "0001111111-17-000001")] = http_error(403)
@@ -940,7 +1009,10 @@ def test_scores_that_are_all_unusable_are_told_apart_from_no_scores(archive):
 def test_an_answer_that_could_not_be_read_counts_as_done_until_asked_for_again(archive):
     sec, _ = make_sec(make_pages())
     edgar.download(archive, sec, say=lambda line: None)
+    writes = archive.db.total_changes
     archive.add_unreadable("0001111111-18-000002", SCORER, 3000, 40)
+    # One write: a program stopped half-way must not leave zeros standing as scores.
+    assert archive.db.total_changes == writes + 1
     score(archive, "0001111111-17-000001", usable=False)
     kinds = (A.EARNINGS,)
     assert len(archive.texts_without_score(kinds, SCORER)) == 1
@@ -955,7 +1027,9 @@ def test_a_table_with_holes_is_refused_unless_asked_for(scored_archive):
     scored_archive.db.execute("DELETE FROM scores WHERE accession = ?", ("0001111111-17-000001",))
     scored_archive.db.execute("DELETE FROM texts WHERE accession = ?", ("0002222222-18-000002",))
     scored_archive.db.commit()
-    with pytest.raises(edgar.EdgarError, match=r"1 announcements are not downloaded.*1 are not"):
+    with pytest.raises(
+        edgar.EdgarError, match=r"1 announcements \(earnings\) are not downloaded.*1 are not"
+    ):
         edgar.build_table(scored_archive, prices, SCORER)
     panel, summary = edgar.build_table(scored_archive, prices, SCORER, partial=True)
     assert summary["partial"] and summary["not_scored"] == 1 and summary["not_downloaded"] == 1
@@ -963,7 +1037,21 @@ def test_a_table_with_holes_is_refused_unless_asked_for(scored_archive):
     assert np.isnan(panel.loc[(pd.Timestamp("2017-10-27"), "ACME"), "earn_text_tone"])
 
 
-def test_other_news_enters_the_table_once_some_of_it_is_scored(archive):
+def test_answers_that_could_not_be_read_are_counted_in_the_summary(scored_archive):
+    _, summary = edgar.build_table(scored_archive, make_prices(), SCORER)
+    assert summary["unreadable"] == 0
+    assert "could not be read" not in edgar.format_build_summary(summary)
+    scored_archive.add_unreadable("0001111111-16-000009", SCORER, 3000, 40)
+    _, summary = edgar.build_table(scored_archive, make_prices(), SCORER)
+    assert summary["unreadable"] == 1 and summary["partial"] is False
+    printed = edgar.format_build_summary(summary)
+    assert "1 answers of the model could not be read" in printed
+    assert "--retry-unreadable" in printed
+
+
+@pytest.fixture
+def both_kinds(archive):
+    """Results and other news downloaded and scored for ACME."""
     pages = make_pages()
     accession = "0001111111-18-000003"
     pages[filing_url(1111, accession)] = filing_text(accession, "Acme Holdings", 2018)
@@ -971,9 +1059,50 @@ def test_other_news_enters_the_table_once_some_of_it_is_scored(archive):
     edgar.download(archive, sec, kinds=BOTH, say=lambda line: None)
     for found in archive.texts_without_score(BOTH, SCORER)["accession"]:
         score(archive, found, tone=1)
-    panel, summary = edgar.build_table(archive, make_prices(), SCORER)
+    return archive
+
+
+def test_other_news_enters_the_table_once_some_of_it_is_scored(both_kinds):
+    panel, summary = edgar.build_table(both_kinds, make_prices(), SCORER)
     assert summary["kinds"] == list(BOTH) and list(panel.columns) == list(A.COLUMNS)
     assert panel.loc[(pd.Timestamp("2018-11-06"), "ACME"), "news_text_count"] == 1
+
+
+def test_no_news_is_zero_only_for_a_company_whose_filings_were_listed(both_kinds):
+    panel, _ = edgar.build_table(both_kinds, make_prices(), SCORER)
+    day = pd.Timestamp("2019-06-03")
+    assert both_kinds.covered_tickers() == ["ACMB", "ACME", "BETA"]
+    assert panel.loc[(day, "BETA"), "news_text_count"] == 0  # listed: nothing was filed
+    # GAMA's number is one the SEC does not know: nothing was looked at.
+    assert panel.xs("GAMA", level="ticker").isna().all().all()
+
+
+def test_the_table_can_be_built_from_the_kinds_that_are_named(both_kinds):
+    prices = make_prices()
+    panel, summary = edgar.build_table(both_kinds, prices, SCORER, kinds=(A.EARNINGS,))
+    assert summary["kinds"] == [A.EARNINGS] and list(panel.columns) == list(A.EARNINGS_COLUMNS)
+    # A trial of twenty other announcements must not stand in the way of the
+    # results table: one more text of other news, not scored.
+    both_kinds.add_filings(
+        1111,
+        "2015-01-01",
+        [dict(accession="0001111111-18-000007", filed="2018-11-20", accepted="", items="8.01")],
+        ["Acme Holdings, Inc."],
+    )
+    both_kinds.add_text("0001111111-18-000007", edgar.OK, "EX-99.1", "A plant opened. " * 40)
+    with pytest.raises(edgar.EdgarError, match=r"1 are not scored.*--build --kinds earnings"):
+        edgar.build_table(both_kinds, prices, SCORER)
+    panel, summary = edgar.build_table(both_kinds, prices, SCORER, kinds=(A.EARNINGS,))
+    assert summary["partial"] is False and "news_text_count" not in panel.columns
+    panel, summary = edgar.build_table(both_kinds, prices, SCORER, kinds=BOTH, partial=True)
+    assert summary["partial"] and summary["not_scored"] == 1
+
+
+def test_a_named_kind_without_any_score_is_refused(scored_archive):
+    with pytest.raises(edgar.EdgarError, match="no usable score for any announcement of the kind"):
+        edgar.build_table(scored_archive, make_prices(), SCORER, kinds=BOTH)
+    with pytest.raises(edgar.EdgarError, match="no usable score for any announcement of the kind"):
+        edgar.build_table(scored_archive, make_prices(), SCORER, kinds=(A.OTHER,))
 
 
 def test_without_scores_the_build_says_what_there_is(scored_archive):
@@ -1174,7 +1303,15 @@ def test_the_three_commands_make_a_table_the_loader_reads(setup, capsys):
 
     meta = store.read_meta()["announcements"]
     assert meta["scorer"] == SCORER and meta["kinds"] == [A.EARNINGS]
-    assert meta["source"] == edgar.SOURCE and "built_at_utc" in meta
+    # The source names the model: it is shown wherever the columns are described.
+    assert meta["source"].startswith(edgar.SOURCE) and meta["source"].endswith(MODEL)
+    assert "built_at_utc" in meta and meta["unreadable"] == 0
+
+    # --kinds on the build: a kind that was never scored is refused by name.
+    assert edgar.main([*setup["args"], "--build", "--kinds", "earnings,other"]) == 2
+    assert "no usable score for any announcement of the kind other" in capsys.readouterr().err
+    assert edgar.main([*setup["args"], "--build", "--kinds", "earnings"]) == 0
+    assert "look-ahead check passed" in capsys.readouterr().out
     assert max(meta["coverage_by_year"]) == "2023"
 
 

@@ -200,7 +200,7 @@ class Backend:
         universe further; naming a ticker of the other kind is an error.
 
         ``groups`` names the groups of columns to add (``"fundamentals"``,
-        ``"events"``): the panel then has them as further columns, on the
+        ``"events"``, ``"announcements"``): the panel then has them as further columns, on the
         same rows, in the fixed order of ``COLUMN_GROUPS``. Without, it is
         exactly the price panel: nothing else is read.
         """

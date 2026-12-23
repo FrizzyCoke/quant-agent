@@ -61,10 +61,12 @@ and compares.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -269,14 +271,23 @@ _LEGAL_FORMS: dict[str, str] = {
     "com": r"com",
 }
 _NAME_ENDINGS = frozenset(_LEGAL_FORMS)
-# The ones written with a full stop, which then belongs to the name.
-_ABBREVIATIONS = frozenset("inc corp co cos ltd".split())
 # What may follow any form of a name and still be part of it: "Acme" in the
 # list of names hides "Acme Corporation" in the text too.
+# Only a short form takes a full stop with it: the one after "Inc." is the
+# name's, the one after "Company." ends the sentence.
 _LEGAL_TAIL = (
-    r"(?:[\s,]{1,3}(?:incorporated|inc|corporation|corp|company|companies|cos|co|limited|ltd|"
-    r"l\.?l\.?c|plc|holdings|group)(?![0-9A-Za-z\-])\.?)*"
+    r"(?:[\s,]{1,3}(?:(?:inc|corp|cos|co|ltd|l\.?l\.?c)(?![0-9A-Za-z\-])\.?"
+    r"|(?:incorporated|corporation|company|companies|limited|plc|holdings|group)"
+    r"(?![0-9A-Za-z\-])))*"
 )
+# The same for a name's own last word: "Walt Disney Co." and "Walt Disney Company".
+_WITH_STOP = {
+    "inc": r"(?:inc\.?|incorporated)",
+    "corp": r"(?:corp\.?|corporation)",
+    "co": r"(?:co\.?|company)",
+    "cos": r"(?:cos\.?|companies)",
+    "ltd": r"(?:ltd\.?|limited)",
+}
 # Words of a company's name that are no use alone: "Southern" is not "the
 # Southern Company" when the text says "Southern California". They still hide
 # the name as part of its longer forms.
@@ -301,7 +312,7 @@ _GENERIC_WORDS = frozenset(
     "instruments semiconductor semiconductors micro interactive entertainment automotive "
     "aerospace defense transportation logistics shipping marine mining gold silver petroleum "
     "natural exploration production drilling pipeline utilities usa class common stock "
-    "shares fund funds income growth value total best big blue core one two three "
+    "shares fund funds income growth value total best big blue core one two three states "
     # Places: "Texas Instruments" is a name, "Dallas, Texas" is not.
     "alabama alaska arizona arkansas california colorado connecticut delaware florida georgia "
     "hawaii idaho illinois indiana iowa kansas kentucky louisiana maine maryland massachusetts "
@@ -385,9 +396,13 @@ class NameForm:
     """One way a company's name may be written, as a pattern to find it."""
 
     pattern: re.Pattern
-    # One everyday-looking word ("Target"): its lower-case use is left alone
-    # when the text also has it with a capital.
-    single_word: bool = False
+    # One word of the name on its own ("Target"; "Third" of "Fifth Third").
+    # Such a word is also an everyday word, so it is hidden only where the
+    # text uses it as a name (see ``_hide_names``).
+    lone_word: bool = False
+    # A long lone word: hidden wherever it has a capital, also in a text that
+    # never uses it in mid-sentence.
+    strong: bool = False
 
 
 def _token_pattern(token: str) -> str:
@@ -402,19 +417,35 @@ def _token_pattern(token: str) -> str:
 
 # What may stand between the words of a name: spaces, "&", "and", a dash, "!", "*".
 _BETWEEN = r"(?:[\s.,&'\u2019!*/\-\u2010-\u2015]|and(?=\s)){0,5}"
+_SMALL_WORDS = frozenset("the of and for in at on by to a an".split())
+_LEGAL_WORD = re.compile(
+    r"\b(?:incorporated|inc|corporation|corp|company|companies|cos|co|limited|ltd|llc|plc|"
+    r"holdings|group)\b",
+    re.IGNORECASE,
+)
+
+
+def _distinctive(word: str) -> bool:
+    """Not a word that any company might have in its name, and not an everyday one."""
+    return (
+        word.isalpha()
+        and word not in _GENERIC_WORDS
+        and word not in _NAME_ENDINGS
+        and word not in _COMMON_WORDS
+    )
 
 
 def name_patterns(names: list[str]) -> list[NameForm]:
     """Patterns that find a company's own name in a text, the longest first.
 
-    For "WALT DISNEY CO" these are the full name, "Walt Disney", "Disney"
-    alone (a word of the name that is not an everyday business word) and the
-    initials "WD". A legal ending may follow any of them ("Disney Company").
-    Words such as "General" or "Southern" hide nothing on their own, so that
+    For "WALT DISNEY CO" these are the full name, "Walt Disney", the lone
+    words "Disney" and "Walt", and the initials "WD". A legal ending may
+    follow any of them ("Disney Company"). Words that many companies share
+    ("General", "Southern", "Bank") are never a form on their own, so that
     "The Southern Co" does not hide "Southern California".
     """
     long_forms: set[tuple[str, ...]] = set()
-    words: set[str] = set()
+    words: dict[str, bool] = {}
     initials: set[str] = set()
     for name in names:
         tokens = _name_tokens(name)
@@ -427,49 +458,128 @@ def name_patterns(names: list[str]) -> list[NameForm]:
         while len(short) > 1 and short[-1] in _NAME_ENDINGS:
             short = short[:-1]
             long_forms.add(tuple(short))
-        if len(short) >= 3:
-            long_forms.add(tuple(short[:2]))  # "Walt Disney", "Wal-Mart", "E*TRADE"
-        for position, word in enumerate(short):
-            usable = word.isalpha() and word not in _GENERIC_WORDS and word not in _NAME_ENDINGS
-            if usable and word not in _COMMON_WORDS and len(word) >= (3 if position == 0 else 5):
-                words.add(word)
+        # "Walt Disney", "Wal-Mart", "E*TRADE": the first two words of a longer
+        # name, unless they are words any company might have ("United States"
+        # of "United States Steel", "Bank of" of "Bank of New York Mellon").
+        if len(short) >= 3 and any(_distinctive(word) for word in short[:2]):
+            if not any(word in _SMALL_WORDS for word in short[:2]):
+                long_forms.add(tuple(short[:2]))
+        for word in short:
+            if _distinctive(word) and len(word) >= 3:
+                words[word] = len(word) >= 6
         letters = "".join(w[0] for w in short if w not in ("of", "and", "the", "for"))
         if len(short) >= 2 and 2 <= len(letters) <= 4 and letters.isalnum():
             initials.add(letters.upper())
     forms: list[NameForm] = []
     seen: set[str] = set()
 
-    def add(body: str, *, exact_case: bool, single_word: bool, glued: bool = False) -> None:
+    def add(body: str, *, exact_case: bool, lone: bool = False, strong: bool = False) -> None:
         if body in seen:
             return
         seen.add(body)
-        inner = body if exact_case else f"(?i:(?:the\\s+)?{body}{_LEGAL_TAIL})"
-        # "AcmeCare": a name glued to the next capitalised word is still the name.
-        end = r"(?:(?![0-9A-Za-z])|(?=[A-Z][a-z]))" if glued else r"(?![0-9A-Za-z])"
-        forms.append(NameForm(re.compile(rf"(?<![0-9A-Za-z]){inner}{end}"), single_word))
+        if exact_case:
+            # "3M" is the company, "$3M" is three million.
+            pattern = rf"(?<![0-9A-Za-z$\u20ac\u00a3.,]){body}(?![0-9A-Za-z])"
+        elif lone:
+            # "AcmeCare": a name glued to the next capitalised word is still the name.
+            pattern = (
+                rf"(?<![0-9A-Za-z])(?P<word>(?i:{body}))(?P<tail>(?i:{_LEGAL_TAIL}))"
+                r"(?:(?![0-9A-Za-z])|(?=[A-Z][a-z]))"
+            )
+        else:
+            pattern = rf"(?<![0-9A-Za-z])(?i:(?:the\s+)?{body}{_LEGAL_TAIL})(?![0-9A-Za-z])"
+        forms.append(NameForm(re.compile(pattern), lone, strong))
 
     for form in sorted(long_forms, key=lambda found: (-len(" ".join(found)), found)):
-        legal = all(word in _NAME_ENDINGS or word in ("the", "of", "and") for word in form)
-        if legal or (len(form) == 1 and form[0] in _GENERIC_WORDS):
-            continue  # "Trust Co" and "General" hide nothing; "General Motors" does
         letters = "".join(form)
-        if len(form) == 1 and (len(letters) < 4 or not letters.isalpha()):
-            # "HP", "3M": too short to match in any case; only as written.
-            if len(letters) >= 2 and letters.upper() not in _NOT_INITIALS:
-                add(re.escape(letters.upper()), exact_case=True, single_word=False)
-            continue
-        body = _BETWEEN.join(_token_pattern(word) for word in form)
-        stop = r"\.?" if form[-1] in _ABBREVIATIONS else ""
-        add(body + stop, exact_case=False, single_word=len(form) == 1, glued=len(form) == 1)
+        if len(form) == 1:
+            if letters in words:
+                continue  # a lone word: below, with the rule for lone words
+            if len(letters) < 4 or not letters.isalpha():
+                # "HP", "3M": too short to match in any case; only as written.
+                if len(letters) >= 2 and letters.upper() not in _NOT_INITIALS:
+                    add(re.escape(letters.upper()), exact_case=True)
+            continue  # "General", "Trust": hides nothing alone
+        if all(word in _NAME_ENDINGS or word in _SMALL_WORDS for word in form):
+            continue  # "Trust Co" hides nothing; "General Motors" does
+        parts = [_token_pattern(word) for word in form]
+        if form[-1] in _WITH_STOP:
+            parts[-1] = _WITH_STOP[form[-1]]
+        add(_BETWEEN.join(parts), exact_case=False)
     for word in sorted(words, key=lambda found: (-len(found), found)):
-        add(_token_pattern(word), exact_case=False, single_word=True, glued=True)
+        add(_token_pattern(word), exact_case=False, lone=True, strong=words[word])
     for letters in sorted(initials, key=lambda found: (-len(found), found)):
         if letters not in _NOT_INITIALS:
             # "J&J", "P&G", "G.E."
-            add(
-                r"(?:\s?&\s?|\.)?".join(map(re.escape, letters)), exact_case=True, single_word=False
-            )
+            add(r"(?:\s?&\s?|\.)?".join(map(re.escape, letters)), exact_case=True)
     return forms
+
+
+_AFTER_SMALL_LETTERS = re.compile(r"(?:^|[^A-Za-z])[a-z]+,?[ ]$")
+# What a company does in its own press release, right after its name.
+_DOES = re.compile(
+    r"(?:['\u2019]s)?[ ](?:said|says|announced|announces|reported|reports|expects|expected|"
+    r"today|also|will|has|had|is|was|plans|believes|continues|continued|delivered|added|grew|"
+    r"completed|launched|opened|shipped|recorded|generated|ended|declared|returned|"
+    r"repurchased|intends|anticipates|remains|operates|posted|earned|achieved)\b"
+)
+
+
+def _hide_lone_word(text: str, form: NameForm) -> str:
+    """Hide one word of a company's name where the text uses it as the name.
+
+    "Target" is a retailer and "our target" is not; "Third" is half of "Fifth
+    Third" and "third quarter" is not. A word written small is left alone. A
+    word with a capital is hidden when the text shows it to be the name:
+    somewhere it stands in mid-sentence after a word in small letters ("said
+    Target"), or before what a company does ("Target said"), or in capitals
+    in a line that is not all capitals ("TARGET"), or with "'s", or with
+    "Inc." or the like behind it, or glued to another word ("TargetCare"). Without
+    such a place only a long word is hidden ("Verizon Reports ..."), so that
+    the "Third" which begins a sentence stays.
+    A company that writes its own name small ("lululemon's") is hidden in
+    small letters too.
+    """
+    found = list(form.pattern.finditer(text))
+    if not found:
+        return text
+
+    def facts(match: re.Match) -> tuple[bool, bool]:
+        word = match.group("word")
+        capital = word != word.lower()
+        after = text[match.end("word") : match.end("word") + 2]
+        owned = after in ("'s", "\u2019s")
+        legal = bool(match.group("tail"))
+        if owned or legal:
+            return capital, True
+        if not capital:
+            return capital, False
+        middle = _AFTER_SMALL_LETTERS.search(text[max(0, match.start() - 24) : match.start()])
+        does = _DOES.match(text, match.end("word"))
+        glued = text[match.end("word") : match.end("word") + 1].isalpha()
+        shouted = False
+        if len(word) >= 4 and word == word.upper():
+            start = text.rfind("\n", 0, match.start()) + 1
+            end = text.find("\n", match.end())
+            line = text[start : len(text) if end < 0 else end]
+            shouted = line != line.upper()
+        return capital, bool(middle or does or glued or shouted)
+
+    seen = [facts(match) for match in found]
+    as_name = form.strong or any(capital and shown for capital, shown in seen)
+    small_too = any(not capital and shown for capital, shown in seen)
+    if not (as_name or small_too):
+        return text
+
+    def company(match: re.Match) -> str:
+        word = match.group("word")
+        capital = word != word.lower()
+        if not (as_name if capital else small_too):
+            return match.group(0)
+        after = text[match.end() : match.end() + 1]
+        return COMPANY + (" " if after.isalpha() else "")
+
+    return form.pattern.sub(company, text)
 
 
 def _hide_names(text: str, names: list[str], tickers: list[str]) -> str:
@@ -477,38 +587,41 @@ def _hide_names(text: str, names: list[str], tickers: list[str]) -> str:
     text = _SYMBOL_IN_BRACKETS.sub(f"({SYMBOL})", text)
     text = _SYMBOL_PLAIN.sub(SYMBOL, text)
     text = _SYMBOL_NAMED.sub(lambda found: f"{found.group(1)}{found.group(2)}{SYMBOL}", text)
+    # Longer forms first, lone words last: by then "Fifth Third" is gone and a
+    # "Third" that is left is judged on its own.
     for form in name_patterns(names):
-        keep_lower = False
-        if form.single_word:
-            # "target" in the middle of a sentence is the word, not the retailer.
-            # A company that writes its own name small has no capital anywhere.
-            keep_lower = any(
-                found.group(0) != found.group(0).lower() for found in form.pattern.finditer(text)
-            )
+        if form.lone_word:
+            text = _hide_lone_word(text, form)
+            continue
 
-        def company(found: re.Match, keep_lower: bool = keep_lower) -> str:
-            word = found.group(0)
-            if keep_lower and word == word.lower():
-                return word
+        def company(found: re.Match) -> str:
+            written = found.group(0)
+            # "waste management" in small letters is the trade, not the company,
+            # unless it comes with "inc." ("lululemon athletica inc.").
+            if written == written.lower() and not _LEGAL_WORD.search(written):
+                return written
             after = found.string[found.end() : found.end() + 1]
             return COMPANY + (" " if after.isalpha() else "")
 
         text = form.pattern.sub(company, text)
     for ticker in sorted({str(t).upper() for t in tickers if t}, key=len, reverse=True):
         symbol = re.sub(r"\d+$", "", ticker)  # Sharadar numbers reused symbols: "ABC1"
-        letters = symbol.replace(".", "").replace("-", "")
-        if not letters.isalpha():
+        parts = [part for part in re.split(r"[.\-]", symbol) if part]
+        if not parts or not "".join(parts).isalpha():
             continue
-        if len(letters) < 3 or symbol.lower() in _COMMON_WORDS:
-            # "KO" or "ALL" alone could be anything; "KO shares" is the symbol.
+        if len(parts) > 1:
+            # "BRK.B", "BRK-B": a class of share is written no other way.
+            spelled = r"[.\-/]".join(re.escape(part) for part in parts)
+            text = re.sub(rf"(?<![0-9A-Za-z]){spelled}(?![0-9A-Za-z])", COMPANY, text)
+        elif len(symbol) >= 2:
+            # A bare symbol is hidden only where it is plainly the stock: "LNG"
+            # is also a cargo, "CRM" a kind of software and "COO" an officer.
             text = re.sub(
-                rf"(?<![0-9A-Za-z.]){re.escape(symbol)}(?=\s+(?:shares?|stock|common)\b)",
+                rf"(?<![0-9A-Za-z.]){symbol}(?=\s+(?:shares?|stock|common)\b)"
+                rf"|(?:(?<=[Ss]hares of )|(?<=[Ss]tock of )){symbol}(?![0-9A-Za-z])",
                 COMPANY,
                 text,
             )
-            continue
-        spelled = r"[.\-/]?".join(re.escape(part) for part in re.split(r"[.\-]", symbol))
-        text = re.sub(rf"(?<![0-9A-Za-z]){spelled}(?![0-9A-Za-z])", COMPANY, text)
     return text
 
 
@@ -520,9 +633,18 @@ _Y4 = r"(?:19\d\d|20\d\d)"
 _YEARS_BACK, _YEARS_AHEAD = 6, 15
 _COUNTED = (
     r"employees|people|persons|stores|locations|restaurants|shares|units|customers|patients|"
-    r"members|rooms|miles|acres|square|basis|megawatts|MW|barrels|tons|vehicles|aircraft|homes|"
-    r"sites|branches|dealers|students|subscribers|points|new|additional|more"
+    r"members|rooms|miles|acres|square|basis|megawatts?|megawatt-hours|MWh?|GWh|kilowatts?|"
+    r"barrels|tons|tonnes|metric|vehicles|aircraft|homes|sites|branches|dealers|students|"
+    r"subscribers|points|new|additional|more|jobs|positions|workers|staff|outlets|offices|"
+    r"clinics|hotels|beds|wells|rigs|trucks|cars|feet|meters|gallons|pounds|ounces|hectares|"
+    r"basis|bps|net|gross"
 )
+# "approximately 2000 jobs" is a count, whatever the noun.
+_ROUGHLY = "".join(
+    rf"(?<!{word} )"
+    for word in ("approximately", "about", "nearly", "roughly", "almost", "around", "some")
+)
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
 _STREET = (
     r"Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Parkway|Pkwy\.?|"
     r"Lane|Way|Plaza|Highway|Place|Court|Circle|Center|Centre"
@@ -536,10 +658,18 @@ _YEAR_RANGE = re.compile(
     rf"(?<![\d$\u20ac\u00a3])(?<!\d[.,])({_Y4})\s?[-/\u2013]\s?(\d{{4}}|\d{{2}})(?![\d%]|[.,]\d)"
 )
 _SHORT_RANGE = re.compile(r"\b(FY|CY)\s?(\d{2})[-/\u2013](\d{2})\b(?![%.,]\d)")
-# "FY17", "Q3'17", "3Q17", "Q3-17", "2H17", "CY17": no space before the digits.
+# "FY17", "Q3'17", "3Q17", "Q3-17", "Q4/17", "Q3FY17", "FYE17", "2H17", "CY17": no
+# space before the digits.
 _SHORT_GLUED = re.compile(
-    r"\b(FY|CY|FQ[1-4]|Q[1-4]|[1-4]Q|[12]H|H[12])['\u2019\-]?(\d{2})\b(?!\s?%)(?![.,]\d)"
+    r"\b(FYE?|CY|FQ[1-4]|Q[1-4](?:FY)?|[1-4]Q(?:FY)?|[12]H|H[12])['\u2019\-/]?(\d{2})\b"
+    r"(?!\s?%)(?![.,]\d)"
 )
+# "Q3 17", "3Q 17": a space, so only when a count is unlikely ("Q1 20 new stores").
+_QUARTER_SPACED = re.compile(
+    rf"\b(Q[1-4]|[1-4]Q)\s['\u2019]?(\d{{2}})\b(?!\s?%)(?![.,/]\d)(?!\s(?:{_COUNTED})\b)"
+)
+# "Dec-17", "30-Sep-17": the two digits after the month are the year.
+_MONTH_YEAR = re.compile(rf"\b((?:\d{{1,2}}-)?{_MONTH})-(\d{{2}})\b(?![%.,]\d)")
 # "FY 17", "fiscal 17", "fiscal year '17": a space, so only after these words.
 _SHORT_SPACED = re.compile(
     r"\b(FY|CY|[Ff]iscal(?:\s+[Yy]ear)?|FISCAL(?:\s+YEAR)?)\s['\u2019]?(\d{2})\b(?!\s?%)(?![.,]\d)"
@@ -548,8 +678,8 @@ _SHORT_SPACED = re.compile(
 # "December 31, '17", "the '17 results".
 _APOSTROPHE_YEAR = re.compile(r"(?<![\w'\u2019])['\u2019](\d{2})\b(?!\s?%)(?![.,]\d)")
 _YEAR = re.compile(
-    rf"(?<![\d$\u20ac\u00a3])(?<!\d\.)(?<!Russell )(?<!Windows )({_Y4})"
-    rf"(?![\d%]|,\d{{3}}|\.\d)(?!\s(?:{_COUNTED})\b)"
+    rf"(?<![\d$\u20ac\u00a3])(?<!\d\.)(?<!Russell )(?<!Windows ){_ROUGHLY}({_Y4})"
+    rf"(?![\d%+]|,\d{{3}}|\.\d)(?!\s(?:{_COUNTED})\b)"
     rf"(?!\s(?:[A-Z][\w.']*\s){{1,3}}(?:{_STREET})(?![A-Za-z]))"
 )
 
@@ -614,7 +744,15 @@ def _hide_years(text: str, base_year: int) -> str:
     def short(found: re.Match) -> str:
         year = _two_digit_year(found.group(2), base_year)
         if year is None:
+            if found.group(1).upper().startswith(("FY", "CY")):
+                return f"{found.group(1)} {OTHER_YEAR}"  # "FY09": a year, and a far one
             return found.group(0)  # "Q3 80" is not a year near this announcement
+        return f"{found.group(1)} {_relative_year(year, base_year)}"
+
+    def month_year(found: re.Match) -> str:
+        year = _two_digit_year(found.group(2), base_year)
+        if year is None:
+            return found.group(0)
         return f"{found.group(1)} {_relative_year(year, base_year)}"
 
     def apostrophe(found: re.Match) -> str:
@@ -633,6 +771,8 @@ def _hide_years(text: str, base_year: int) -> str:
     text = _SHORT_RANGE.sub(short_range, text)
     text = _SHORT_GLUED.sub(short, text)
     text = _SHORT_SPACED.sub(short, text)
+    text = _QUARTER_SPACED.sub(short, text)
+    text = _MONTH_YEAR.sub(month_year, text)
     text = _APOSTROPHE_YEAR.sub(apostrophe, text)
     return _YEAR.sub(
         lambda found: spaced(found, _relative_year(int(found.group(1)), base_year)), text
@@ -787,6 +927,10 @@ EARNINGS_STALE_DAYS = 120
 # quarter before even when one of the two was a month late, and never the
 # quarter before that (182 days).
 PREVIOUS_WITHIN_DAYS = 135
+# A results filing without scores (slides, a correction, a second copy) that
+# comes this soon after a scored one belongs to the same quarter: it does not
+# take the scored one's place.
+SAME_QUARTER_DAYS = 45
 # Other announcements are summed up over this many calendar days before a row.
 NEWS_WINDOW_DAYS = 30
 
@@ -820,7 +964,8 @@ COLUMNS: dict[str, str] = {
         f"mean risk of the other announcements filed in the {NEWS_WINDOW_DAYS} days before"
     ),
     "news_text_count": (
-        f"number of other announcements filed in the {NEWS_WINDOW_DAYS} days before (0 when none)"
+        f"number of other announcements filed in the {NEWS_WINDOW_DAYS} days before (0 when "
+        "none; blank for a company the SEC's records could not be matched to)"
     ),
 }
 EARNINGS_COLUMNS = tuple(name for name in COLUMNS if name.startswith("earn_text_"))
@@ -877,10 +1022,21 @@ def clean_scored(scored: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
     table.loc[~has_scores, fields] = np.nan  # scores come whole or not at all
     table = table[has_scores | (table["kind"] == EARNINGS)]
     before = len(table)
-    # The mean leaves blanks out: one scored release among the day's filings is enough.
-    table = table.groupby(["ticker", "kind", "filed"], as_index=False, sort=True)[fields].mean()
+    # The mean leaves blanks out: one scored release among the day's filings is
+    # enough. ``n`` is how many scored announcements the row stands for.
+    table = table.assign(n=has_scores[table.index].astype("float64"))
+    grouped = table.groupby(["ticker", "kind", "filed"], sort=True)
+    table = grouped[fields].mean().join(grouped["n"].sum()).reset_index()
     notes = {"same_day": before - len(table)}
-    scored_rows = table[fields[0]].notna()
+    # A results filing without scores soon after a scored one is the same
+    # quarter's (slides filed a week later): the scored one stays the latest.
+    scored_rows = table["n"] > 0
+    results = table["kind"] == EARNINGS
+    last_scored = table["filed"].where(scored_rows & results).groupby(table["ticker"]).ffill()
+    gap = (table["filed"] - last_scored).dt.days
+    follow_up = results & ~scored_rows & (gap <= SAME_QUARTER_DAYS)
+    table = table[~follow_up].reset_index(drop=True)
+    scored_rows = table["n"] > 0
     for kind in KINDS:
         notes[f"{kind}_used"] = int(((table["kind"] == kind) & scored_rows).sum())
     notes["earnings_without_score"] = int(((table["kind"] == EARNINGS) & ~scored_rows).sum())
@@ -946,19 +1102,22 @@ def _recent_news(rows: pd.DataFrame, known: pd.DataFrame) -> dict[str, np.ndarra
     upto = np.searchsorted(key, row_code * span + row_day, side="left")
     start = np.searchsorted(key, row_code * span + (row_day - NEWS_WINDOW_DAYS), side="left")
     first = np.searchsorted(key, row_code * span, side="left")  # the ticker's first one
-    count = (upto - start).astype("float64")
-    values: dict[str, np.ndarray] = {}
-    for name in _NEWS_FIELDS:
+    weight = known["n"].to_numpy(dtype="float64")[order]  # announcements on that day
+
+    def in_window(values: np.ndarray) -> np.ndarray:
         # Running totals per ticker, each from zero: a total over all tickers
         # would make a stock's value depend, in its last digits, on how many
         # other stocks' announcements came before it in the table.
-        ordered = pd.Series(known[name].to_numpy(dtype="float64")[order])
-        running = np.concatenate(
-            [[0.0], ordered.groupby(news_code[order], sort=False).cumsum().to_numpy()]
-        )
-        total = np.where(upto > first, running[upto], 0.0) - np.where(
+        running = pd.Series(values).groupby(news_code[order], sort=False).cumsum().to_numpy()
+        running = np.concatenate([[0.0], running])
+        return np.where(upto > first, running[upto], 0.0) - np.where(
             start > first, running[start], 0.0
         )
+
+    count = in_window(weight)
+    values: dict[str, np.ndarray] = {}
+    for name in _NEWS_FIELDS:
+        total = in_window(known[name].to_numpy(dtype="float64")[order] * weight)
         with np.errstate(invalid="ignore", divide="ignore"):
             values[f"news_text_{name}"] = np.where(count > 0, np.round(total / count, 6), np.nan)
     values["news_text_count"] = count
@@ -966,7 +1125,11 @@ def _recent_news(rows: pd.DataFrame, known: pd.DataFrame) -> dict[str, np.ndarra
 
 
 def build_panel(
-    prices: pd.DataFrame, scored: pd.DataFrame, *, kinds: tuple[str, ...] = KINDS
+    prices: pd.DataFrame,
+    scored: pd.DataFrame,
+    *,
+    kinds: tuple[str, ...] = KINDS,
+    covered: Iterable[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """The announcement scores known on each day, one row per row of ``prices``.
 
@@ -976,7 +1139,9 @@ def build_panel(
     ``kind`` and the columns of ``FIELDS``. ``kinds`` names the kinds that
     were collected and scored at all: the columns of a kind that was not are
     left out of the table, so that "no announcement" and "never looked" are
-    not confused.
+    not confused. For the same reason ``covered``, when given, names the
+    tickers whose announcements were looked for: every other ticker's rows
+    are blank, and not "no news".
 
     Returns a float32 table on the index of ``prices`` and the counts from
     ``clean_scored``.
@@ -999,6 +1164,9 @@ def build_panel(
     if "in_universe" in prices.columns:
         tradable = prices["in_universe"].to_numpy(dtype=bool)
         panel.loc[~tradable, :] = np.nan
+    if covered is not None:
+        known = rows["ticker"].isin({str(ticker) for ticker in covered}).to_numpy()
+        panel.loc[~known, :] = np.nan
     return panel, notes
 
 
@@ -1017,7 +1185,8 @@ def check_point_in_time(
     panel: pd.DataFrame,
     *,
     kinds: tuple[str, ...] = KINDS,
-    n_cuts: int = 3,
+    covered: Iterable[str] | None = None,
+    n_cuts: int = 5,
     max_tickers: int | None = 200,
 ) -> dict:
     """Hide the future and see whether the past of the table changes.
@@ -1026,29 +1195,41 @@ def check_point_in_time(
     or after the day and every price row after it are removed, the table is
     built again, and its rows up to that day are compared with the same rows
     of ``panel``. If a row dated t used an announcement filed on or after t,
-    the two differ. ``max_tickers`` limits the check to an evenly spread
-    sample of the tickers; None checks all of them.
+    the two differ. A row that uses an announcement of its own day shows
+    only on a day with announcements, so each cut is put on the trading day
+    of its stretch of the calendar on which the most were filed.
+    ``max_tickers`` limits the check to an evenly spread sample of the
+    tickers; None checks all of them.
     Returns ``{"ok", "cuts", "tickers", "n_compared", "violations"}``.
     """
     dates = prices.index.get_level_values("date")
     calendar = dates.unique().sort_values()
     if len(calendar) < n_cuts + 2:
         raise ValueError("not enough days to check")
-    positions = np.linspace(0, len(calendar) - 1, n_cuts + 2)[1:-1].round().astype(int)
-    cuts = calendar[np.unique(positions)]
     tickers = prices.index.get_level_values("ticker")
     names = tickers.unique().sort_values()
     if max_tickers is not None and len(names) > max_tickers:
         names = names[np.linspace(0, len(names) - 1, max_tickers).round().astype(int)]
     chosen = tickers.isin(names)
     filed = pd.to_datetime(scored["filed"])
+    with_scores = scored[list(FIELDS)].notna().all(axis=1) & scored["ticker"].isin(set(names))
+    busy = filed[with_scores.to_numpy()].dt.normalize().value_counts()
+    busy = busy.reindex(calendar, fill_value=0).to_numpy()
+    edges = np.linspace(0, len(calendar) - 1, n_cuts + 2).round().astype(int)
+    positions = []
+    for lo, hi in itertools.pairwise(edges[1:]):
+        hi = max(lo + 1, hi)
+        positions.append(lo + int(np.argmax(busy[lo:hi])))  # the first of the busiest days
+    cuts = calendar[np.unique(positions)]
 
     violations: list[dict] = []
     n_compared = 0
     for cut in cuts:
         keep = chosen & (dates <= cut)
         earlier = prices[keep]
-        again, _ = build_panel(earlier, scored[(filed < cut).to_numpy()], kinds=kinds)
+        again, _ = build_panel(
+            earlier, scored[(filed < cut).to_numpy()], kinds=kinds, covered=covered
+        )
         was = panel[keep]
         a, b = was.to_numpy(dtype="float64"), again.to_numpy(dtype="float64")
         same = (a == b) | (np.isnan(a) & np.isnan(b))

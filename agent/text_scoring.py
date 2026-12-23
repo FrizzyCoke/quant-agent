@@ -180,7 +180,12 @@ _ERROR_AS_TEXT = re.compile(r"\s*(?:API Error|Error:|Invalid API key|Please run 
 
 def _checked(reply: Reply) -> Reply:
     """``reply``, with an error message that came as the answer's text made an error."""
-    if not reply.error and _ERROR_AS_TEXT.match(reply.text):
+    if reply.error:
+        return reply
+    # A short answer without any JSON that speaks of a limit is the service
+    # saying no ("You've hit your usage limit"), not a score for the text.
+    said_no = len(reply.text) < 400 and "{" not in reply.text and _LIMIT_WORDS.search(reply.text)
+    if _ERROR_AS_TEXT.match(reply.text) or said_no:
         reply.error = " ".join(reply.text.split())[:300]
         reply.stop = _is_stop(None, reply.error)
     return reply
@@ -340,7 +345,11 @@ def format_hiding(found: dict) -> str:
         *(f"    {example}" for example in found["years"]),
         "  A name can show because the company goes by a brand that is in neither the SEC's "
         "nor Sharadar's records (they are hidden from those), or because a word of its name "
-        "is an everyday word. A few percent is expected. If it is many, tell me the examples.",
+        "or its symbol is also an everyday word and was left where the text does not use it "
+        'as the name ("Third quarter", "LNG cargoes"). A few percent is expected. If it is '
+        "many, tell me the examples.",
+        "  This check cannot see a nickname, a year written with two digits, or an everyday "
+        "word replaced by mistake: read a few texts with --show as well.",
     ]
     return "\n".join(lines)
 
