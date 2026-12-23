@@ -173,6 +173,9 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--audit-budget` | `1` | Hard cap on the auditor's spend, in US dollars. Separate from `--budget`. |
 | `--audit-shortlist` | off | Have the auditor review the configurations already scored on validation, rebuild the report and exit, without running the agent. Combine with `--score-shortlist` to do both after a session that was cut short. Exits 1 if a review could not be completed. |
 | `--rerun WORKDIR RUN` | off | Train one earlier configuration again, unchanged, on the data now in the price cache, with the baseline, score both on dev and validation, write the report and exit. The researcher is not run. See [Rerunning an earlier result](#rerunning-an-earlier-result-on-new-data). |
+| `--memory-dir` | `research_memory` | The library: the folder every workspace is filed in, so that the count of tries carries over between workspaces and datasets. See [The library](#the-library-one-count-of-tries-across-workspaces). |
+| `--recall` | off | Show the researcher what earlier research in the library tried: ideas, code, dev results and notes, never validation. Off, it starts from scratch. |
+| `--references` | off | Give the researcher the reading list of published ideas (`agent/references/ideas.md`). |
 | `--demo` | off | Simulated prices instead of the downloaded cache. Real loader, real referee. |
 
 ## How it works
@@ -520,10 +523,13 @@ clear of noise. Read the pick's row first. A p of 0.30 means that a lead this
 large would turn up three times in ten with no real difference, which is no
 evidence; 0.05 or less is the usual line. Then, for dev, what the best lead
 among everything tried is worth once the number of tries is allowed for.
-If the workspace holds runs on other data, an earlier download of the prices
-above all, an "Earlier data" line says how many of them were scored on dev
-and on validation. Those are not in the counts or the luck figures, so add
-them yourself: after a re-download they were looks at these same periods.
+An "Earlier research" line follows when the library holds runs scored on dev
+over these same years in other workspaces or on other data: how many, whether
+the results in this report were chosen with them in view, and what luck alone
+gives the best of all of them (see
+[The library](#the-library-one-count-of-tries-across-workspaces)). Runs in
+this workspace that the library could not place, because their session did not
+record which data it used, are counted on an "Earlier data" line instead.
 
 Two older yardsticks stay as a sense of scale, and stand in when a run has no
 daily returns stored. A Sharpe ratio measured over N trading days has a
@@ -549,14 +555,14 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 570 tests, around seven minutes (every training run in them is two
+About 660 tests in all, around ten minutes (every training run in them is two
 processes). They run on simulated prices through the
-real loader and referee, and need neither a download nor an API key. Two of
+real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
 the SDK through whole sessions against a local mock of the Anthropic API,
 which is how the hooks and budget caps are checked in the real agent loop.
 One of them carries on into the audit: the auditor's session runs through the
-same binary against the same mock. `AGENT_SKIP_E2E=1` skips those two.
+same binary against the same mock. `AGENT_SKIP_E2E=1` skips those four.
 
 ### A stock list that changes over time
 
@@ -622,6 +628,84 @@ runs on a changing one without being adapted: it sees the rows of stocks that
 are in view but off the list like any other row. Adapting it would be a new
 try, not a rerun.
 
+### The library: one count of tries across workspaces
+
+A research log belongs to one workspace, and results are only ever matched
+with runs on the same data. So when the data changes or a new workspace is
+started, the search so far used to drop out of sight. That flatters results.
+Take the best of fourteen configurations found on one stock list and train it
+again, with `--rerun`, on another. In its new workspace it is the only run, so
+the report would call it "the one try" and say how rarely luck gives one try a
+lead that large. It is still the best of fourteen, chosen on the same three
+years of dev.
+
+The library fixes the count. It is one folder (`research_memory/`, or
+`--memory-dir`) that every workspace is filed in: each session and each rerun
+files its workspace when it starts and when it ends, and a rerun files the
+workspace it repeats a run from. The report and the auditor's case file then
+say how many configurations were scored on dev over these years before, in
+other workspaces or on other data, and what luck alone gives the best of all
+of them. Tries on another stock list count in full, which overstates it
+somewhat: luck found on one set of stocks carries over to another only in
+part. The same code with the same settings on two datasets is one idea and is
+counted once.
+
+**The researcher starts from scratch.** By default it is shown nothing from
+the library. It sees its own workspace's log, as before, and its own tries are
+what `evaluate` tells it to allow for. The earlier ones matter to you, when
+you choose between a result here and a result there, and the report says so.
+
+Two switches change what the researcher reads, each off unless asked for:
+
+- `--recall` writes the earlier research into `memory/` in the sandbox:
+  `tried.md` (every configuration with its dev result, its lead over the
+  baseline of its own data and whether the researcher judged its hypothesis
+  supported), `notes.md` (the notes those sessions left) and `strategies/` (the
+  code of each run, which can be passed to `train_model` as it is). The first
+  message opens with a short account of it. The researcher is told that those
+  tries count as its own, and `evaluate` includes them in its luck figure.
+- `--references` copies the reading list, `agent/references/ideas.md`, into
+  `references/` in the sandbox: a dozen published price-and-volume ideas with
+  the mechanism, how to build each from daily prices, and what the evidence
+  says. Ideas published after the dev period began are listed apart, because
+  the samples behind them overlap the periods the researcher is scored on. The
+  file is yours to edit; any `.md` file put in that folder is copied.
+
+Both folders belong to the harness. They are written afresh for every session
+and removed when the switch is off.
+
+**What the library holds, and what it never holds.** Each run's code and
+settings, its hypothesis, its dev result, why it failed if it did, and the
+researcher's notes. No validation result, no shortlist, no auditor's review,
+nothing from a report. The one thing kept about validation is a count per
+dataset of how many configurations were scored there, and that goes to your
+report only. So a run that was picked, scored on validation and found wanting
+looks, in the library, exactly like one that held up. That is on purpose: "it
+failed on validation" is a validation result, and a researcher that was told
+would be tuning on validation one session at a time.
+
+What code cannot close: what you do next is informed by validation. Which run
+you rerun, whether you start another session, and above all what you write in
+`--goal` all reach the researcher. Keep validation outcomes out of the goal.
+
+Research only counts for a session when it is comparable: the same kind of
+asset (stocks or ETFs), real prices or simulated ones but never one for the
+other, and the same period boundaries. A run made with other boundaries is
+kept but never shown or counted, since its dev period could be this session's
+validation.
+
+```bash
+python -m agent.library add runs/real1 --note "40 of today's large US stocks, from Yahoo"
+python -m agent.library show
+python -m agent.library remove real1
+```
+
+`add` files workspaces made before the library existed (it only reads them),
+`show` lists what is on file with dev results, and `remove` takes a workspace
+out, for a trial run that should not count. `--note` describes the data for
+workspaces whose sessions did not record it. Deleting a workspace folder does
+not take it out of the library: the tries were made either way.
+
 ## Layout
 
 | File | Role |
@@ -637,6 +721,9 @@ try, not a rerun.
 | `strategy_check.py` | Static check of strategy code: imports, file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
 | `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
+| `library.py` | The record of all research, shared by every workspace: files a workspace (dev results only), counts the tries made before, and the `python -m agent.library` command. |
+| `recall.py` | What the researcher is shown of the library and the reading list, when asked for (`--recall`, `--references`). |
+| `references/ideas.md` | The reading list of published ideas. |
 | `audit.py` | What the auditor is shown (the case file), the noise check, and the rule that forms the verdict. No LLM in it. |
 | `paired.py` | Reads the daily returns the referee saved for each scored run and runs the paired tests against the baseline (`referee.significance`) on them. Scores nothing. |
 | `auditor.py` | The auditor's session: its prompt, its one tool, its guard and stop hooks, its budget. |
@@ -658,6 +745,11 @@ hypothesis and gets a verdict afterwards; the best configuration so far is
 tracked and shown; and new signals are compared with existing ones so
 near-duplicates are caught. What is deliberately left out for now: more than
 one researcher, walk-forward retraining, and any use of the test period.
+
+The library is plain code, not a third agent. Counting tries is arithmetic,
+and what earlier sessions tried is already written down in their logs in the
+researcher's own words, so a model that summarised it would add cost and one
+more place for a validation result to slip through.
 
 There is one second agent, the auditor, and it is a checker, not another
 researcher. More researchers on the same dev period would mean more tries and

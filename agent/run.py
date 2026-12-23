@@ -40,6 +40,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from . import config as config_module
 from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
 from .config import (
@@ -55,7 +56,9 @@ from .config import (
 )
 from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
+from .library import attach, describe_dataset, file_workspace
 from .prompts import kickoff_prompt, system_prompt
+from .recall import prepare_sandbox
 from .report import runs_on_other_data_only, set_aside_report, write_report
 from .rerun import read_source, score, train_again
 from .research_log import ResearchLog, latest_baseline, on_data
@@ -184,6 +187,11 @@ async def run_session(
         # Which data the session ran on, so that a later command on this
         # workspace that does not say can pick up the same.
         data=data_settings(session.config),
+        # And what that data was, for the library (agent/library.py).
+        dataset=describe_dataset(session),
+        # What the researcher was given to read besides its own log.
+        recall=bool(session.config.recall and session.memory is not None),
+        references=bool(session.config.references),
     )
     try:
         async with ClaudeSDKClient(options=options, transport=transport) as client:
@@ -286,6 +294,46 @@ def _audit_shortlist(session: Session, outcome: dict[str, Any], console: Console
     )
 
 
+def _attach_library(session: Session, console: Console) -> None:
+    """File this workspace and read the library. A failure here must not cost the session."""
+    cfg = session.config
+    try:
+        memory = attach(session)
+    except Exception as exc:
+        session.memory_error = f"{type(exc).__name__}: {exc}"
+        console.say(
+            f"[harness] the library at {cfg.memory_dir} could not be read ({exc}). This "
+            "session counts only its own tries."
+        )
+        return
+    shown = (
+        "shown to the researcher (--recall)"
+        if cfg.recall
+        else "counted, not shown to the researcher (--recall shows them)"
+    )
+    console.say(
+        f"[harness] library: {cfg.memory_dir}, {len(memory.scored())} earlier run(s) scored "
+        f"on dev over these years: {shown}"
+    )
+    if memory.withheld:
+        console.say(
+            f"[harness] {memory.withheld} more run(s) on file do not bear on this session "
+            "(another kind of asset, simulated prices, other period boundaries, or data nobody "
+            "recorded)"
+        )
+
+
+def _file_in_library(session: Session, console: Console) -> None:
+    """Put this workspace, as it now stands, on file for later sessions."""
+    try:
+        file_workspace(session.config, session)
+    except Exception as exc:
+        console.say(
+            f"[harness] this workspace could not be filed in the library ({exc}). "
+            f"`python -m agent.library add {session.config.workdir}` files it later."
+        )
+
+
 def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
     """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking."""
     console = Console(config.quiet)
@@ -304,6 +352,9 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
             "settings). They stay in the log but are not ranked or reused."
             + (f" Their report is kept as {kept.name}." if kept else "")
         )
+    _attach_library(session, console)
+    for written in prepare_sandbox(session):
+        console.say(f"[harness] written for the researcher: {written}")
 
     outcome: dict[str, Any] = {}
     try:
@@ -342,6 +393,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
         finally:
             # Also reached when the scoring itself is interrupted.
             write_report(session, outcome)
+            _file_in_library(session, console)
         console.say(f"\n[harness] {session.budget.status_line()}")
         console.say(f"[harness] ended: {outcome.get('stop_reason') or 'before the agent started'}")
         console.say(f"[harness] report: {config.report_path}")
@@ -390,6 +442,18 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
             "They stay in the log but are not ranked or reused."
             + (f" Their report is kept as {kept.name}." if kept else "")
         )
+    # The run being repeated was chosen from the tries of its own workspace.
+    # Putting that workspace on file is what lets this report count them.
+    try:
+        file_workspace(
+            AgentConfig(goal="(library)", workdir=source.workdir, memory_dir=config.memory_dir)
+        )
+    except Exception as exc:
+        console.say(
+            f"[harness] {source.workdir} could not be filed in the library ({exc}), so the "
+            "tries made there are not counted in this report"
+        )
+    _attach_library(session, console)
 
     metric = config.rank_by
     outcome: dict[str, Any] = {
@@ -404,6 +468,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
         max_runs=session.budget.max_runs,
         budget_usd=session.budget.max_usd,
         data=data_settings(config),
+        dataset=describe_dataset(session),
     )
     try:
         baseline = None
@@ -449,6 +514,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
             runs_used=session.budget.runs_used,
         )
         write_report(session, outcome)
+        _file_in_library(session, console)
         console.say(f"[harness] report: {config.report_path}")
     return session, outcome
 
@@ -534,6 +600,9 @@ FLAG_FIELDS = {
     "audit": "audit",
     "audit_model": "audit_model",
     "audit_budget": "audit_budget_usd",
+    "memory_dir": "memory_dir",
+    "recall": "recall",
+    "references": "references",
 }
 
 _DEFAULTS = {f.name: f.default for f in dataclasses.fields(AgentConfig)}
@@ -664,6 +733,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--score-shortlist to do both.",
     )
     parser.add_argument(
+        "--memory-dir",
+        type=Path,
+        help="The library: the record of all research that every workspace is filed in, so "
+        "that the count of tries carries over between workspaces and datasets "
+        f"(default {_default('memory_dir')}). See `python -m agent.library --help`.",
+    )
+    parser.add_argument(
+        "--recall",
+        action=argparse.BooleanOptionalAction,
+        help="Show the researcher what earlier research in the library tried: ideas, code, "
+        "dev results and notes, never validation (default: no, it starts from scratch).",
+    )
+    parser.add_argument(
+        "--references",
+        action=argparse.BooleanOptionalAction,
+        help="Give the researcher the reading list of published ideas in agent/references/ "
+        "(default: no).",
+    )
+    parser.add_argument(
         "--rerun",
         nargs=2,
         metavar=("WORKDIR", "RUN"),
@@ -710,6 +798,8 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
         # The goal of a rerun is the rerun, whatever goal the settings file has.
         values["goal"] = f"rerun of {args.rerun[1]} from {args.rerun[0]}, unchanged"
     values.setdefault("goal", "(report only)")
+    # Read from the module when called, not bound when it was imported.
+    values.setdefault("memory_dir", config_module.DEFAULT_MEMORY_DIR)
     if args.audit_shortlist:
         values["audit"] = True  # asked for by name, whatever the file says
     return AgentConfig(**values, demo=args.demo, quiet=args.quiet)
@@ -752,6 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"
             }
+            _attach_library(session, console)
             try:
                 if args.score_shortlist:
                     _score_shortlist(session, outcome, console)
@@ -759,6 +850,7 @@ def main(argv: list[str] | None = None) -> int:
                     _audit_shortlist(session, outcome, console)
             finally:
                 write_report(session, outcome)
+                _file_in_library(session, console)
             print(f"report: {config.report_path}")
             # An audit that was asked for and reviewed nothing it should have
             # (no key, API failure) is a failure of this command.

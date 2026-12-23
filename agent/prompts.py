@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .config import MAX_HORIZON, MODEL_CHOICES
+from .config import MAX_HORIZON, MODEL_CHOICES, RECALL_FOLDER, REFERENCES_FOLDER
+from .recall import digest
 from .research_log import summarize
 from .session import Session
 from .training import BASELINE_FILE
@@ -28,6 +29,42 @@ averaging them across tickers.
 companies does not. Results on the two are not comparable.
 """
 
+# Added when the researcher is shown the library (--recall).
+RECALL_RULES = f"""
+# Earlier research
+
+The folder {RECALL_FOLDER}/ in your sandbox holds what earlier sessions tried, in other \
+workspaces and on earlier data: {RECALL_FOLDER}/tried.md lists every configuration with its dev \
+result and whether its hypothesis held, {RECALL_FOLDER}/notes.md has the notes those sessions \
+left, and {RECALL_FOLDER}/strategies/ has the code of each run as it ran. Read tried.md and \
+notes.md before you choose a first idea.
+- It holds dev results only, like everything else you see.
+- A result on other data is evidence about an idea, not a number to compare with yours. Another \
+stock list gives another baseline and other noise, so read each lead against the baseline of \
+its own table.
+- Do not repeat what was refuted there unless you can say what is different now, such as the \
+data. Testing whether an earlier finding carries over to this session's data is a fair \
+experiment: pass the file under {RECALL_FOLDER}/strategies/ to train_model as it is, and say in \
+the hypothesis that it is a repeat.
+- Those tries count as yours. Every configuration scored on dev over these years, there or \
+here, was a look at the same period, and an idea you take up because it did well there was \
+chosen with that luck in it. The luck figure evaluate gives includes them.
+- The harness writes these files afresh for every session. Changes you make to them are lost.
+"""
+
+# Added when the researcher is given the reading list (--references).
+REFERENCES_RULES = f"""
+# Reading list
+
+{REFERENCES_FOLDER}/ideas.md in your sandbox is a short list of published price-and-volume \
+ideas: the mechanism, how to build it from daily prices, what the evidence says and when it \
+was published. Treat it as a source of mechanisms to test, not as a list of things that work: \
+published effects are smaller out of sample, smaller again after costs, and most were measured \
+on far more stocks than you have. The second part of the file lists work published after your \
+dev period began. Its samples overlap the periods you are scored on, so a dev result that \
+confirms one of those is weaker evidence than it looks.
+"""
+
 
 def system_prompt(session: Session) -> str:
     cfg, splits = session.config, session.splits
@@ -40,6 +77,8 @@ def system_prompt(session: Session) -> str:
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
     changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
+    recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
+    references_rules = REFERENCES_RULES if cfg.references else ""
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
 a cross-sectional equity signal that holds up out of sample, by running honest \
 experiments. Nobody will answer questions while you work, so make decisions yourself and keep \
@@ -148,7 +187,7 @@ it is worthless on data from after your training. So the harness hides ticker na
 fixed dates, and beyond that the standard is yours to keep: propose only ideas a researcher could \
 have justified before the dev period began, from mechanisms (risk, behaviour, liquidity, \
 constraints) and not from memory of what happened next.
-
+{recall_rules}{references_rules}
 # Research discipline
 
 - Change one thing at a time so you can tell what caused a difference.
@@ -176,10 +215,14 @@ not write a report file yourself."""
 def kickoff_prompt(session: Session) -> str:
     cfg = session.config
     history = summarize(session.log, cfg.rank_by, limit=20, data_tag=session.data_tag())
+    earlier = ""
+    if cfg.recall and session.memory is not None:
+        earlier = f"Earlier research, from the library (dev results only):\n{digest(session)}\n\n"
     return (
         f"Research goal: {cfg.goal}\n\n"
         f"Budget for this session: {cfg.max_runs} training runs and ${cfg.budget_usd:.2f}.\n\n"
         f"Research log so far:\n{history}\n\n"
+        f"{earlier}"
         "Start by calling load_data and reading the baseline strategy file, then begin the "
         "research loop."
     )

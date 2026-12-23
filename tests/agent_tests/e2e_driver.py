@@ -14,8 +14,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parent)]
 
-from agent.run import run_research  # noqa: E402
-from agent_tests.helpers import LOOKBACKS, make_config  # noqa: E402
+from agent.library import describe_dataset, file_workspace  # noqa: E402
+from agent.run import data_settings, run_research  # noqa: E402
+from agent.session import Session  # noqa: E402
+from agent.training import TrainRequest, ensure_baseline, evaluate_run, train  # noqa: E402
+from agent_tests.helpers import LOOKBACKS, make_config, write_strategy  # noqa: E402
 from agent_tests.mock_anthropic import AUDIT_TOOL, MockAnthropic  # noqa: E402
 
 Q = "mcp__quant__"
@@ -91,6 +94,62 @@ def full_script(cfg):
     return [lambda body, b=b: [dict(x) for x in b] for b in blocks]
 
 
+# What an earlier researcher wrote, in another workspace and on other data.
+EARLIER_HYPOTHESIS = "eighteen months of momentum, an earlier idea"
+EARLIER_NOTE = "Eighteen-month momentum held on dev in the first workspace."
+
+
+def earlier_research(root: Path, memory_dir: Path) -> None:
+    """Leave a finished workspace on file in the library: a baseline, one run and a note."""
+    config = make_config(root, workdir=root / "first", memory_dir=memory_dir)
+    session = Session.create(config)
+    session.log.append(
+        "session",
+        event="start",
+        goal=config.goal,
+        data=data_settings(config),
+        dataset=describe_dataset(session),
+    )
+    ensure_baseline(session)
+    request = TrainRequest(
+        strategy_file=write_strategy(session, "long.py", LOOKBACKS),
+        model="signal",
+        params={"weights": {"m18": 1.0}},
+        hypothesis=EARLIER_HYPOTHESIS,
+    )
+    outcome = train(session, request)
+    assert outcome.ok, outcome.message
+    evaluate_run(session, outcome.record.run_id)
+    session.log.append("note", text=EARLIER_NOTE, run_id=outcome.record.run_id, verdict="supported")
+    file_workspace(config, session)
+
+
+def library_script(cfg):
+    """A researcher that looks for earlier research, then repeats one earlier idea."""
+    sandbox = cfg.sandbox_dir
+    earlier_code = "memory/strategies/first_r002.py"
+    blocks = [
+        [tool_use("Read", file_path=str(sandbox / "memory/tried.md"))],
+        [tool_use("Read", file_path=str(sandbox / "memory/notes.md"))],
+        [tool_use("Read", file_path=str(sandbox / "references/ideas.md"))],
+        [tool_use("Write", file_path=str(sandbox / "strategies/long.py"), content=LOOKBACKS)],
+        [
+            tool_use(
+                Q + "train_model",
+                strategy_file=earlier_code if cfg.recall else "strategies/long.py",
+                model="signal",
+                params={"weights": {"m18": 1.0}},
+                hypothesis="does it carry over to this list",
+            )
+        ],
+        [tool_use(Q + "evaluate", run_id="r002")],
+        [{"type": "text", "text": "Done."}],
+        [{"type": "text", "text": "Still done."}],
+        [{"type": "text", "text": CLOSING}],
+    ]
+    return [lambda body, b=b: [dict(x) for x in b] for b in blocks]
+
+
 def audit_script():
     """The auditor: stops without a verdict, submits a broken one, then a good one."""
 
@@ -121,9 +180,23 @@ def main() -> None:
     if scenario == "budget":
         overrides.update(baseline=False)
         output_tokens = 300_000  # $0.15 per response on Haiku: the $1 cap goes fast
+    if scenario in ("scratch", "recall"):
+        # Another workspace, on other data, with earlier research in the library.
+        memory_dir = workdir.parent / "shelf"
+        earlier_research(workdir.parent, memory_dir)
+        overrides.update(
+            memory_dir=memory_dir,
+            tickers=[f"S{i:02d}" for i in range(16)],
+            start="2014-01-01",
+            audit=False,
+            recall=scenario == "recall",
+            references=scenario == "recall",
+        )
     cfg = make_config(workdir, **overrides)
     if scenario == "full":
         steps = full_script(cfg)
+    elif scenario in ("scratch", "recall"):
+        steps = library_script(cfg)
     else:
         steps = [lambda body: [tool_use(Q + "read_research_log")]] * 40
 
@@ -157,6 +230,14 @@ def main() -> None:
             ),
         },
         "n_requests": len(mock.requests),
+        # Everything the researcher was ever sent: system prompt and messages.
+        "seen": json.dumps(
+            [[r.get("system"), r.get("messages")] for r in mock.requests], default=str
+        ),
+        "library": sorted(
+            json.loads(path.read_text(encoding="utf-8"))["label"]
+            for path in cfg.memory_dir.glob("workspaces/*.json")
+        ),
         "tool_results": mock.tool_results,
         "tools_offered": [t.get("name") for t in first.get("tools", [])],
         "model": first.get("model"),

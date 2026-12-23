@@ -32,6 +32,10 @@ agent = [
 [tool.setuptools]
 packages = ["data", "referee", "baselines", "agent"]
 
+[tool.setuptools.package-data]
+# The reading list a session can give its researcher (--references).
+agent = ["references/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

@@ -19,6 +19,7 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
+from .library import earlier_search
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
 from .paired import lead_test
@@ -424,16 +425,25 @@ class ResearchTools:
             lines.append(
                 f"{where}Best so far: {best.run_id} ({metric} {_num(best.metric(metric))})."
             )
-        allowance = luck_allowance(len(order), metrics.get("n_days"))
+        # A researcher that was shown earlier research builds on its tries, so
+        # they are its own. One that starts from scratch is told nothing of them.
+        search = earlier_search(session, metrics.get("n_days"))
+        before = search.earlier if search is not None and search.shown else 0
+        allowance = luck_allowance(len(order) + before, metrics.get("n_days"))
         luck = (
             f" With this many tries on this much data, a Sharpe lead of about {allowance:.2f} "
             "over the baseline or over your other runs is what luck alone produces."
             if allowance
             else ""
         )
+        earlier = (
+            f", and {before} more in the earlier research this work builds on, over the same years"
+            if before
+            else ""
+        )
         lines.append(
-            f"{len(order)} configurations have now been scored on the same dev data; the more "
-            f"you try, the more the best one is flattered by luck.{luck}"
+            f"{len(order)} configurations have now been scored on the same dev data{earlier}; "
+            f"the more you try, the more the best one is flattered by luck.{luck}"
         )
         if session.config.shortlist:
             lines.append(

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested
 from .research_log import RunRecord, latest_baseline, on_data, ranked
@@ -373,6 +374,8 @@ class SearchRecord:
     baseline_similarity: float | None = None
     failed: int = 0
     lookahead_rejections: int = 0
+    # The tries made before this workspace's, from the library (agent/library.py).
+    earlier: EarlierSearch | None = None
 
 
 def search_record(session: Session, record: RunRecord) -> SearchRecord:
@@ -411,6 +414,7 @@ def search_record(session: Session, record: RunRecord) -> SearchRecord:
                 found.near_copies.append(other.run_id)
     if baseline is not None:
         found.baseline_similarity = prediction_similarity(session, record.run_id, baseline.run_id)
+    found.earlier = earlier_search(session, int(record.metric("n_days") or 0))
     return found
 
 
@@ -524,6 +528,41 @@ def _dev_noise_lines(search: SearchRecord, run_id: str) -> list[str]:
     return []
 
 
+def _earlier_research_lines(search: SearchRecord, run_id: str) -> list[str]:
+    """The tries that came before this workspace's, and whether they bear on this run."""
+    earlier = search.earlier
+    if earlier is None or not earlier.earlier:
+        return []
+    if run_id in earlier.reruns:
+        bearing = (
+            "This run is one of that research's own configurations, repeated here unchanged, "
+            "so it was chosen from among them and the larger count is the one that applies to it"
+        )
+    elif earlier.shown:
+        bearing = (
+            "The researcher was shown them with their dev results, so any run here may build "
+            "on them and the larger count applies"
+        )
+    else:
+        bearing = (
+            "The researcher was not shown them, so they bear on this run only when it is "
+            "compared with results from that research"
+        )
+    allowance = (
+        f" The best of {earlier.total} with no edge lands about {earlier.allowance:.2f} Sharpe "
+        "above the typical one on this window (somewhat less where the earlier tries were on "
+        "another set of stocks)."
+        if earlier.allowance is not None
+        else ""
+    )
+    return [
+        f"- Earlier research: {earlier.earlier} other configuration(s) were scored on dev over "
+        "these same years before, in other workspaces or on other data. They are not in the "
+        f"table below and not in the figures above. {bearing}. Counting each configuration "
+        f"once, that is {earlier.total} tries.{allowance}"
+    ]
+
+
 @dataclass
 class Case:
     """Everything the auditor is given about one run."""
@@ -616,6 +655,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
     lines += ["", "## Noise yardsticks (arithmetic by the harness)", ""]
     lines.append(f"- Validation: {noise.text}.")
     lines += _dev_noise_lines(search, record.run_id)
+    lines += _earlier_research_lines(search, record.run_id)
 
     rank = f"{search.dev_rank} of {search.tries}" if search.dev_rank else "not ranked"
     lines += [

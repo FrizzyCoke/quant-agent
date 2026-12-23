@@ -63,6 +63,11 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "model": ("audit_model", _TEXT),
         "budget_usd": ("audit_budget_usd", _NUMBER),
     },
+    "memory": {
+        "dir": ("memory_dir", _TEXT),
+        "recall": ("recall", _SWITCH),
+        "references": ("references", _SWITCH),
+    },
 }
 
 
@@ -152,8 +157,9 @@ def load_settings(path: Path) -> dict[str, Any]:
                 else f"The settings there: {', '.join(LAYOUT[None])}"
             )
             raise SettingsError(f"{path}: unknown setting '{name}' at the top of the file. {hint}")
-    if "workdir" in found:
-        found["workdir"] = Path(found["workdir"]).expanduser()
+    for folder in ("workdir", "memory_dir"):
+        if folder in found:
+            found[folder] = Path(found[folder]).expanduser()
     return found
 
 

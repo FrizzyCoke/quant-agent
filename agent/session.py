@@ -6,6 +6,7 @@ import hashlib
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -24,6 +25,12 @@ class Session:
     budget: BudgetTracker
     session_id: str
     stop_nudges: int = 0
+    # What the library holds of earlier research that bears on this session
+    # (an ``agent.library.Memory``), once ``agent.library.attach`` has read it.
+    memory: Any = None
+    # Why the library could not be read, when it could not. The session then
+    # runs without it, and the report says its counts cover this workspace only.
+    memory_error: str | None = None
     _prices: pd.DataFrame | None = field(default=None, repr=False)
     _data_tag: str | None = field(default=None, repr=False)
 
@@ -107,4 +114,5 @@ class Session:
             *self.backend.protected_dirs,
             *self.config.protected_dirs,
             self.config.state_dir,
+            self.config.memory_dir,
         ]

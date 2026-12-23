@@ -17,3 +17,6 @@ data/raw/
 .env
 .env.*
 !.env.example
+
+# The library of all research (agent/library.py): generated code and results.
+research_memory/

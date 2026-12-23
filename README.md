@@ -54,6 +54,14 @@ model is Claude Haiku (`--model` changes it). The audit has a model and a cap of
 (`--audit-model`, default Claude Opus; `--audit-budget`, default $1; `--no-audit` skips it). The
 report lands in `agent_workspace/report.md`.
 
+Every session is also filed in a library (`research_memory/`), shared by all workspaces, so that
+the number of configurations tried carries over when the data or the workspace changes and the
+report can say how much of a result luck alone would explain. The researcher itself starts from
+scratch unless asked otherwise: `--recall` shows it what earlier sessions tried (dev results
+only, never validation) and `--references` gives it a short reading list of published ideas.
+`python -m agent.library show` lists what is on file. See
+[agent/README.md](agent/README.md#the-library-one-count-of-tries-across-workspaces).
+
 ### Settings and the API key
 
 Everything a flag can set has a line in [`settings.toml`](settings.toml), with a comment on what

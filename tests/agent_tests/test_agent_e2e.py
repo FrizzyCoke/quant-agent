@@ -203,6 +203,51 @@ def test_full_session_with_guards(tmp_path):
     assert "synthetic" in report
 
 
+def test_a_session_starts_from_scratch_with_earlier_research_on_file(tmp_path):
+    """The default: earlier research is counted for the human and never reaches the model."""
+    summary = run_scenario("scratch", tmp_path)
+    results = [r[0] if r else None for r in summary["tool_results"]]
+    # There is nothing to read: the folders are not there.
+    assert all(results[i]["is_error"] for i in (1, 2, 3))
+    assert "Trained r002" in results[5]["text"]
+    assert "2 configurations have now been scored on the same dev data;" in results[6]["text"]
+    seen = summary["seen"]
+    for words in ("eighteen months", "Eighteen-month", "Earlier research", "Reading list"):
+        assert words not in seen
+    assert summary["outcome"]["stop_reason"] == "the agent finished"
+
+    # Both workspaces are on file, and the report counts what the researcher was not shown.
+    assert summary["library"] == ["first", "ws"]
+    report = summary["report"]
+    assert "Earlier research there is counted in this report. It was not shown to" in report
+    assert "- Earlier research: the library holds 1 run(s) scored on dev" in report
+    assert "The researcher was not shown any of it" in report
+    # It happened on a configuration that is on file: one idea all the same, counted once.
+    assert "(r002 here came out the same, code and settings, as a configuration there" in report
+    assert "Counting each configuration once" not in report
+
+
+def test_recall_puts_earlier_research_in_front_of_the_researcher(tmp_path):
+    summary = run_scenario("recall", tmp_path)
+    results = [r[0] if r else None for r in summary["tool_results"]]
+    assert "## first: other data than this session's" in results[1]["text"]
+    assert "eighteen months of momentum, an earlier idea" in results[1]["text"]
+    assert "Eighteen-month momentum held on dev" in results[2]["text"]
+    assert "Part 1: published before the dev period began" in results[3]["text"]
+    # The code of the earlier run trains as it is, straight from the folder.
+    assert "Trained r002" in results[5]["text"] and not results[5]["is_error"]
+    # It is the earlier idea again, so there is no other earlier try to allow for.
+    assert "the earlier research this work builds on" not in results[6]["text"]
+    seen = summary["seen"]
+    assert "# Earlier research" in seen and "# Reading list" in seen
+    assert "Earlier research, from the library (dev results only)" in seen
+    assert "- first r002 (other data): signal" in seen
+    report = summary["report"]
+    assert "It was shown to the researcher (`--recall`)." in report
+    assert "- Reading list: given to the researcher (`--references`)." in report
+    assert "memory/strategies/first_r002.py" in report
+
+
 def test_dollar_budget_stops_the_session(tmp_path):
     summary = run_scenario("budget", tmp_path)
     assert summary["outcome"]["stop_reason"] == "the dollar budget was reached"
