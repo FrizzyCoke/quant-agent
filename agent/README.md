@@ -21,7 +21,7 @@ pip install -e ".[dev,agent]"
 python -m data.download                    # once: fills the price cache
 export ANTHROPIC_API_KEY=sk-ant-...        # from console.anthropic.com
 
-python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
+python -m agent.run --goal "beat the market after costs" --budget 2
 ```
 
 The key can also sit in a file named `.env` in the folder you run from, which
@@ -39,7 +39,7 @@ layer at that. The loader and the referee are the real ones, only the prices
 are made up, and the report says so at the top.
 
 ```bash
-python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --max-runs 8 --demo
+python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 --demo
 ```
 
 The exit code is 0 when the session ran, including when it stopped at a budget
@@ -86,13 +86,13 @@ over it.
 The price cache holds 40 stocks and 10 ETFs, and a session ranks one kind
 only: individual stocks by default, the ETFs with `--universe etfs`. The other
 kind is left out of the panel altogether, so strategy code never sees it and
-the referee's long-short book never holds it.
+the referee's book never holds it.
 
 They are kept apart because a cross-sectional ranking only means something
 among assets of one kind. Ranked with stocks, a Treasury or gold fund lands at
 one end of almost any ranking for reasons that have nothing to do with picking
 stocks: it is far less volatile, and it moves with interest rates. The
-long-short book then becomes a bet on stocks against bonds, and its Sharpe
+book then becomes a bet on stocks against bonds, and its Sharpe
 ratio measures that bet. With ticker names hidden, the agent could not have
 left the funds out itself.
 
@@ -102,6 +102,59 @@ asset-allocation experiment, with more noise than the stock one. Hindsight is
 also a larger risk there: the LLM is told the panel holds index, bond and gold
 funds, it knows what those asset classes did in these years, and a fund is
 easier to recognise from its volatility than one stock among forty.
+
+### Buy-only and long-short: the book
+
+A model gives every stock a score. The **book** is what the money does with
+the scores, and a session has one of two kinds (`--book`, or `book` under
+`[trading]` in `settings.toml`):
+
+| | `long_only` (the default) | `long_short` |
+|---|---|---|
+| What is held | The best fifth of the ranking, bought. Nothing is sold short. | Every scored stock: the upper half bought, the lower half sold short. |
+| When a holding is sold | When it has left the best two fifths. | Every day the book is rebuilt in full. |
+| How much in each | The same amount. | More in the stocks ranked further from the middle. |
+| Capital in the market | All of it, all the time. | As much short as long, so the book hardly moves with the market. |
+| The bar to beat (the baseline) | **The market**: every stock on the list in equal amounts, put back to equal once a month, paying the same costs. | 12-1 momentum, traded the same long-short way. |
+
+Buy-only is the default because it is what an ordinary account can do: selling
+short needs a margin account, costs a borrowing fee the backtest does not
+charge, and can lose more than was put in.
+
+**Reading a buy-only result.** A buy-only book rises and falls with the
+market whatever it holds, so its own Sharpe ratio is mostly the market's.
+What counts is the lead over the baseline, and the paired test of that lead
+(see "Is the lead real?"). `evaluate` and the report add three figures from
+the daily returns of the run and of the market:
+
+- **return a year** next to the market's, after costs;
+- **beta**: how much the book moved when the market moved by one. Above 1 it
+  swings more than the market, and in rising years that alone earns more,
+  with no skill in picking;
+- **alpha**: the return a year that is left once the market's moves are taken
+  out (mean daily return less beta times the market's, times 252).
+
+The luck figure (what the best of N tries gets with no edge) is worked out
+from the error of a lead over the market, which the paired test measures, and
+not from the error of a Sharpe ratio on its own: buy-only books all carry the
+market, so their Sharpe ratios differ from each other by far less than those
+of unrelated strategies.
+
+**What the bar is not.** It is not the S&P 500. That index puts most of its
+money in the largest companies; in years when those lead, it does better than
+an equal-amounts portfolio, and the reverse. The stock cache holds no index
+fund to compare with. And only the top of the ranking is bought: a signal
+that is good at saying which stocks to avoid earns nothing in a buy-only book.
+
+**The two are never mixed.** The book is part of what identifies a session's
+data, like the universe: buy-only runs are ranked, shortlisted and counted
+with buy-only runs. A workspace made before there was a choice is long-short,
+and the commands that read a workspace (`--report-only`, `--score-shortlist`,
+`--audit-shortlist`) take its book from its log. `--rerun` takes the book of
+the run it repeats. Start a buy-only session in a new `--workdir`.
+
+The rules of the standard book are in `agent/book.py`. The researcher can try
+others on a run it has trained: see [Trade rules](#trade-rules).
 
 ### Settings file and API key
 
@@ -120,6 +173,9 @@ max_runs = 20
 
 [search]
 shortlist = 3
+
+[trading]
+book = "long_only"
 
 [audit]
 enabled = true
@@ -222,12 +278,13 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--shortlist` | `3` | How many configurations, the best on dev, are scored on validation when the session ends. `0` scores none. |
 | `--horizon` | `21` | Default label horizon in trading days (1 to 21). The agent can choose per run. |
 | `--workdir` | `agent_workspace` | Where the sandbox, log and report live. |
+| `--book` | `long_only` | What scores are turned into: `long_only` buys the best of the ranking and is judged against the market; `long_short` holds every stock long or short and is judged against 12-1 momentum. See [Buy-only and long-short](#buy-only-and-long-short-the-book). |
 | `--universe` | `stocks` | What is ranked: `stocks` or `etfs`. One session ranks one kind; see "Stocks and ETFs" above. |
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--fundamentals` | off | Give strategies the company financials next to the prices. The cache must have them (`python -m data.sharadar --add-fundamentals`); with `--demo` they are simulated. `--no-fundamentals` turns it off over a settings file that has it on. See [Company financials](#company-financials). |
 | `--max-turns` | `200` | Safety cap on agent turns. |
 | `--train-timeout` | `900` | Seconds allowed for each of the two phases of a training run (dev, then validation). See [Run time](#run-time). |
-| `--no-baseline` | off | Skip the 12-1 momentum baseline. `--baseline` turns it back on over a settings file that has it off. |
+| `--no-baseline` | off | Skip the baseline (the market in a buy-only session, 12-1 momentum in a long-short one). `--baseline` turns it back on over a settings file that has it off. |
 | `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
 | `--no-audit` | off | Skip the audit of the shortlist when the session ends. `--audit` turns it back on over a settings file that has it off. |
@@ -245,17 +302,19 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 ```
 python -m agent.run
   |
-  |-- trains the 12-1 momentum baseline (free, not in the budget)
+  |-- trains the baseline (free, not in the budget): the market in a
+  |   buy-only session, 12-1 momentum in a long-short one
   |
   |-- starts Claude through the Claude Agent SDK with
-  |     - 6 research tools (in-process MCP server)
+  |     - 7 research tools (in-process MCP server)
   |     - 5 file tools, limited to the sandbox
   |     - a guard hook on every tool call
   |     - a hard cap on runs and dollars
   |
   |   the agent loops:  hypothesis -> write strategy file -> train_model
   |                     -> evaluate on dev -> note what it learned -> next idea
-  |   and late in a session may blend a few of its runs into one more
+  |   and may blend a few of its runs into one more, or trade a run's
+  |   scores by other rules; each is one more configuration
   |
   |-- scores the shortlist (best on dev, default 3) and the baseline on
   |   validation, once each; the agent is no longer running and never sees it
@@ -522,7 +581,8 @@ not, because validation is never scored twice.
 |---|---|
 | `load_data` | Describes the price panel: dates, the universe, number of tickers, columns, a few rows with the ticker names hidden, and the dev periods this session uses. |
 | `train_model` | Runs a strategy file's `build_features`, fits the chosen model before each dev period on the days before it, stores scores for dev, and checks the features and the finished scores for look-ahead and the features for use of a price level. Costs one run. |
-| `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only: the whole of dev, then period by period next to the baseline, in how many periods the run was ahead, and what is left without its best period. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
+| `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only: the whole of dev, then period by period next to the baseline, in how many periods the run was ahead, and what is left without its best period. Says how the scores were traded (names held, trading cost a year) and, in a buy-only session, the run's return, beta and alpha next to the market's. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
+| `trade_rules` | Makes a new run from the stored scores of a trained one, traded by other rules: how much of the ranking is held, how long a holding is kept, the weights, how often and how readily the book is changed. Nothing is trained. Scores it on dev and shows it next to the same scores under the standard rules. Costs one run. See "Trade rules" below. |
 | `blend` | Averages the stored scores of 2 to 12 trained runs into a new run and scores it on dev. Where the recipe leaves a choice to results (the best few, fitted weights), the harness makes it before each dev period from the periods before it. Costs one run. See "Blends" below. |
 | `read_research_log` | Everything tried so far, ranked on dev, each with its result by period, plus failures and notes. No validation results. |
 | `write_research_log` | Adds a note, optionally a verdict on a run's hypothesis. |
@@ -695,6 +755,70 @@ The auditor reviews a shortlisted blend through its members: its case file
 holds the recipe, who was in the blend in each period, both checks, and each
 member's settings, dev result and code.
 
+In a buy-only session every member carries the market, so their daily returns
+move together whatever they hold. The harness therefore makes its choices
+(the best few, the correlation between members, fitted weights) from each
+member's return over the market baseline's. A blend is traded by the
+session's standard rules. A run made by `trade_rules` cannot be a member (its
+scores are another run's: name that one), and neither can the market baseline.
+
+### Trade rules
+
+Which stocks are bought, how much of each, and when a change in the ranking
+is worth its trading cost is a second decision, apart from the model. Every
+run starts with the standard book of its session. The `trade_rules` tool
+tries other rules on a run that is already trained: it copies that run's
+stored scores, for dev and for validation, into a new run and scores the new
+run on dev by the rules asked for. Nothing is trained and no strategy code
+runs, so the difference between the two results is the rules alone.
+
+| Setting | Standard (buy-only) | What it decides |
+|---|---|---|
+| `hold` | 0.2 | The share of the ranking that is bought, from the top. Smaller is a more concentrated book. |
+| `keep` | 0.4 | A stock that is held stays until it is outside this share. It stops the book selling a stock that slipped a few places and buying it back a week later. |
+| `weighting` | `equal` | `equal` amounts, more in the higher ranked (`rank`), or more where the score stands out further (`score`). |
+| `risk` | `none` | `inverse_vol` gives calmer stocks more. |
+| `max_weight` | none | The most of the capital one name may take. |
+| `rebalance_every` | 1 | Trading days between two looks at the ranking. |
+| `band` | 0 | A position is left alone while it is within this many average positions of its target. |
+
+A setting left out of a call keeps its standard value (not the value of the
+run the scores come from), so every call says in full what is not standard.
+`keep` left out is the standard one, or `hold` when more than that is held.
+What each rule does exactly is in the main README under
+[Trade rules](../README.md#trade-rules) and in `referee/portfolio.py`.
+
+What is fixed by code:
+
+- **Other rules are a try.** The new run uses a training run of the budget,
+  has a run id of its own, is ranked with every other run and is counted
+  wherever tries are counted: the luck figure, the paired test of the best of
+  all tries, the library. Sweeping `hold` over ten values on one model is ten
+  looks at dev. The same rules on the same scores asked for again are
+  answered from the log.
+- **The kind of book is the session's.** `side` is not a setting of the tool:
+  a buy-only session stays buy-only.
+- **Validation stays out of sight.** The copied validation scores are scored
+  only if the new run makes the shortlist, once, by the rules it had on dev.
+- **One set of rules per set of scores on the shortlist.** Runs that share
+  their scores are the same bet, so only the best of them on dev takes a
+  place, as for any two runs that rank the stocks alike.
+- **The reader is told.** The log, the report ("How the scores are traded"),
+  the auditor's case file and the library all say which runs have rules of
+  their own, whose scores they trade, and how many sets of rules were tried
+  on those scores.
+
+The limit, plainly: rules cannot make money from scores that say nothing.
+They decide how concentrated the bet is and how much of an edge trading costs
+eat. And they are chosen after seeing dev, so the best of several sets is
+flattered like the best of several models: that is what the count of tries
+and the single look at validation are for.
+
+Not built, on purpose: a rule that moves money to cash when the market looks
+bad (market timing is a different bet, and a few crashes in the data are too
+few to test it on), buying a fixed number of names instead of a share of the
+ranking, and a comparison with a size-weighted index.
+
 ## What stops it cheating or running away
 
 | Risk | Guard |
@@ -721,6 +845,8 @@ member's settings, dev result and code.
 | Repeating itself | An exact repeat of code and settings is answered from the log at no cost, and so is a signal model asked for again with another target or horizon, which cannot change its scores. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
 | Ranking funds against stocks | A session's panel holds stocks or ETFs, never both (`--universe`), so no score, rank or z-score is computed across the two and the referee's book holds one kind. The referee itself warns when it is handed scores that mix them. |
 | Results from an older download | A dataset is identified by its prices, not only by its dates and size. Runs made before a new download are left out of every ranking and are not reused. |
+| Trade rules tuned until something works | Every set of rules tried on a run's scores is a run of its own: it costs a training run, is ranked like any run and counts as a try in the luck figure, the paired test of the best of all tries and the library. Runs that share their scores take one place on the shortlist between them. The auditor is told which runs trade another run's scores and how many sets of rules were tried on them. |
+| A buy-only result that is only the market | The bar of a buy-only session is the market itself at the same costs, the luck figure is measured on leads over it, and the report gives each shortlisted run's beta and the return left without the market's moves, so a book that just swings more than the market is seen for what it is. |
 | An ensemble fitted to the period it is scored on | A blend's members and weights are chosen by the harness before each dev period, from earlier periods only, and for validation from dev only. A recipe that is not ahead of the plain mean of its pool on the last dev period is replaced by the plain mean; a blend that is not ahead of its best member there cannot be shortlisted. Every blend counts as a try. |
 | A model of the agent's own that finds its place in history | A custom model is handed arrays, never dates or tickers, and the day number it can ask for starts at 0 in every block. Its scores go through the same look-ahead replay as any model's. Using the day number as an input is left to the auditor, whose brief names it. |
 | A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
@@ -772,7 +898,7 @@ review is one short conversation, a few cents on the default model.
 
 ## Reading the report
 
-The report has four parts worth reading in order.
+The report has five parts worth reading in order.
 
 **Shortlist on validation.** The few configurations chosen on dev, each with
 its one validation result, next to the baseline's. The pick is the one that
@@ -780,6 +906,16 @@ was best on dev, not the one that turned out best on validation: choosing on
 validation would use it up. Below the table, the same validation results in
 their two periods (2020 to 2021 and 2022 to 2023, each scored by a model
 fitted on the days before it).
+
+**How the scores are traded.** What kind of book the session had and what
+its bar is. For each shortlisted run, on dev and on validation: how many
+names it held on an average day, how much of the capital was invested, its
+turnover and what trading cost a year. In a buy-only session also its return
+a year next to the market's, its beta, the return left once the market's
+swings are taken out, and the worst fall next to the market's. A lead that
+comes with a beta well above 1 is more market, not better picking. Runs with
+trade rules of their own are listed with their rules, the run whose scores
+they trade, and how many sets of rules were tried on those scores.
 
 **Independent audit.** One verdict per shortlisted configuration (`pass`,
 `caution`, `reject`, or `not audited` with the reason), a table of the three
@@ -876,11 +1012,14 @@ still be shown. A workspace that has used more than one dataset is shown once
 per dataset, because results on different data are not comparable. A run
 scored before daily returns were kept is in the tables without a curve.
 
-There is no line for a stock index such as SPY. The strategies here are
-long-short: they hold as much short as long, carry almost no market risk, and
-are not like for like with an index fund. The Sharadar price cache holds no
-ETFs either. The yardsticks on the page are the 12-1 momentum baseline and $1
-itself.
+There is no line for a stock index such as SPY: the Sharadar price cache
+holds no ETFs. In a buy-only study the baseline is the market as this project
+measures it, every stock on the list in equal amounts, so the baseline's line
+is the "what if I had just held everything" line, and a strategy's line
+should be read by its distance from it. In a long-short study the strategies
+hold as much short as long and carry almost no market risk, and the
+yardsticks are the 12-1 momentum baseline and $1 itself. The baseline's name
+on the page says which kind a study is.
 
 The page shows validation results, so it is for you and not for the
 researcher:
@@ -958,11 +1097,15 @@ python -m agent.run --rerun runs/real1 r014 --workdir runs/sharadar1
 id there. The command reads that workspace and changes nothing in it. In the
 new workspace it:
 
-1. trains the 12-1 momentum baseline on the current data;
+1. trains the baseline on the current data (the market for a buy-only run,
+   12-1 momentum for a long-short one: the book is taken from the workspace
+   the run comes from, unless `--book` says otherwise);
 2. trains the earlier configuration again: the strategy file exactly as it was
    run (the copy kept in the run's folder, not the file the researcher may have
-   edited afterwards) and the model, parameters, target, horizon and smoothing
-   exactly as they were logged;
+   edited afterwards) and the model, parameters, target, horizon, smoothing
+   and trade rules exactly as they were logged. A run that was made by
+   `trade_rules` is trained here, since the scores it traded were made on the
+   other data;
 3. scores both on dev and on validation;
 4. has the auditor review the result, unless `--no-audit` is given;
 5. writes the report, which opens with the earlier numbers next to the new ones.
@@ -1112,7 +1255,9 @@ not take it out of the library: the tries were made either way.
 | `config.py` | The settings of one session and their built-in defaults, and where things live in the workspace. |
 | `settings.py` | Reads `settings.toml`, and takes the API key from the environment or `.env`. |
 | `session.py` | One session's shared state: prices for the chosen universe, the dev periods those prices are long enough for, the data tag that says which runs are comparable, the log, the budget. |
-| `tools.py` | The six research tools (in-process MCP server). |
+| `tools.py` | The seven research tools (in-process MCP server). |
+| `book.py` | The two kinds of book a session can have: the standard rules of each, the market baseline of a buy-only session, and the words for both. |
+| `traderules.py` | The `trade_rules` tool: a new run on the stored scores of a trained one, by other rules. Also the text on how a run was traded and how it did against the market. |
 | `blend.py` | Makes a blend from trained runs: checks the members, has the composition chosen period by period, scores it on dev, applies the two checks on the last dev period, records it as a run. |
 | `blendmath.py` | The arithmetic of a blend, with no session in it: the recipe, scores on one scale, selection and fitted weights from past returns only. |
 | `examples/` | Example strategy files with a model of their own (`two_models.py`, `torch_net.py`), copied into every session's sandbox. |

@@ -259,6 +259,7 @@ def test_what_a_call_asks_for_is_the_standard_book_with_its_changes():
     assert rules_asked_for("long_only", {"hold": 0.3})["keep"] == 0.4
     assert rules_asked_for("long_only", {"hold": 0.5})["keep"] == 0.5
     assert rules_asked_for("long_only", {"hold": 0.1, "keep": 0.1})["keep"] == 0.1
+    assert rules_asked_for("long_only", {"rebalance_every": 5.0})["rebalance_every"] == 5
     # The side of the book is the session's, whatever a call says.
     assert rules_asked_for("long_only", {"band": 0.5, "side": "long_short"})["side"] == "long_only"
     assert rules_asked_for("long_short", {"band": 0.5})["side"] == "long_short"

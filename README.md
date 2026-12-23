@@ -10,7 +10,8 @@ Read-only research. Nothing here places trades.
 ```
 data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list),
                and company financials as they were known on each day (Sharadar)
-referee/       locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
+referee/       locked splits, the sealed test period, evaluate(), the rules that turn scores into
+               positions, look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
 agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
 tests/         hand-calculated checks of everything above
@@ -46,13 +47,23 @@ scores the best few configurations on validation, once each, has a second model 
 writes a report: that shortlist, a verdict on each entry, a paired test of each entry against the
 baseline that says whether its lead is more than luck, and every configuration tried.
 
+A session is **buy-only** unless told otherwise: a strategy buys the best fifth of its ranking,
+keeps a stock until it has left the best two fifths, puts the same amount in each, and never
+sells short. The bar it has to beat is the market itself: every stock on the list held in equal
+amounts, paying the same trading costs. Once a model is trained, the agent can also try other
+**trade rules** on its stored scores (hold more or fewer names, weight them differently, trade
+weekly, leave small differences alone). Each set of rules is a configuration of its own and
+counts as a try, exactly like another model. `--book long_short` gives the earlier kind of
+session, in which every stock is held long or short and the bar is 12-1 momentum. See
+[agent/README.md](agent/README.md#buy-only-and-long-short-the-book).
+
 ```bash
 pip install -e ".[dev,agent]"
 python -m data.download                    # once
 export ANTHROPIC_API_KEY=sk-ant-...
 
-python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
-python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --demo   # simulated prices
+python -m agent.run --goal "beat the market after costs" --budget 2
+python -m agent.run --goal "beat the market after costs" --budget 0.5 --demo   # simulated prices
 
 pip install torch                          # optional: lets the agent write neural nets of its own
 ```
@@ -80,7 +91,8 @@ It reads the workspaces and changes nothing. See
 ### Settings and the API key
 
 Everything a flag can set has a line in [`settings.toml`](settings.toml), with a comment on what
-it does: the model, the two budgets, the cap on runs, the size of the shortlist, the universe.
+it does: the model, the two budgets, the cap on runs, the size of the shortlist, the universe,
+buy-only or long-short.
 Change it there and it holds for every run started from this folder. A flag on the command line
 still wins for that one run, and `--settings other.toml` uses another file. A name the file does
 not know is an error, so a typo cannot leave a budget at its default without you noticing.
@@ -108,27 +120,30 @@ the file. A key written into `settings.toml` by mistake stops the run with a mes
    key for a few cents, and the numbers mean nothing:
 
    ```bash
-   python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --max-runs 8 \
+   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 \
        --demo --workdir demo_workspace
    ```
 
    The first lines it prints say which settings file and which key it found.
 4. **Run it on real prices** with the settings as they come: Claude Haiku, $2 for the
-   researcher, up to $1 more for the auditor, 20 training runs, a shortlist of 3.
+   researcher, up to $1 more for the auditor, 20 training runs, a shortlist of 3, buy-only.
 
    ```bash
-   python -m agent.run --goal "beat 12-1 momentum after costs"
+   python -m agent.run --goal "beat the market after costs"
    ```
 
 5. **Read `agent_workspace/report.md`** from the top: the shortlist on validation, the auditor's
    verdict on each entry, then "How much to trust this". The line that matters most is the
    paired test of the pick against the baseline. Expect `caution` far more often than `pass`: on
    four years of validation a lead has to be large (about half a Sharpe point or more over a
-   close relative of the baseline) before it is distinguishable from luck.
+   close relative of the baseline) before it is distinguishable from luck. In a buy-only session
+   also read "How the scores are traded": a book that only swings more than the market (a beta
+   above 1) earns more in rising years without any skill in picking.
 6. **Then change one thing at a time** in `settings.toml`. Keep in mind that every extra run and
    every extra shortlist entry is one more try at the same data, so `max_runs` and `shortlist`
    are not free to raise: the report's luck allowance grows with them. Use a new `--workdir` for
-   a clean count.
+   a clean count, and when you change `book`: buy-only and long-short results are never ranked
+   together.
 
 If a session is cut short, `python -m agent.run --score-shortlist --audit-shortlist` finishes
 the job from the log without running the researcher again. It works on the data the workspace's
@@ -136,10 +151,13 @@ last session used, so there is nothing to retype.
 
 What the agent can and cannot do:
 
-- It has six research tools (describe the data, train, evaluate, blend, read and write the
-  research log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
+- It has seven research tools (describe the data, train, evaluate, blend, try other trade rules,
+  read and write the research log) and file tools limited to its sandbox folder. No shell, no
+  web, no sub-agents.
+- It never sells short unless the session is started with `--book long_short`, and it is always
+  fully invested: there is no rule that moves money to cash when the market looks bad.
 - It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
-  or gold fund ranked among stocks turns the long-short book into a bet between asset classes.
+  or gold fund ranked among stocks turns the book into a bet between asset classes.
   `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.
 - It can only score on dev, and never sees a validation result. A score it can see is a score it
   can tune to, so validation is scored by the harness, for a shortlist chosen on dev, after the
@@ -190,7 +208,8 @@ else:
 All prices are adjusted for splits and dividends. With `end=None` it stops at the last day before
 the test period.
 
-`evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None)` returns a dict.
+`evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None, rules=None)`
+returns a dict.
 `split` is `"train"`, `"validation"` or `"test"` (sealed), or one of the two parts of train,
 `"fit"` and `"dev"`. `evaluate(..., split="dev", start="2013-01-01")` scores dev from a later
 period on, for data that begins too late to fit a model for the first ones; validation and test
@@ -207,6 +226,7 @@ are always scored whole.
 | `sharpe_gross`, `cagr_gross` | Before costs. |
 | `coverage` | Share of trading days in the window that had predictions. |
 | `split`, `mode`, `start`, `end`, `n_days` | What was scored. |
+| `rules`, `book` | Only with `rules=...` (see [Trade rules](#trade-rules)): the rules in full, and what the book looked like: `long_names` and `short_names` (names held on an average day), `gross` (share of the capital invested), `net` (long less short) and `largest_position` (the largest single weight on any day). |
 | `periods` | The same backtest period by period (see [Splits](#splits-and-the-purge-gap)): a list of dicts with `start`, `end`, `n_days`, `sharpe`, `sharpe_gross`, `ic`, `cagr`, `max_drawdown`, `turnover`. One entry for a split that has no periods. |
 
 Metrics that cannot be computed are NaN (for example the IC of a one-ticker strategy).
@@ -287,6 +307,11 @@ from, and without the wait, one-day noise in closing prices shows up as fake pro
 - `mode="weights"`: predictions are portfolio weights, used as given. Negative means short. The
   absolute weights may sum to at most 1 per day (no leverage). Use this for long-only ideas.
 
+**Trade rules.** With `rules={...}` the scores are turned into positions by the rules you give
+instead: which part of the ranking is held, how the money is spread over it, and when a change
+is worth trading. See [Trade rules](#trade-rules) below. `mode="long_short"` without rules is
+unchanged.
+
 **A stock list that changes over time.** A cache built by `python -m data.sharadar` says, for
 every ticker and day, whether the ticker is on the tradable list (the `in_universe` column, see
 [Data](#a-larger-stock-list-without-survivorship-bias)). The referee holds a ticker only on a
@@ -341,6 +366,49 @@ the returns those positions earn, averaged over days. Sharpe is mean over standa
 daily returns times sqrt(252), with a zero risk-free rate. CAGR is compounded growth annualised
 with 252 days. Max drawdown is the worst peak-to-trough fall of the equity curve. These are the
 standard definitions, and the tests check them against quantstats and scipy.
+
+## Trade rules
+
+A model gives every stock a score. What the money does with the scores is a second decision,
+and it decides how much of an edge is left after costs. `referee/portfolio.py` makes it from a
+small set of rules, passed as `evaluate(scores, rules={...})`:
+
+```python
+from referee import evaluate
+
+result = evaluate(
+    scores,
+    split="dev",
+    rules={"side": "long_only", "hold": 0.2, "keep": 0.4, "weighting": "equal"},
+)
+result["book"]   # {'long_names': 100.0, 'short_names': 0.0, 'gross': 1.0, 'net': 1.0, ...}
+```
+
+| Rule | Values | What it decides |
+| --- | --- | --- |
+| `side` | `long_only`, `long_short` | Buy only, with all of the capital. Or half of the capital bought and half sold short. |
+| `hold` | share of the ranking, up to 1 (0.5 per side when long-short) | Which stocks: the top `hold` of the day's ranking is bought (and the bottom `hold` sold short). `0.2` of 500 stocks is 100 names. |
+| `keep` | share, at least `hold` | A stock that is already held stays until it has left the top `keep`. With `hold=0.2, keep=0.4` a stock is bought in the top fifth and sold only when it has fallen out of the top two fifths, so a stock that slips a few places is not sold and bought back a week later. |
+| `weighting` | `equal`, `rank`, `score` | How much in each: the same amount, more in the higher ranked, or more where the score stands out further (z-scores within the held names, cut off at 3). |
+| `risk` | `none`, `inverse_vol` | `inverse_vol` gives calmer stocks more: the weight is divided by the stock's volatility over the last 63 days, held between half and twice the typical one. |
+| `max_weight` | share of the capital, or none | The most one name may take. What is cut off is spread over the others. |
+| `rebalance_every` | 1 to 63 trading days | How often the ranking is looked at. In between nothing is traded and the positions drift with prices. |
+| `band` | 0 to 2, in average positions | When a change is worth its cost: a position is left alone while it is within `band` average positions of its target. `0.5` with 100 names (1% each) leaves a holding alone until it is half a percent of the capital away from where it should be. A new name is always bought and a name that leaves is always sold. |
+
+A rule left out takes the plainest value (long-short, half the ranking on each side, `keep`
+equal to `hold`, rank weights, a trade every day, no band), and with all of them left out the
+book is exactly the one `mode="long_short"` builds.
+
+What the rules can never do, whatever is asked: hold a stock that has no score that day, hold a
+stock that is off the tradable list, or invest more than the capital (a side that has drifted
+above its share is cut back). The timing is the referee's as always: scores dated `t` trade at
+the close of `t+1`. A position is decided from scores and from prices up to the day of the
+score, never later, and a test replays every kind of rule on cut-off history to make sure.
+
+What they are not: a way to make money from scores that say nothing. Rules decide how
+concentrated the bet is and how much of an edge trading costs eat. And the backtest charges a
+cost per dollar traded with no minimum fee per order, so in a real account, where every order
+has a smallest cost, `band` and `rebalance_every` matter more than they do here.
 
 ## Splits and the purge gap
 
@@ -668,7 +736,7 @@ for raw output).
 | baseline | what it is | mode |
 | --- | --- | --- |
 | `buy_and_hold_SPY` | 100% in SPY, never traded. Left out when the cache has no SPY (a Sharadar cache holds stocks only) | weights |
-| `equal_weight` | an equal share of every tradable ticker, rebalanced daily | weights |
+| `equal_weight` | an equal share of every tradable ticker, rebalanced daily. (The research agent's buy-only bar is the same idea rebalanced once a month, built with trade rules.) | weights |
 | `momentum_12_1` | score = return from 12 months ago to 1 month ago, ranked across the stocks only | long_short |
 
 A research result is interesting only if it beats these on the same split.
@@ -705,6 +773,15 @@ A research result is interesting only if it beats these on the same split.
   [Company financials](#company-financials): reports are used from the day after the formal
   filing, which is after the market's first reaction, and value, quality and growth are the
   best-known signals there are, so any edge left in them is small.
+- **The buy-only bar is not the S&P 500.** A buy-only session is judged against every stock on
+  the list in equal amounts. The S&P 500 puts most of its money in the largest companies, and
+  in years when those lead (2023 and 2024 were such years) it does better than an equal-amounts
+  portfolio, so "beat the bar" here does not mean "beat an index fund". The cache of stocks has
+  no index fund in it to compare with. An equal-amounts bar is the fair one for a strategy that
+  itself holds equal amounts, and it is the harder one in years when smaller companies lead.
+- **Buy-only books are always fully invested.** No rule moves money to cash, so a buy-only
+  strategy falls with the market in a crash, about as far as the market does. What is measured
+  is whether it picks better stocks, not whether it avoids bad years.
 - **Costs are simple.** A cost per dollar traded: flat, or by stock from a rule fitted to
   published spreads (see [Costs](#the-rules-the-referee-applies)). The rule is not a measurement
   of each stock's spread. Spreads widen in a panic (2008, March 2020) and for stocks priced

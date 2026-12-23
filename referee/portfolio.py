@@ -138,6 +138,8 @@ def check_rules(rules: Any) -> dict[str, Any]:
                 f"got {max_weight:g}"
             )
     every = given.get("rebalance_every", 1)
+    if isinstance(every, float) and every.is_integer():
+        every = int(every)  # 5.0, as JSON sometimes writes a whole number
     if isinstance(every, bool) or not isinstance(every, int):
         raise ValueError("rebalance_every must be a whole number of trading days")
     if not 1 <= every <= MAX_REBALANCE_EVERY:

@@ -53,7 +53,8 @@ baseline = true
 #                 beat is holding every stock on the list in equal amounts.
 #   "long_short"  every stock weighted by rank, the upper half bought and the
 #                 lower half sold short. The bar is 12-1 momentum.
-# Results of the two are never compared, so each needs a workspace of its own.
+# Results of the two are never ranked together. Use a new --workdir when you
+# change this.
 book = "long_only"
 
 [data]
