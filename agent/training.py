@@ -47,6 +47,11 @@ MAX_SMOOTH_HALFLIFE = 63.0
 UNFITTED_TARGET = "(not fitted)"
 UNFITTED_HORIZON = 0
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
+# How the training process starts the processes that compute the features
+# (``agent/isolated.py``): "fork", "spawn" or "off". Not set, the system
+# decides, which is what a run should use. The setting is for finding out
+# whether those processes are behind a problem, and "off" gives up a guard.
+ISOLATION_ENV_VAR = "QUANT_AGENT_ISOLATION"
 
 # The strategy subprocess gets a minimal environment: no API keys.
 _ENV_ALLOWLIST = (
@@ -375,6 +380,7 @@ _VALIDATION_FIT_KEYS = (
     "n_train_rows",
     "n_train_days",
     "lookahead_check",
+    "isolation",
     "n_pred_rows",
     "pred_days",
     "validation_days",
@@ -534,6 +540,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "protected_dirs": [str(p) for p in session.protected_dirs()],
         "private_dirs": [str(p) for p in _private_dirs()],
     }
+    if os.environ.get(ISOLATION_ENV_VAR):
+        job["isolation"] = os.environ[ISOLATION_ENV_VAR].strip().lower()
     seed = ticker_seed(session, source)
 
     if not request.baseline:

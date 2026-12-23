@@ -113,15 +113,22 @@ class _Worker:
         self.pid = pid  # forked
         self.process = process  # spawned
         self.greeted = process is None  # a forked worker has nothing to prove
+        self.reading = False  # a thread is still waiting for its hello
         self.exit_code: int | None = None
 
-    def end(self, wait_s: float = EXIT_TIMEOUT_S) -> int | None:
-        """Close the pipes, which tells an idle worker to go, and collect the process."""
-        for stream in (self.send, self.recv):
+    def hang_up(self) -> None:
+        # Closing a pipe that another thread is reading from would wait for
+        # that read, so the answer pipe of a worker that never said hello is
+        # left to the thread that is stuck on it.
+        for stream in (self.send,) if self.reading else (self.send, self.recv):
             try:
                 stream.close()
             except OSError:
                 pass
+
+    def end(self, wait_s: float = EXIT_TIMEOUT_S) -> int | None:
+        """Close the pipes, which tells an idle worker to go, and collect the process."""
+        self.hang_up()
         if self.exit_code is not None:
             return self.exit_code
         if self.process is not None:
@@ -291,8 +298,9 @@ class Isolated:
         reader.start()
         reader.join(timeout_s)
         problem = None
+        worker.reading = not got
         if not got:
-            problem = f"no answer within {timeout_s:.0f} s"
+            problem = f"no answer within {timeout_s:g} s"
             if worker.process is not None:
                 worker.process.kill()
         elif isinstance(got[0], Exception):
@@ -395,12 +403,7 @@ class Isolated:
         """End the workers that were not used and remove the panel file."""
         workers, self._workers = list(self._workers.values()), {}
         for worker in workers:
-            # Closing its pipes is the signal to go; do not wait for each in turn.
-            for stream in (worker.send, worker.recv):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+            worker.hang_up()  # the signal to go; do not wait for each in turn
         for worker in workers:
             worker.end()
         if self._panel_dir is not None:
