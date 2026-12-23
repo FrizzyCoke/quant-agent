@@ -1850,7 +1850,7 @@ dropped if it had not reached the record, the next time the command starts.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,780 tests in all, thirty to forty minutes on four cores with
+About 1,860 tests in all, thirty to forty minutes on four cores with
 `pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
