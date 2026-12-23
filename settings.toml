@@ -75,3 +75,21 @@ dir = "research_memory"
 recall = false
 # Give the researcher the reading list of published ideas (agent/references/).
 references = false
+
+[keep_going]
+# Keep researching until you stop it: one researcher session ("round") after
+# another, each with the limits under [researcher] and a fresh context. Only
+# dev is used while it runs. The shortlist is scored on validation once, when
+# the search ends. Usually switched on per run with --keep-going.
+# To stop: Ctrl+C in its window, or `python -m agent.run --stop` in another.
+enabled = false
+# Caps on the whole search, over every round and every restart in the same
+# workspace. 0 means no cap. The dollars are what the tokens would cost at
+# API prices, also when a Claude subscription pays for them.
+total_budget_usd = 0.0
+total_runs = 0
+# End the search this many hours after the command was started. 0: no limit.
+max_hours = 0.0
+# Pause when the disk has less than this many gigabytes free: every run keeps
+# its scores, about 10 to 15 MB each on 500 stocks. 0: never check.
+min_free_gb = 5.0

@@ -76,6 +76,130 @@ The report of such a workspace is not lost. The next session there moves it to
 runs in the log match the current data, instead of writing an empty report
 over it.
 
+### Keep going until you stop it
+
+A normal session ends when its budget is used. With `--keep-going` the harness
+then starts the next one, and the next, until you stop it:
+
+```bash
+python -m agent.run --goal "beat 12-1 momentum after costs" --workdir runs/long1 --keep-going
+```
+
+Each of these sessions is a **round**: an ordinary researcher session with the
+ordinary limits (`--max-runs`, `--budget`, `--max-turns` now mean "per round")
+and a fresh context. One conversation of hundreds of runs would fill the
+model's context many times over and get worse as it went, so nothing is
+carried in the model's memory. What carries over is on disk: the research log,
+the strategy files, and a folder `history/` in the sandbox that the harness
+rewrites before every round. `history/tried.md` is one page that stays one
+page (what was done with each strategy file, the best thirty configurations,
+the latest thirty), `history/every_run.md` lists every configuration with its
+dev result, and `history/notes.md` has every note. Each round is told its
+number, is asked to read the summary and to search the rest before it chooses
+an idea, and is asked to leave a handover note for the next one.
+
+**What the search may see.** While it runs, dev and nothing else, as in any
+session. No configuration is scored on validation between rounds. The shortlist
+is scored on validation, and audited, once: when the search is finished.
+(In the terms of a deep learning course: the search tunes on the validation
+set, which this project calls dev, for as long as it likes. The test set,
+which this project calls validation, is looked at once, at the end.)
+
+**Stopping it.**
+
+| What you do | What happens |
+|---|---|
+| Ctrl+C once, in its window | No new training starts. The training run in progress is left to finish (up to the `--train-timeout`, twice), the round ends, and the harness asks: finish or pause? |
+| Ctrl+C a second time | The training run in progress is ended too. It is logged as failed with "cut short", which is not held against the configuration: it can be trained again. |
+| Ctrl+C a third time | Leaves at once, as a pause. |
+| `python -m agent.run --workdir runs/long1 --stop`, from another window | The same as one Ctrl+C followed by "finish": the run in progress finishes, the shortlist is scored on validation, the final report is written. |
+| `python -m agent.run --workdir runs/long1 --pause`, from another window | The same, followed by "pause". |
+| Closing the window, a crash, a power cut | Nothing is lost that was logged. The round that was cut off is closed the next time the search starts. A training run that was in progress has to be trained again. |
+
+**Finish** means: the shortlist (the best `--shortlist` distinct
+configurations on dev, over all rounds) and the baseline are scored on
+validation, the auditor reviews them, and the report is final. **Pause** means:
+nothing is scored and nothing is audited; the report is rebuilt from dev
+results only. A pause costs nothing. After it, either
+
+```bash
+python -m agent.run --goal "..." --workdir runs/long1 --keep-going    # carry on where it stands
+python -m agent.run --workdir runs/long1 --finish                     # or finish: score, audit, report
+```
+
+When nobody can be asked (the window is not a terminal, or `--quiet`), Ctrl+C
+pauses. Both `--stop` and `--pause` work by writing a small file named `STOP`
+into the workspace, which the search looks for once a second, so they
+need nothing but the same `--workdir`. The search removes the file when it has
+acted on it.
+
+**When it ends by itself.** It finishes (scores validation, writes the final
+report) when a cap on the whole search is reached, or when the researcher has
+trained nothing in two rounds in a row, which is its way of saying that nothing
+is left worth a run. It pauses, without scoring anything, when something is
+wrong that waiting does not cure: a login or key that is refused, eight failed
+rounds in a row, or a disk that is nearly full.
+
+| Flag | Setting in `[keep_going]` | Default | Meaning |
+|---|---|---|---|
+| `--keep-going` | `enabled` | off | Start round after round until stopped. `--no-keep-going` turns it off over a settings file that has it on. |
+| `--total-budget` | `total_budget_usd` | `0` (none) | Cap on the spend of the whole search, in US dollars, over all rounds and restarts. The search finishes when it is reached. |
+| `--total-runs` | `total_runs` | `0` (none) | Cap on the training runs of the whole search. |
+| `--max-hours` | `max_hours` | `0` (none) | Finish this many hours after the command was started. Counted from each start, not over restarts. |
+| | `min_free_gb` | `5` | Pause when the disk the workspace is on has less free space than this. `0` turns the check off. |
+
+The caps count the rounds of searches in this workspace, whichever day they ran
+on. Sessions run there without `--keep-going` are not counted. The last round
+before a cap is given only what is left under it.
+
+**Usage limits and failures.** A search that runs for days will meet the
+usage limit of a Claude subscription, an overloaded API or a dropped
+connection. None of these ends it. A round that fails this way keeps whatever
+it trained, and the harness waits and starts the next round: until the time the
+limit says it resets (plus a minute) when the limit names one, otherwise 5, 15,
+30, then 60 minutes after a limit, and 1 to 30 minutes after another failure.
+It prints when it will try again and says every half hour that it is still
+waiting. Ctrl+C, `--stop` and `--pause` work during a wait. Waits are measured
+by the clock on the wall, so a computer that slept through the reset carries
+on when it wakes.
+
+**On a Claude subscription instead of an API key.** The dollar figures are
+then what the same tokens would have cost through the API. The harness uses
+them only to size a round and to hold the caps; nothing is charged per token.
+`--budget` per round still matters: it is what ends a round and gives the next
+one a fresh context. With a larger model, a few dollars per round and 10 to 20
+runs is a reasonable size.
+
+**The count of tries.** Every configuration scored on dev counts, over all
+rounds, exactly as it does over several sessions. A long search is where
+overfitting to dev happens, so the two corrections matter more here than
+anywhere: the lead that chance alone produces among N tries (it grows roughly
+with the square root of the logarithm of N: 1.9 standard errors at 20 tries,
+2.7 at 200, 3.2 at 1,000), and the test of the best lead among all tries
+([Is the lead real?](#is-the-lead-real)), which redraws the history for all of
+them at once, so that the hundred variations of one idea count as little more
+than one. Expect the report of a long search to say that the best dev result
+is within what the search alone explains. The validation result at the end is
+the number to read, and it is one look: finish a search, search on in the same
+workspace and finish again, and the report counts two.
+
+**How long it stays useful.** Measured here on made-up data the size of 500
+stocks over the dev years: rebuilding the report after a round takes about 11
+seconds at 500 configurations (the test over all of them); the comparison of
+each shortlisted configuration with every other one, at the finish, takes
+about 0.2 seconds per pair, so one to two minutes per shortlisted configuration
+at 500. Each run stores 10 to 15 MB of scores, so 500 runs are 5 to 8 GB under
+`state/runs/`.
+
+**On Windows.** Run it in PowerShell or Windows Terminal as above (paths with
+`\` work). Turn off sleep for the time it runs (`powercfg /change
+standby-timeout-ac 0`, and back to the old value afterwards), because nothing
+trains while the computer sleeps. The stop handling was built and tested on
+Linux; on Windows, Ctrl+C is delivered to every program in the window at once,
+which the harness expects, but that path has not been run on a Windows machine
+yet. If Ctrl+C ever does not behave as the table says, `--stop` and `--pause`
+from a second window do not depend on it.
+
 ### Stocks and ETFs
 
 The price cache holds 40 stocks and 10 ETFs, and a session ranks one kind
@@ -234,6 +358,9 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--recall` | off | Show the researcher what earlier research in the library tried: ideas, code, dev results and notes, never validation. Off, it starts from scratch. |
 | `--references` | off | Give the researcher the reading list of published ideas (`agent/references/ideas.md`). |
 | `--demo` | off | Simulated prices instead of the downloaded cache. Real loader, real referee. |
+| `--keep-going` | off | Start round after round until stopped; validation is scored once, at the end. With `--total-budget`, `--total-runs`, `--max-hours`. See [Keep going until you stop it](#keep-going-until-you-stop-it). |
+| `--stop`, `--pause` | | Ask the search running in `--workdir` to stop: `--stop` finishes it (scores the shortlist on validation), `--pause` only stops it. Run from another window. |
+| `--finish` | off | Finish a paused search without the agent: `--score-shortlist` and, unless `--no-audit`, `--audit-shortlist` together. |
 
 ## How it works
 

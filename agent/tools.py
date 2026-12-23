@@ -235,6 +235,10 @@ class ResearchTools:
     def _budget(self) -> str:
         return "\n" + self.session.budget.status_line()
 
+    def busy(self) -> bool:
+        """Whether a training run or a scoring is in flight right now."""
+        return self._lock.locked()
+
     async def _guarded(self, work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
         """Turn expected failures into error results the LLM can read."""
         try:

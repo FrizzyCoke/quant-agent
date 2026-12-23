@@ -64,6 +64,14 @@ only, never validation) and `--references` gives it a short reading list of publ
 `python -m agent.library show` lists what is on file. See
 [agent/README.md](agent/README.md#the-library-one-count-of-tries-across-workspaces).
 
+To let it research for as long as you like, add `--keep-going`: the harness starts round after
+round, each a session with a fresh context and the usual limits, until you stop it with Ctrl+C
+(or `python -m agent.run --stop` from another window). While it runs it sees dev only; the
+shortlist is scored on validation once, when you finish the search. A pause scores nothing and
+the same command carries on later, also after a usage limit, a crash or a restart. Caps on the
+whole search (`--total-budget`, `--total-runs`, `--max-hours`) are there when you want them. See
+[agent/README.md](agent/README.md#keep-going-until-you-stop-it).
+
 To see the research instead of reading reports, `python -m agent.dashboard` writes
 `dashboard.html` and opens it in the browser: for every workspace under `runs/`, how $1 would
 have grown in each strategy next to the baseline, the falls on the way, the dev result next to

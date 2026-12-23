@@ -7,8 +7,10 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -176,27 +178,136 @@ def ticker_seed(session: Session, source: str) -> int:
     return int(digest[:15], 16)
 
 
+# Training processes in flight, and which of them a stop has ended. A stop
+# comes from another thread than the one waiting for the process.
+_RUNNING: dict[int, subprocess.Popen] = {}
+_CUT_SHORT: set[int] = set()
+_RUNNING_LOCK = threading.Lock()
+# Set by a stop, so that a run caught between its two phases does not start
+# the second one. Cleared when training is wanted again.
+_HALTED = threading.Event()
+
+CUT_SHORT = (
+    "cut short: the search was stopped while this run was training. Nothing is known to be "
+    "wrong with the configuration; train it again to get its result"
+)
+
+
+# Whether training processes are started out of reach of Ctrl+C. Off, a
+# training process is in the terminal's group like any other child and dies
+# with the harness when the human presses the key, as it always did. A search
+# that keeps going switches it on (``shield_from_console``): there Ctrl+C is
+# a request, and the harness decides what becomes of the run in progress.
+_SHIELDED = False
+
+
+def shield_from_console(on: bool) -> None:
+    """Start training processes where Ctrl+C in the terminal does not reach them, or stop to."""
+    global _SHIELDED
+    _SHIELDED = bool(on)
+
+
+def _apart_from_the_console() -> dict[str, Any]:
+    """How to start a training process so that Ctrl+C in the terminal does not reach it.
+
+    Ctrl+C goes to every process of the terminal at once, not only to the
+    harness. A training process that took it would die half way and leave a
+    failed run behind whenever the human pressed the key, also when all they
+    asked for was a stop after the run in progress. So the process is put in
+    a group of its own, and it is the harness that ends it, when it has to
+    (``stop_training``).
+    """
+    if not _SHIELDED:
+        return {}
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _end(process: subprocess.Popen) -> None:
+    """Kill a training process, and on POSIX whatever it started."""
+    try:
+        if os.name == "nt" or os.getpgid(process.pid) != process.pid:
+            process.kill()  # it shares the harness's group: only the process itself
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass  # already gone
+
+
+def training_in_flight() -> bool:
+    """Whether a training process is running right now."""
+    with _RUNNING_LOCK:
+        return bool(_RUNNING)
+
+
+def stop_training() -> int:
+    """End the training processes in flight. Returns how many there were.
+
+    Their runs are recorded as failed, with ``CUT_SHORT`` as the reason, by
+    the thread that was waiting for them. No training process starts after
+    this until ``allow_training`` is called.
+    """
+    _HALTED.set()
+    with _RUNNING_LOCK:
+        processes = list(_RUNNING.values())
+        _CUT_SHORT.update(process.pid for process in processes)
+    for process in processes:
+        _end(process)
+    return len(processes)
+
+
+def allow_training() -> None:
+    """Let training processes start again after a ``stop_training``."""
+    _HALTED.clear()
+
+
 def _launch(
     job_path: Path, timeout_s: int, n_jobs: int, tmp_dir: Path, seed: int = 0
-) -> tuple[int | None, str]:
-    """Run the runner. Returns (exit code or None on timeout, tail of stderr)."""
+) -> tuple[int | None, str, bool]:
+    """Run the runner. Returns (exit code or None on timeout, tail of stderr, cut short)."""
+    if _HALTED.is_set():
+        return None, "", True
+    process = subprocess.Popen(
+        [sys.executable, "-m", "agent.runner", str(job_path)],
+        cwd=PACKAGE_PARENT,
+        env=_runner_env(n_jobs, tmp_dir),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        **_apart_from_the_console(),
+    )
+    with _RUNNING_LOCK:
+        _RUNNING[process.pid] = process
+        halted = _HALTED.is_set()  # a stop that came while the process was starting
+        if halted:
+            _CUT_SHORT.add(process.pid)
+    if halted:
+        _end(process)
     try:
-        done = subprocess.run(
-            [sys.executable, "-m", "agent.runner", str(job_path)],
-            cwd=PACKAGE_PARENT,
-            env=_runner_env(n_jobs, tmp_dir),
+        try:
             # The relabelling seed goes in on standard input, not in the job
             # file, which strategy code could reach in its run directory.
-            input=json.dumps({"ticker_seed": seed}),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        return None, ""
-    return done.returncode, (done.stderr or "")[-2000:]
+            _, stderr = process.communicate(json.dumps({"ticker_seed": seed}), timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _end(process)
+            process.communicate()
+            return None, "", False
+        except BaseException:
+            _end(process)
+            process.wait()
+            raise
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING.pop(process.pid, None)
+            cut_short = process.pid in _CUT_SHORT
+            _CUT_SHORT.discard(process.pid)
+    return process.returncode, (stderr or "")[-2000:], cut_short
 
 
 def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str, Any], float]:
@@ -211,14 +322,19 @@ def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str
     job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
     started = time.monotonic()
     try:
-        code, stderr_tail = _launch(job_path, timeout_s, int(job["n_jobs"]), tmp_dir, seed)
+        code, stderr_tail, cut_short = _launch(
+            job_path, timeout_s, int(job["n_jobs"]), tmp_dir, seed
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     duration = round(time.monotonic() - started, 1)
 
     result: dict[str, Any] = {}
     result_path = out_dir / "result.json"
-    if code is None:
+    if cut_short:
+        # Whatever it had written is not a result: it was ended from outside.
+        result = {"ok": False, "error": CUT_SHORT}
+    elif code is None:
         result = {"ok": False, "error": f"training timed out after {timeout_s}s"}
     elif result_path.is_file():
         try:
@@ -416,6 +532,12 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         # the shortlist and the human's report. It is not part of the outcome
         # returned below, which the researcher reads.
         train_info["validation_fit"] = _validation_phase(job, source, cfg.train_timeout_s, seed)
+        if train_info["validation_fit"].get("error") == CUT_SHORT:
+            # A stop ended the second phase. Kept as trained, the run could
+            # never be shortlisted (it has no validation scores) and never be
+            # trained again (it would be answered from the log as a repeat).
+            # So the whole run counts as cut short.
+            ok, error = False, CUT_SHORT
     session.log.append(
         "run",
         run_id=run_id,
@@ -535,10 +657,13 @@ def prediction_similarity(session: Session, run_a: str, run_b: str) -> float | N
 
     Close to 1 means the two are the same bet under different names.
     """
-    from .runner import daily_rank_ic
+    from . import similarity
 
+    runs_dir = session.config.runs_dir
     try:
-        value, _ = daily_rank_ic(load_predictions(session, run_a), load_predictions(session, run_b))
+        value, _ = similarity.between_files(
+            runs_dir / run_a / _PREDICTION_FILES["dev"], runs_dir / run_b / _PREDICTION_FILES["dev"]
+        )
     except (OSError, ValueError, KeyError):
         return None
     return value
@@ -566,15 +691,20 @@ def ensure_baseline(session: Session) -> RunRecord | None:
 
 __all__ = [
     "BASELINE_FILE",
+    "CUT_SHORT",
     "RequestError",
     "StrategyError",
     "TrainOutcome",
     "TrainRequest",
+    "allow_training",
     "ensure_baseline",
     "evaluate_run",
     "load_predictions",
     "prediction_similarity",
     "resolve_in_sandbox",
+    "shield_from_console",
+    "stop_training",
     "train",
+    "training_in_flight",
     "validate_run",
 ]

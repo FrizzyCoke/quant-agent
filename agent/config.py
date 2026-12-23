@@ -216,6 +216,19 @@ class AgentConfig:
     references: bool = False
     # Extra directories the strategy subprocess must never read.
     protected_dirs: list[Path] = field(default_factory=list)
+    # Keep researching until stopped (see agent/keepgoing.py): one researcher
+    # session after another, each with the limits above and a fresh context,
+    # and validation scored once, when the search ends.
+    keep_going: bool = False
+    # Caps on the whole search, over every round and every restart in this
+    # workspace: dollars of model spend and training runs. 0: no cap.
+    total_budget_usd: float = 0.0
+    total_runs: int = 0
+    # End the search this many hours after the command was started. 0: no limit.
+    max_hours: float = 0.0
+    # Pause the search when the disk of the workspace has less than this many
+    # gigabytes free: every run keeps its scores. 0: never check.
+    min_free_gb: float = 5.0
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -235,6 +248,11 @@ class AgentConfig:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
         if not 0 < self.audit_budget_usd < math.inf:
             raise ValueError("audit_budget_usd must be positive and finite")
+        for name in ("total_budget_usd", "max_hours", "min_free_gb"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be 0 (no limit) or a positive, finite number")
+        if self.total_runs < 0:
+            raise ValueError("total_runs must be 0 (no limit) or more")
 
     # The agent may read and write here, and nowhere else.
     @property

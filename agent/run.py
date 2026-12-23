@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     ClaudeSDKError,
     HookMatcher,
+    RateLimitEvent,
     ResultMessage,
     StreamEvent,
     TextBlock,
@@ -56,6 +58,7 @@ from .config import (
 )
 from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
+from .keepgoing import clear_history, mark_finished, request_stop, search_is_running
 from .library import attach, describe_dataset, file_workspace
 from .prompts import kickoff_prompt, system_prompt
 from .recall import prepare_sandbox
@@ -74,7 +77,7 @@ from .settings import (
 )
 from .shortlist import score_shortlist
 from .tools import build_server, dev_periods_line
-from .training import ensure_baseline
+from .training import ensure_baseline, stop_training
 
 STOP_REASONS = {
     "success": "the agent finished",
@@ -161,13 +164,76 @@ class Console:
                     self.say(f"     ({session.budget.status_line()})")
 
 
+STOPPED = "stopped by the person running it"
+
+# How often a session looks whether it has been asked to stop, in seconds.
+STOP_POLL_S = 0.25
+# How long the agent's process is given to end its turn once it was told to,
+# before the conversation is closed over its head.
+STOP_GRACE_S = 60.0
+
+
+async def _stop_when_asked(
+    stop: Any,
+    session: Session,
+    tools: Any,
+    state: dict[str, Any],
+    console: Console,
+    close: Any = None,
+) -> None:
+    """Wait for a stop request, then end the researcher's turn at a clean point.
+
+    From the request on, nothing new is trained. A training run or a scoring
+    that is in flight is allowed to finish, unless the person asks a second
+    time, in which case the training process is ended. Then the agent is
+    interrupted. Runs beside the conversation, for as long as it lasts, and
+    is cancelled when it ends. An agent that has not ended its turn
+    ``STOP_GRACE_S`` after it was told to is not waited for: ``close`` ends
+    the conversation.
+    """
+    while not stop.requested:
+        await anyio.sleep(STOP_POLL_S)
+    session.budget.stop_requested = True
+    state["stop"] = stop.reason or STOPPED
+    console.say(f"\n[harness] stop requested ({state['stop']})")
+    told = cut = False
+    while tools.busy():
+        if stop.hard and not cut:
+            cut = True
+            if stop_training():
+                console.say("[harness] ending the training run in progress")
+        elif not told and not cut:
+            told = True
+            console.say(
+                "[harness] letting the training run in progress finish first (it has up to "
+                f"{session.config.train_timeout_s} seconds for each of its two parts). Ctrl+C "
+                "again ends it now; it is then recorded as cut short and can be trained again."
+            )
+        await anyio.sleep(STOP_POLL_S)
+    client = state.get("client")
+    if client is not None:
+        try:
+            await client.interrupt()
+        except Exception:  # the agent's process is already gone; that is a stop too
+            pass
+    if close is not None:
+        await anyio.sleep(STOP_GRACE_S)
+        console.say("[harness] the agent did not end its turn when asked; closing it")
+        close()
+
+
 async def run_session(
-    session: Session, transport: Any = None, console: Console | None = None
+    session: Session, transport: Any = None, console: Console | None = None, stop: Any = None
 ) -> dict[str, Any]:
-    """Run the agent loop to its end. Returns how it ended and its closing text."""
+    """Run the agent loop to its end. Returns how it ended and its closing text.
+
+    ``stop`` is how a search that keeps going is told to stop from outside
+    (``agent.keepgoing.StopRequest``). Without it a session runs until it
+    finishes, reaches a limit or fails.
+    """
     console = console or Console(session.config.quiet)
     budget = session.budget
-    server, _ = build_server(session)
+    server, tools = build_server(session)
     options = build_options(session, server)
     outcome: dict[str, Any] = {
         "stop_reason": None,
@@ -176,6 +242,8 @@ async def run_session(
         "failed": False,
     }
     interrupted = False
+    # Shared with the task that watches for a stop request.
+    state: dict[str, Any] = {"client": None, "stop": None}
 
     session.log.append(
         "session",
@@ -192,42 +260,96 @@ async def run_session(
         # What the researcher was given to read besides its own log.
         recall=bool(session.config.recall and session.memory is not None),
         references=bool(session.config.references),
+        # A round of a search that keeps going (agent/keepgoing.py).
+        keep_going=bool(session.config.keep_going),
     )
-    try:
+
+    async def converse() -> None:
+        nonlocal interrupted
         async with ClaudeSDKClient(options=options, transport=transport) as client:
-            await client.query(kickoff_prompt(session))
-            async for message in client.receive_response():
-                console.show(message, session)
-                if isinstance(message, StreamEvent):
-                    budget.record_stream_event(message.event)
-                elif isinstance(message, AssistantMessage):
-                    budget.record_usage(message.message_id, message.model, message.usage)
-                elif isinstance(message, ResultMessage):
-                    budget.record_reported_cost(message.total_cost_usd)
-                    reason = STOP_REASONS.get(message.subtype, message.subtype)
-                    if interrupted:
-                        reason = "the dollar budget was reached"
-                    elif message.is_error and message.subtype == "success":
-                        reason = (
-                            f"an API error ended the session (status {message.api_error_status})"
-                        )
-                        outcome["failed"] = True
-                    elif message.subtype not in (
-                        "success",
-                        "error_max_turns",
-                        "error_max_budget_usd",
-                    ):
-                        outcome["failed"] = True
-                    outcome["stop_reason"] = reason
-                    if message.subtype == "success" and not message.is_error:
-                        outcome["final_text"] = message.result
-                    continue
-                if budget.dollars_exhausted and not interrupted:
-                    # Our own count says the money is gone: stop now rather
-                    # than wait for Claude Code's cap to notice.
-                    interrupted = True
-                    console.say("\n[harness] dollar budget reached, stopping the agent")
-                    await client.interrupt()
+            state["client"] = client
+            try:
+                await client.query(kickoff_prompt(session))
+                async for message in client.receive_response():
+                    console.show(message, session)
+                    if isinstance(message, StreamEvent):
+                        budget.record_stream_event(message.event)
+                    elif isinstance(message, RateLimitEvent):
+                        # A usage limit of a Claude subscription: kept, so that
+                        # a search that keeps going knows how long to wait.
+                        info = message.rate_limit_info
+                        outcome["rate_limit"] = {
+                            "status": info.status,
+                            "resets_at": info.resets_at,
+                            "type": info.rate_limit_type,
+                        }
+                    elif isinstance(message, AssistantMessage):
+                        budget.record_usage(message.message_id, message.model, message.usage)
+                        if message.error:
+                            outcome["api_error"] = str(message.error)
+                    elif isinstance(message, ResultMessage):
+                        budget.record_reported_cost(message.total_cost_usd)
+                        outcome["api_error_status"] = message.api_error_status
+                        reason = STOP_REASONS.get(message.subtype, message.subtype)
+                        if state["stop"]:
+                            reason = state["stop"]
+                        elif interrupted:
+                            reason = "the dollar budget was reached"
+                        elif message.is_error and message.subtype == "success":
+                            reason = (
+                                "an API error ended the session "
+                                f"(status {message.api_error_status})"
+                            )
+                            outcome["failed"] = True
+                            outcome["error_text"] = _short(message.result or "", 300)
+                        elif message.subtype not in (
+                            "success",
+                            "error_max_turns",
+                            "error_max_budget_usd",
+                        ):
+                            outcome["failed"] = True
+                        outcome["stop_reason"] = reason
+                        if message.subtype == "success" and not message.is_error:
+                            outcome["final_text"] = message.result
+                        continue
+                    if budget.dollars_exhausted and not interrupted and not state["stop"]:
+                        # Our own count says the money is gone: stop now rather
+                        # than wait for Claude Code's cap to notice.
+                        interrupted = True
+                        console.say("\n[harness] dollar budget reached, stopping the agent")
+                        await client.interrupt()
+            finally:
+                state["client"] = None
+
+    try:
+        if stop is None:
+            await converse()
+        else:
+            crash: list[BaseException] = []
+
+            async def conversation() -> None:
+                # Errors are carried out by hand: raised inside a task group
+                # they would arrive wrapped, and miss the handlers below.
+                try:
+                    await converse()
+                except Exception as exc:
+                    crash.append(exc)
+                finally:
+                    watch.cancel_scope.cancel()
+
+            async with anyio.create_task_group() as watch:
+                watch.start_soon(
+                    _stop_when_asked,
+                    stop,
+                    session,
+                    tools,
+                    state,
+                    console,
+                    watch.cancel_scope.cancel,
+                )
+                await conversation()
+            if crash:
+                raise crash[0]
     except ClaudeSDKError as exc:
         # The CLI exits non-zero after an error result (budget, turn limit,
         # API failure). What it reported is already in the outcome.
@@ -236,6 +358,22 @@ async def run_session(
             outcome["stop_reason"] = f"the session failed: {_short(exc, 300)}"
             outcome["failed"] = True
     finally:
+        if stop is not None:
+            # A training run can outlive the conversation that asked for it
+            # (Ctrl+C also ends the agent's process). The round is over when
+            # the run is: recorded, or ended by a second Ctrl+C.
+            while tools.busy():
+                if stop.hard:
+                    stop_training()
+                time.sleep(STOP_POLL_S)
+        if state["stop"] or (stop is not None and stop.requested):
+            # However the agent's process took it, a stop is not a failure.
+            outcome["stop_reason"] = state["stop"] or stop.reason or STOPPED
+            outcome["failed"] = False
+            outcome["stopped"] = True
+        elif outcome["stop_reason"] is None and stop is not None:
+            outcome["stop_reason"] = "the session ended without a result"
+            outcome["failed"] = True
         session.log.append(
             "session",
             event="end",
@@ -341,9 +479,8 @@ def _file_in_library(session: Session, console: Console) -> None:
         )
 
 
-def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
-    """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking."""
-    console = Console(config.quiet)
+def open_session(config: AgentConfig, console: Console) -> Session:
+    """Create the session, load its prices and say what it will work on."""
     session = Session.create(config)
     session.prices()  # fail here, with a clear message, if there is no price cache
     console.say(f"[harness] data: {session.backend.name}")
@@ -364,19 +501,52 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     _attach_library(session, console)
     for written in prepare_sandbox(session):
         console.say(f"[harness] written for the researcher: {written}")
+    return session
+
+
+def train_baseline(session: Session, console: Console) -> None:
+    """Train the 12-1 momentum baseline, unless the session goes without one."""
+    if not session.config.baseline:
+        return
+    console.say("[harness] training the 12-1 momentum baseline (not counted in the budget)")
+    record = ensure_baseline(session)
+    if record is not None and record.evaluated:
+        console.say(
+            f"[harness] baseline {record.run_id} on dev: sharpe "
+            f"{record.metric('sharpe')}, ic {record.metric('ic')}"
+        )
+    else:
+        console.say("[harness] the baseline could not be trained; see the report")
+
+
+def score_and_audit(session: Session, outcome: dict[str, Any], console: Console) -> None:
+    """The one look at validation: score the shortlist, then have it audited."""
+    _score_shortlist(session, outcome, console)
+    if session.config.audit:
+        _audit_shortlist(session, outcome, console)
+    else:
+        console.say("[harness] the audit is off (--no-audit)")
+
+
+def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
+    """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking.
+
+    With ``config.keep_going`` the agent loop is run again and again until
+    the search is stopped, and validation is scored once, at that point (see
+    ``agent.keepgoing``).
+    """
+    if config.keep_going:
+        from .keepgoing import run_keep_going
+
+        return run_keep_going(config, transport)
+    console = Console(config.quiet)
+    session = open_session(config, console)
+    # The record of a search that kept going is written for its rounds only.
+    clear_history(config)
 
     outcome: dict[str, Any] = {}
     try:
-        if config.baseline:
-            console.say("[harness] training the 12-1 momentum baseline (not counted in the budget)")
-            record = ensure_baseline(session)
-            if record is not None and record.evaluated:
-                console.say(
-                    f"[harness] baseline {record.run_id} on dev: sharpe "
-                    f"{record.metric('sharpe')}, ic {record.metric('ic')}"
-                )
-            else:
-                console.say("[harness] the baseline could not be trained; see the report")
+        train_baseline(session, console)
         outcome = anyio.run(run_session, session, transport, console)
     except KeyboardInterrupt:
         outcome = {"stop_reason": "interrupted from the keyboard", "interrupted": True}
@@ -384,11 +554,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     finally:
         try:
             if outcome and not (outcome.get("failed") or outcome.get("interrupted")):
-                _score_shortlist(session, outcome, console)
-                if config.audit:
-                    _audit_shortlist(session, outcome, console)
-                else:
-                    console.say("[harness] the audit is off (--no-audit)")
+                score_and_audit(session, outcome, console)
             else:
                 # A look at validation is spent only when a session ran to its
                 # end: not after a failure, and not after Ctrl-C, where the
@@ -623,6 +789,10 @@ FLAG_FIELDS = {
     "memory_dir": "memory_dir",
     "recall": "recall",
     "references": "references",
+    "keep_going": "keep_going",
+    "total_budget": "total_budget_usd",
+    "total_runs": "total_runs",
+    "max_hours": "max_hours",
 }
 
 _DEFAULTS = {f.name: f.default for f in dataclasses.fields(AgentConfig)}
@@ -787,6 +957,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "exit. WORKDIR is the workspace of the session that made it, RUN its id there (for "
         "example r014). The researcher is not run. Use a new --workdir for the result.",
     )
+    parser.add_argument(
+        "--keep-going",
+        action=argparse.BooleanOptionalAction,
+        help="Keep researching until stopped: when a session's budget is used, start the next "
+        "one (a round), with a fresh context and the same limits (--max-runs, --budget and "
+        "--max-turns are then per round). Only dev is used while it runs; the shortlist is "
+        "scored on validation once, when the search ends. Stop it with Ctrl+C, or with --stop "
+        "or --pause from another window. Run the same command again to carry on after a pause "
+        "(default: no).",
+    )
+    parser.add_argument(
+        "--total-budget",
+        type=float,
+        help="With --keep-going: cap on model spend over the whole search, every round and "
+        "every restart in this workspace, in US dollars at API prices. The search finishes "
+        "when it is reached (default: 0, no cap).",
+    )
+    parser.add_argument(
+        "--total-runs",
+        type=int,
+        help="With --keep-going: cap on training runs over the whole search. The search "
+        "finishes when it is reached (default: 0, no cap).",
+    )
+    parser.add_argument(
+        "--max-hours",
+        type=float,
+        help="With --keep-going: finish the search this many hours after the command was "
+        "started (default: 0, no limit).",
+    )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Ask the search running in this workspace (--keep-going, in another window) to "
+        "stop and finish: after the training run in progress, its shortlist is scored on "
+        "validation and the final report is written. Give the same --workdir.",
+    )
+    parser.add_argument(
+        "--pause",
+        action="store_true",
+        help="Ask the search running in this workspace to stop without finishing: nothing is "
+        "scored on validation, and the same command carries on later.",
+    )
+    parser.add_argument(
+        "--finish",
+        action="store_true",
+        help="Finish a paused search without running the agent: score its shortlist on "
+        "validation, have it audited (unless the audit is off) and write the final report. "
+        "The same as --score-shortlist --audit-shortlist.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Print nothing but errors.")
     args = parser.parse_args(argv)
 
@@ -796,16 +1015,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except SettingsError as exc:
         parser.error(str(exc))
 
+    if args.stop and args.pause:
+        parser.error("--stop and --pause contradict each other: finish the search, or pause it")
+    args.signal = args.stop or args.pause
+    if args.finish:
+        # Scoring always; the audit unless it was switched off (config_from).
+        args.score_shortlist = True
     offline = args.report_only or args.score_shortlist or args.audit_shortlist
+    if args.signal and (offline or args.rerun or args.keep_going):
+        parser.error(
+            "--stop and --pause only send a request to a search that is running: give them "
+            "with --workdir (or the settings file) and nothing else"
+        )
     if args.rerun and offline:
         parser.error(
             "--rerun trains and scores by itself; it does not go with --report-only, "
-            "--score-shortlist or --audit-shortlist"
+            "--score-shortlist, --audit-shortlist or --finish"
         )
-    if not args.goal and not args.file_settings.get("goal") and not offline and not args.rerun:
+    if args.keep_going and (offline or args.rerun):
         parser.error(
-            "--goal is required (unless --report-only, --score-shortlist, --audit-shortlist or "
-            "--rerun). It can also be set as goal in the settings file."
+            "--keep-going runs the researcher; it does not go with --report-only, "
+            "--score-shortlist, --audit-shortlist, --finish or --rerun"
+        )
+    needs_goal = not (offline or args.rerun or args.signal)
+    if not args.goal and not args.file_settings.get("goal") and needs_goal:
+        parser.error(
+            "--goal is required (unless --report-only, --score-shortlist, --audit-shortlist, "
+            "--finish, --rerun, --stop or --pause). It can also be set as goal in the settings "
+            "file."
         )
     if args.audit is False and args.audit_shortlist:
         parser.error("--no-audit and --audit-shortlist contradict each other")
@@ -829,7 +1066,14 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
     values.setdefault("memory_dir", config_module.DEFAULT_MEMORY_DIR)
     if args.audit_shortlist:
         values["audit"] = True  # asked for by name, whatever the file says
-    return AgentConfig(**values, demo=args.demo, quiet=args.quiet)
+    offline = args.report_only or args.score_shortlist or args.audit_shortlist
+    if offline or args.rerun or args.signal:
+        # These never run the researcher, whatever the settings file switches on.
+        values["keep_going"] = False
+    config = AgentConfig(**values, demo=args.demo, quiet=args.quiet)
+    if args.finish and config.audit:
+        args.audit_shortlist = True
+    return config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -837,6 +1081,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = config_from(args)
         console = Console(config.quiet)
+        if args.signal:
+            print(request_stop(config, finish=args.stop))
+            return 0
         if args.settings_file:
             console.say(f"[harness] settings: {args.settings_file.resolve()}")
         # The key goes into this process's environment only. Strategy code runs
@@ -867,6 +1114,12 @@ def main(argv: list[str] | None = None) -> int:
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."
                 )
+            if args.score_shortlist and search_is_running(config):
+                raise ValueError(
+                    f"a search is running in {config.workdir}. `python -m agent.run --stop` "
+                    "(with the same --workdir) has it stop and finish; scoring its shortlist "
+                    "from here while it works would be a look at validation in mid-search."
+                )
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"
             }
@@ -874,6 +1127,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if args.score_shortlist:
                     _score_shortlist(session, outcome, console)
+                    # A search that was paused is finished by this look.
+                    mark_finished(session, "finished from the command line, without the agent")
                 if args.audit_shortlist:
                     _audit_shortlist(session, outcome, console)
             finally:

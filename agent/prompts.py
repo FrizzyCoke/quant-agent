@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .config import MAX_HORIZON, MODEL_CHOICES, RECALL_FOLDER, REFERENCES_FOLDER
+from .keepgoing import HISTORY_FOLDER, MAX_DRY_ROUNDS, kickoff_note
 from .recall import digest
 from .research_log import summarize
 from .session import Session
@@ -104,6 +105,40 @@ that was published in 2011 or later, the dev periods after its year of publicati
 fair test.
 """
 
+# Added when the session is a round of a search that keeps going (--keep-going).
+KEEP_GOING_RULES = f"""
+# A search that keeps going
+
+This session is one round of a longer search. The person running it asked for the research to \
+go on until they stop it. When this round's budget is used, the harness starts the next round \
+with a fresh researcher: the same instructions, and none of what you remember now.
+- What carries over is the research log (every run, every score, your notes), the files in your \
+sandbox, and the folder {HISTORY_FOLDER}/, which the harness writes anew before each round: \
+{HISTORY_FOLDER}/tried.md is a one-page summary of the search (what was done with each strategy \
+file, the best configurations, the latest ones), {HISTORY_FOLDER}/every_run.md lists every \
+configuration of every round with its dev result, and {HISTORY_FOLDER}/notes.md has every note. \
+Read tried.md before you choose an idea. The other two grow with the search: search them with \
+Grep for a feature, a model or a mechanism to see whether it was already tried, instead of \
+reading them whole. Do not bring back a refuted idea with a small change.
+- The budget you are shown is this round's. Use it on this round's ideas; there is nothing to \
+save it for.
+- Before the round's budget runs out, write a handover note with write_research_log: what this \
+round established, which directions are exhausted, and the two or three untested ideas you \
+would try next, each with its mechanism. The next round starts from that note, so write it for \
+a reader who knows nothing of this session.
+- A long search is where overfitting to dev happens. Every configuration scored on dev is a try \
+that counts for good, in every round, and the lead that luck alone produces grows with the \
+count (evaluate states it). So the further the search has gone, the less a small gain means: a \
+variation of the leading configuration that adds a little is almost certainly noise. Spend runs \
+on mechanisms that have not been tested, and judge a result by its paired t and by how many \
+periods it is ahead in, not by its place in the ranking.
+- Validation is scored once, when the person ends the search. Nothing you do brings that \
+forward, and you will not see it.
+- If you conclude that nothing worth a run is left, say so in the handover note and stop \
+without training. After {MAX_DRY_ROUNDS} rounds in a row that train nothing, the harness ends \
+the search. That is a good ending. More tries for their own sake are not.
+"""
+
 
 def fundamentals_rules_for(session: Session) -> str:
     """The part of the contract on company financials, or "" for a session without them."""
@@ -135,6 +170,7 @@ def system_prompt(session: Session) -> str:
     fundamentals_rules = fundamentals_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
+    keep_going_rules = KEEP_GOING_RULES if cfg.keep_going else ""
     dev_periods = session.dev_periods()
     period_lines = "\n".join(
         f"  - {period.start} to {period.end}: scored by a model fitted on "
@@ -292,7 +328,7 @@ never trained does not use budget.
 move to a different idea.
 - You have {cfg.max_runs} training runs and ${cfg.budget_usd:.2f} of model spend. Each tool \
 result shows what is left. Spend runs on distinct ideas.
-
+{keep_going_rules}
 # Finishing
 
 When the budget is used, or you conclude that more search would not help, write a closing note \
@@ -307,10 +343,12 @@ def kickoff_prompt(session: Session) -> str:
     earlier = ""
     if cfg.recall and session.memory is not None:
         earlier = f"Earlier research, from the library (dev results only):\n{digest(session)}\n\n"
+    search = f"{kickoff_note(session)}\n\n" if cfg.keep_going else ""
     return (
         f"Research goal: {cfg.goal}\n\n"
         f"Budget for this session: {cfg.max_runs} training runs and ${cfg.budget_usd:.2f}.\n\n"
         f"Research log so far:\n{history}\n\n"
+        f"{search}"
         f"{earlier}"
         "Start by calling load_data and reading the baseline strategy file, then begin the "
         "research loop."
