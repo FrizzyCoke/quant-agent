@@ -121,7 +121,8 @@ weeks: use it together with days_since_earnings, and do not treat a reaction of 
 ago like one of yesterday.
 - Insider amounts in dollars are skewed and grow with the size of the company. Use the number \
 of people, or divide the dollars by the dollars traded (dollar_volume when the panel has that \
-column, else close * volume averaged over some months) or by marketcap when the panel has it, and rank or winsorise across the day's tickers. \
+column, else close * volume averaged over some months) or by marketcap when the panel has it, \
+and rank or winsorise across the day's tickers. \
 Sales are common and mostly routine, because pay comes in shares. Purchases are rare.
 - sector and industry are for comparing a company with its peers: demean, rank or z-score a \
 feature within the group of the day, for example \
