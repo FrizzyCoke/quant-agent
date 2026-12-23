@@ -164,10 +164,10 @@ way, several models averaged inside one, one net trained from several seeds.
 given days: for each row the number of its day, counted from 0 at the start of the block, so the \
 rows of one day share a number and later days have larger ones. A loss that works within the day \
 (correlation or ranking across the day's stocks) needs that, and so does holding out days.
-  - predict(X), or predict(X, days), returns one score per row. It must score a row from that \
-row alone, or from the rows of the same day. Anything taken over the whole block (a mean, a \
-spread, a rank over all rows) uses later days: the harness replays the scoring on shortened \
-history and rejects the run.
+  - predict(X) returns one score per row. The harness calls it once for each day, in date \
+order, with the rows of that day only, so whatever it works out across its rows is across the \
+stocks of one day. What the scores need from more than a day (a scale, a mean) has to be measured \
+in fit and kept.
   - To stop early or to tune itself, a model holds out the LAST days of its window, with a gap \
 at least as long as the label horizon before them. Never random rows (early_stopping=True in \
 sklearn does that): neighbouring rows share days and overlapping labels, so a random holdout \
@@ -271,7 +271,8 @@ so is anything measured relative to each row.
         ", torch" if installed("torch") else ""
     } and a few standard modules (math, random, copy, statistics, itertools, functools, \
 collections, dataclasses, typing, warnings). No file, network or system access; no open, eval, \
-exec, getattr.
+exec, getattr. A name that begins with an underscore can be used on self only (self._net), not \
+on a library or another object.
 - Keep it deterministic and reasonably fast (there is a {cfg.train_timeout_s}-second limit per \
 run, and a run fits the model {len(dev_periods)} time(s) for dev, on a longer window each time).
 
@@ -337,7 +338,8 @@ refute an idea either.
 Different models make different mistakes, and an average of several can be better than each of \
 them. That only holds when the members differ: runs that work for different reasons (other \
 features, another kind of model, another horizon) add more than variations of one model. \
-evaluate tells you how alike two runs' scores are.
+evaluate gives each run's daily rank correlation with the baseline and with the best run \
+so far, which is the nearest thing you have to how alike two of them are.
 
 blend takes a pool of {MIN_MEMBERS} to {MAX_MEMBERS} runs you have trained and gives back a new \
 run, scored on dev like any other. The recipe is yours: the members; whether all are kept or \

@@ -249,14 +249,16 @@ pattern) and treat them differently.
 {fundamentals_checks}\
 - Look-ahead that sits between the cut dates, or in a branch the replays did not exercise.
 - A model the researcher wrote itself (model custom: build_model in the strategy file, with fit \
-and predict of its own, perhaps a neural net). The harness hands it the rows in date order, the \
-labels of its fit window, and on request days, the number of each row's day counted from the \
-start of the block. Sound uses of days: grouping the rows of one day (a loss within the day), \
-holding out the last days to stop early. Unsound: days as an input to the model, or behaviour \
-that switches at some count of days, which places the model in history; a holdout of random rows \
-(neighbouring days share overlapping labels, so it measures nothing and the model overfits); \
-predict taking a mean, spread or rank over all the rows it is given and not within the day; \
-choices of size, epochs or seeds with no natural value.
+and predict of its own, perhaps a neural net). fit is handed the rows of its fit window in date \
+order, their labels, and on request days, the number of each row's day counted from the start of \
+that window. predict is called by the harness once per day, in date order, with the rows of that \
+day only, so it cannot reach a later day and you need not check that. Sound uses of days: \
+grouping the rows of one day (a loss within the day), holding out the last days to stop early. \
+Unsound: days as an input to the model; behaviour that switches on the length of the fit window \
+or on how many times predict has been called, which places the model in history (each period's \
+fit window is longer than the one before); a holdout of random rows (neighbouring days share \
+overlapping labels, so it measures nothing and the model overfits); choices of size, epochs or \
+seeds with no natural value.
 - Code that reads its own docstrings or text (__doc__ and the like). Those were removed from what \
 you see, so anything kept in them is hidden from you.
 - Operations that mix tickers by accident: shift, rolling, pct_change, diff, ewm, cumsum or ffill \

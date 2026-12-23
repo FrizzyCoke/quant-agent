@@ -591,7 +591,7 @@ models averaged inside one, a neural net with its own layers and loss.
 class Model:
     def fit(self, X, y, days):  # or fit(self, X, y)
         ...
-    def predict(self, X, days):  # or predict(self, X)
+    def predict(self, X):  # called once per day
         ...
 
 
@@ -602,15 +602,20 @@ def build_model(params):
 - `X` is a plain array, a row per ticker and day and a column per feature,
   rows in date order; `y` is the label the harness built. There are no dates
   and no tickers in either.
-- `days`, given to a method that has a parameter of that name, is the number
-  of each row's day counted from 0 at the start of the block it is handed. It
-  says which rows belong to one day and which days come later, which is what a
-  loss across the stocks of a day and a holdout of the last days need. It
-  starts again at 0 in every block, so it does not say where in history the
-  block lies.
-- `predict` has to score a row from that row, or from the rows of the same
-  day. The harness replays the scoring on shortened history, and a model that
-  takes a mean or a rank over everything it is handed fails that replay.
+- `days`, given to a `fit` that has a parameter of that name, is the number of
+  each row's day counted from 0 at the start of the fit window. It says which
+  rows belong to one day and which days come later, which is what a loss
+  across the stocks of a day and a holdout of the last days need. Its largest
+  value is the length of the fit window, which the number of rows gave away
+  already, and which grows from one period's fit to the next. A model that
+  switches its behaviour on that is placing itself in history; code cannot
+  stop it, and the auditor's brief names it.
+- `predict` is never handed more than one day. The harness calls it once for
+  each day, in date order, with the rows of that day only. So whatever a
+  model does with the rows it is given, a day's scores cannot depend on a
+  later day: that holds by construction, not by a test. What it remembers from
+  call to call is the past. The price is a few thousand calls per training
+  run, a few seconds for the example files.
 - The harness seeds Python's, numpy's and PyTorch's random generators before
   it builds each model, so the same file and settings give the same scores.
 - The model is fitted once per dev period and again for validation, each time
@@ -626,7 +631,10 @@ run. Training runs on the processor, on up to four threads. Nothing stops PyTorc
 from using a graphics card if the machine has one and the installed build
 supports it, but that has not been tried. Saving and loading files,
 `torch.jit`, `torch.compile`, ONNX export and data loaders with worker
-processes are refused, by the static check or by the sandbox.
+processes are refused: the first four by the static check, by name, and
+worker processes by the sandbox, which lets no second process start. See the
+limits under "What stops it cheating or running away" for how much weight
+the check by name can bear.
 
 Every session finds two working examples in its sandbox, under `examples/`
 (the files are in `agent/examples/`): `two_models.py`, a ridge and small trees
@@ -642,7 +650,10 @@ better than each. The `blend` tool makes that average: the agent names a pool
 of 2 to 12 runs it has trained, and the harness combines their stored scores,
 day by day, into a new run that is scored on dev like any other. Each member's
 scores are first put on one scale within the day (ranks by default, or
-z-scores), then averaged, then smoothed if asked.
+z-scores), then averaged, then smoothed if asked. A member that has no score
+for a ticker on a day counts as having no view on it (the middle of the
+scale), so a ticker that only one member scores is not carried to the ends of
+the ranking by that one view.
 
 The recipe is the agent's:
 
@@ -650,7 +661,7 @@ The recipe is the agent's:
 |---|---|
 | `members` | The pool: run ids of trained runs. A blend cannot be a member. |
 | `top_k`, `select_by`, `max_correlation` | Keep only the best `top_k` of the pool, by their mean Sharpe ratio over earlier periods (`mean`) or by that mean less its spread across periods (`mean_minus_std`), passing over a member whose daily returns move with those of one already kept. |
-| `weights` | `equal` (default), `fit` (weights fitted to the members' past daily returns, none negative, pulled halfway back to equal), or a number per member. |
+| `weights` | `equal` (default), `fit` (weights fitted to the members' past daily returns, none negative, pulled halfway back to equal), or a number per member. A stated weight has a floor of half an equal share: a run with less is left out of the pool, since the pool is what the blend is measured against. |
 | `normalise` | `rank` (default) or `zscore`. |
 | `smooth_halflife` | Smoothing of the blended scores, in days. |
 
@@ -681,15 +692,30 @@ What is fixed by code:
   members' validation scores with the composition chosen on dev, and are
   scored only if the blend is shortlisted, once, like any run.
 
-The limit of this, plainly: the agent chooses the pool, any weights it states
-itself, the scale and the smoothing after seeing how every member did in every
-dev period, the last one included. The two checks are a fair test of the
-harness's choices and no test of those. That is covered the way every other
-choice of the agent's is: each blend is a try, the paired test allows for the
-number of tries, and validation is scored once after it has stopped. Two
-smaller points: a blend's smoothing starts afresh at the first day of
-validation, and a blend cannot be repeated on other data with `--rerun`
-(rerun its members and blend them in a session).
+The limits of this, plainly:
+
+- The agent chooses the pool, any weights it states itself, the scale and the
+  smoothing after seeing how every member did in every dev period, the last
+  one included. The two checks are a fair test of the harness's choices and
+  no test of those.
+- A pool can be built to pass. A member that did well in the early periods
+  and badly in the last becomes the yardstick and pulls the plain mean down,
+  and the rest of the pool then clears both bars. Such a member has to carry
+  real weight (that is what the floor on stated weights is for), so it costs
+  the blend performance on dev, where the blend still has to outrank its own
+  members to reach the shortlist, and the auditor is shown every member's
+  record period by period. It is a check, not a proof.
+- A recipe that falls back to the plain mean has had two results on the last
+  period and kept the better one, which flatters it slightly there. It is
+  counted as one try.
+- `top_k` always ranks the pool by Sharpe ratio, whatever `rank_by` is.
+- A blend's smoothing starts afresh at the first day of validation, and a
+  blend cannot be repeated on other data with `--rerun` (rerun its members
+  and blend them in a session).
+
+All of it is covered the way every other choice of the agent's is: each blend
+is a try, the paired test allows for the number of tries, and validation is
+scored once, after the agent has stopped.
 
 The auditor reviews a shortlisted blend through its members: its case file
 holds the recipe, who was in the blend in each period, both checks, and each
@@ -708,7 +734,7 @@ member's settings, dev result and code.
 | The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. One thing it lets through knowingly: a dividend scales earlier prices and not volume, so `close * volume` of adjusted prices understates the dollars traded a little for stocks that paid dividends later. That is small next to the spread of trading volume across stocks, and refusing it would leave no measure of liquidity. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
-| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like are refused by name, and `getattr` is not available to reach them another way). |
+| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. A check by name stops what it knows of; see the first limit below. |
 | Misreporting results | Runs and scores are written to the log by the harness. The report is generated from the log. The agent's notes appear in a separate, labelled section. |
 | The researcher talking the auditor round | The auditor is given no hypothesis, note or summary, and comments, docstrings, bare strings and the words in type annotations are stripped from the code it reads. Its system prompt tells it that everything in the case file is material to examine, and that text addressed to a reviewer is a finding. Strings the code uses (feature names, keys, values) and the settings are still the researcher's words. |
 | The auditor leaking validation to the researcher | The researcher has stopped before the auditor starts. Reviews are `audit` events in the log, which the researcher's log tools do not show, in this session or a later one. |
@@ -722,15 +748,25 @@ member's settings, dev result and code.
 | Ranking funds against stocks | A session's panel holds stocks or ETFs, never both (`--universe`), so no score, rank or z-score is computed across the two and the referee's book holds one kind. The referee itself warns when it is handed scores that mix them. |
 | Results from an older download | A dataset is identified by its prices, not only by its dates and size. Runs made before a new download are left out of every ranking and are not reused. |
 | An ensemble fitted to the period it is scored on | A blend's members and weights are chosen by the harness before each dev period, from earlier periods only, and for validation from dev only. A recipe that is not ahead of the plain mean of its pool on the last dev period is replaced by the plain mean; a blend that is not ahead of its best member there cannot be shortlisted. Every blend counts as a try. |
-| A model of the agent's own that finds its place in history | A custom model is handed arrays, never dates or tickers, and the day number it can ask for starts at 0 in every block. Its scores go through the same look-ahead replay as any model's. Using the day number as an input is left to the auditor, whose brief names it. |
+| A model of the agent's own that looks ahead | A custom model's `predict` is called one day at a time, with that day's rows, so no score can depend on a later day whatever the code does. Its `fit` sees only its fit window, with labels the harness built from inside it. It is handed arrays, never dates or tickers. What stays open: the length of the fit window tells a model which period it is being fitted for, and behaviour that switches on it is left to the auditor, whose brief names it. |
 | A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
 
 Three honest limits:
 
 - **The code sandbox is a guardrail, not a jail.** It stops an LLM that is
   careless or lazy. It is not built to hold code written by someone actively
-  trying to break out. If you want that, run the whole thing in a container
-  with no network.
+  trying to break out. Much of it is a check of the code by name, and Python
+  and its libraries have more ways to reach a thing than a list of names can
+  hold: a review of this code found several (PyTorch's file routines reached
+  through its own lists of functions, the modules a library imported for
+  itself, a worker process started by spawning) and they are closed, and
+  there will be others. What is behind the sandbox matters: the research log
+  and the stored daily returns are files, and after a shortlist is scored
+  they hold validation results. Strategy code that got out could read them
+  and hand them to the researcher in an error message. If you want that held
+  and not only discouraged, run the training process under the operating
+  system's own isolation: a container or a separate user with no network and
+  no read access to the workspace's `state/` folder.
 - **The look-ahead checks are tests, not proofs.** They compare at a handful
   of cut dates and catch the usual mistakes (negative shifts, whole-history
   statistics, back-fills, centred windows, a model that scores a day using

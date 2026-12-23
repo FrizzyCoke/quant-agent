@@ -376,6 +376,13 @@ def _dev_result(metrics: dict[str, Any]) -> dict[str, Any] | None:
     return kept or None
 
 
+def _blend_status(record: RunRecord) -> dict[str, bool] | None:
+    info = record.blend
+    if info is None:
+        return None
+    return {"confirmed": info.get("confirmed") is True, "fell_back": bool(info.get("fell_back"))}
+
+
 def _run_entry(
     config: AgentConfig, record: RunRecord, baseline: RunRecord | None
 ) -> dict[str, Any]:
@@ -404,6 +411,8 @@ def _run_entry(
         "error": error,
         "dev": _dev_result(metrics),
         "dev_test": _dev_test(config, record, baseline),
+        # For a blend: how its checks on the last dev period came out. Dev only.
+        "blend": _blend_status(record),
         "code": code,
         # Without the code a run cannot be recognised elsewhere: it counts as itself.
         # That holds for a blend too, which has none and names its members by
@@ -898,6 +907,11 @@ def settings_line(run: dict[str, Any]) -> str:
     if run.get("model") == BLEND_MODEL:
         # A blend has no label of its own; its members are runs of the same workspace.
         text += f" of {run.get('strategy_file')}"
+        status = run.get("blend") or {}
+        if status.get("fell_back"):
+            text += " (replaced by the plain mean of its pool)"
+        if status and not status.get("confirmed"):
+            text += " (not confirmed against its best member)"
     elif run.get("model") != "signal":
         text += f", {run.get('target')}, horizon {run.get('horizon')}"
     if finite(run.get("smooth_halflife")):
