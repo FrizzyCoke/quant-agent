@@ -33,6 +33,7 @@ at the close of ``t+1`` as well.
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Any
 
 import numpy as np
@@ -47,7 +48,7 @@ SIDE_BUDGETS = {"long_short": (0.5, 0.5), "long_only": (1.0, 0.0)}
 # The largest share of the ranking one side may hold.
 MAX_HOLD = {"long_short": 0.5, "long_only": 1.0}
 MAX_REBALANCE_EVERY = 63  # trading days, about a quarter
-MAX_BAND = 2.0
+MAX_BAND = 1.0  # one whole average position
 # ``risk="inverse_vol"``: a stock's volatility is the standard deviation of
 # its daily returns over this many trading days, up to the day of the score.
 VOL_WINDOW = 63
@@ -83,7 +84,7 @@ RULE_HELP = {
 
 
 def _number(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a number, got {value!r}")
     value = float(value)
     if not math.isfinite(value):
@@ -137,10 +138,12 @@ def check_rules(rules: Any) -> dict[str, Any]:
                 "max_weight must be above 0 and at most 1 (a share of the capital), "
                 f"got {max_weight:g}"
             )
+        if max_weight >= max(SIDE_BUDGETS[side]):
+            max_weight = None  # as much as a whole side: no cap at all
     every = given.get("rebalance_every", 1)
-    if isinstance(every, float) and every.is_integer():
+    if isinstance(every, numbers.Real) and not isinstance(every, bool) and every == int(every):
         every = int(every)  # 5.0, as JSON sometimes writes a whole number
-    if isinstance(every, bool) or not isinstance(every, int):
+    else:
         raise ValueError("rebalance_every must be a whole number of trading days")
     if not 1 <= every <= MAX_REBALANCE_EVERY:
         raise ValueError(f"rebalance_every must be between 1 and {MAX_REBALANCE_EVERY}")
@@ -239,6 +242,21 @@ def _fit_budget(raw: np.ndarray, budget: float, cap: float | None) -> np.ndarray
     return weights
 
 
+def _best(good: np.ndarray, among: np.ndarray, count: int) -> np.ndarray:
+    """The ``count`` best of ``among`` by ``good``, and every name level with the last of them.
+
+    Names with the same score are taken together: which of two equal names
+    comes first in the table must not decide which one is held.
+    """
+    chosen = np.zeros(len(good), dtype=bool)
+    available = int(among.sum())
+    if count <= 0 or available == 0:
+        return chosen
+    order = np.argsort(-np.where(among, good, -np.inf), kind="stable")
+    edge = good[order[min(count, available) - 1]]
+    return among & (good >= edge)
+
+
 def _one_side(
     good: np.ndarray,
     held: np.ndarray,
@@ -255,6 +273,12 @@ def _one_side(
     ``held`` marks the tickers already held on this side. ``value`` and
     ``floor`` are for ``weighting="score"``: the clipped scores, oriented
     like ``good``, and their level at the edge of ``keep``.
+
+    Which names: the side has ``hold`` times the number of scored names as
+    its places, at least one. The names that would fill them on their own,
+    with every name level with the last of them, are the wanted ones. A name
+    that is held stays while it is inside the wider ``keep`` share, and the
+    places left go to the best of the wanted names that are not held yet.
     """
     out = np.zeros(len(good))
     scored = ~np.isnan(good)
@@ -262,28 +286,29 @@ def _one_side(
     if budget <= 0 or n_scored == 0:
         return out
     hold, keep = rules["hold"], rules["keep"]
-    n_slots = max(1, round(hold * n_scored))
-    # A name that is held stays while it is inside the wider share...
-    stay = held & scored & (good > 1.0 - keep)
-    if stay.sum() > n_slots:
+    # In a long-short book a name can only be on the side of the middle it is on.
+    eligible = scored & (good > 1.0 - MAX_HOLD[rules["side"]])
+    # hold * n, rounded to the nearer whole number (a half goes down), at least one.
+    n_slots = max(1, math.ceil(hold * n_scored - 0.5 - 1e-9))
+    wanted = _best(good, eligible, n_slots)
+    places = int(wanted.sum())  # more than n_slots only when equal scores share the edge
+    stay = held & eligible & (good > 1.0 - keep)
+    if stay.sum() > places:
         order = np.argsort(-np.where(stay, good, -np.inf), kind="stable")
         stay = np.zeros(len(good), dtype=bool)
-        stay[order[:n_slots]] = True
-    # ...and the places that are free go to the best of the others.
-    members = stay.copy()
-    free = n_slots - int(stay.sum())
-    if free > 0:
-        wanted = scored & ~stay & (good > 1.0 - hold)
-        order = np.argsort(-np.where(wanted, good, -np.inf), kind="stable")
-        chosen = order[: min(free, int(wanted.sum()))]
-        members[chosen] = True
+        stay[order[:places]] = True
+    members = stay | _best(good, wanted & ~stay, places - int(stay.sum()))
     if not members.any():
         return out
 
     if rules["weighting"] == "equal":
         raw = np.ones(len(good))
     elif rules["weighting"] == "rank":
-        raw = good - (1.0 - keep)
+        # Distance from the edge of the wider share. Where equal scores have
+        # brought in names from beyond it, from just below the lowest of them.
+        lowest = float(good[members].min())
+        edge = 1.0 - keep
+        raw = good - (edge if lowest > edge else lowest - 0.5 / n_scored)
     else:
         raw = value - floor
     raw = np.where(members, np.nan_to_num(np.maximum(raw, 0.0)), 0.0)
@@ -315,24 +340,34 @@ def build_book(
     Rules that hold on every day, whatever the settings:
 
     * No score, no position. A ticker without a score that day is sold, also
-      between two looks at the ranking.
-    * No leverage. A side that has grown above its share of the capital is cut
-      back to it, in proportion.
-    * A long-short book is traded only when both sides have names.
+      between two looks at the ranking. What it frees waits in cash until the
+      next look.
+    * No leverage. The absolute weights never sum to more than 1: a book that
+      has grown above that is cut back in proportion.
+    * A long-short book has both sides or nothing, and at a look the two
+      sides are given the same amount.
+    * An empty book does not wait for its turn: the ranking is looked at on
+      the first day that has scores again.
+
+    ``max_weight`` holds at every look at the ranking. Between two looks a
+    position drifts with its price and can stand above it.
 
     The summary has the average number of names on each side, the average
-    invested share (``gross``), the average tilt (``net``: long minus short)
-    and the largest single position on any day.
+    invested share (``gross``) and the lowest on a day with a book
+    (``lowest_gross``), the average tilt (``net``: long minus short), the
+    furthest a long-short book stood from having as much short as long
+    (``largest_tilt``), and the largest single position on any day.
     """
     rules = check_rules(rules)
     long_budget, short_budget = SIDE_BUDGETS[rules["side"]]
-    every, band = rules["rebalance_every"], rules["band"]
+    every, band, cap = rules["rebalance_every"], rules["band"], rules["max_weight"]
+    two_sided = short_budget > 0
     by_score = rules["weighting"] == "score"
     if rules["risk"] == "inverse_vol" and volatility is None:
         raise ValueError('risk="inverse_vol" needs the table of volatilities')
 
     values = scores.to_numpy(dtype="float64")
-    moves = outcome.to_numpy(dtype="float64")
+    moves = np.nan_to_num(outcome.to_numpy(dtype="float64"))
     n_days, n_names = values.shape
     count = (~np.isnan(values)).sum(axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -351,15 +386,20 @@ def build_book(
 
     weights = np.zeros((n_days, n_names))
     book = np.zeros(n_names)
+    last_look: int | None = None
     for day in range(n_days):
         if day:
             growth = 1.0 + float((book * moves[day - 1]).sum())
             book = book * (1.0 + moves[day - 1]) / growth if growth > 0 else np.zeros(n_names)
         scored = ~np.isnan(values[day])
         book = np.where(scored, book, 0.0)  # no score, no position
-        if day % every == 0:
+        if two_sided and not ((book > 0).any() and (book < 0).any()):
+            book = np.zeros(n_names)  # one side alone is a bet on the market
+        look = last_look is None or day - last_look >= every
+        if look or (scored.any() and not book.any()):
+            last_look = day
             vol = None if vols is None else vols[day]
-            long_side = _one_side(
+            target = _one_side(
                 place[day],
                 book > 0,
                 clipped[day] if by_score else None,
@@ -368,43 +408,95 @@ def build_book(
                 long_budget,
                 rules,
             )
-            short_side = _one_side(
-                1.0 - place[day],
-                book < 0,
-                -clipped[day] if by_score else None,
-                -short_floor[day] if by_score else 0.0,
-                vol,
-                short_budget,
-                rules,
-            )
-            if short_budget > 0 and not (long_side.any() and short_side.any()):
-                target = np.zeros(n_names)
-            else:
-                target = long_side - short_side
-            if band > 0 and target.any():
-                typical = np.abs(target).sum() / np.count_nonzero(target)
-                near = (
-                    (target != 0)
-                    & (np.sign(book) == np.sign(target))
-                    & (np.abs(target - book) <= band * typical)
+            if two_sided:
+                short_side = _one_side(
+                    1.0 - place[day],
+                    book < 0,
+                    -clipped[day] if by_score else None,
+                    -short_floor[day] if by_score else 0.0,
+                    vol,
+                    short_budget,
+                    rules,
                 )
-                book = np.where(near, book, target)
+                bought, sold = float(target.sum()), float(short_side.sum())
+                if bought > 0 and sold > 0:
+                    # As much short as long: a cap can stop one side short of its share.
+                    even = min(bought, sold)
+                    target = target * (even / bought) - short_side * (even / sold)
+                else:
+                    target = np.zeros(n_names)
+            if band > 0 and target.any():
+                book = _within_band(book, target, band, cap)
             else:
                 book = target
-        for sign, budget in ((1.0, long_budget), (-1.0, short_budget)):
-            side = sign * book > 0
-            total = float(np.abs(book[side]).sum())
-            if total > budget * (1 + 1e-12):
-                book = np.where(side, book * (budget / total) if budget > 0 else 0.0, book)
+            for sign, budget in ((1.0, long_budget), (-1.0, short_budget)):
+                side = sign * book > 0
+                total = float(np.abs(book[side]).sum())
+                if total > budget * (1 + 1e-12):
+                    book = np.where(side, book * (budget / total) if budget > 0 else 0.0, book)
+        else:
+            invested = float(np.abs(book).sum())
+            if invested > 1.0 + 1e-12:
+                book = book / invested  # no leverage
         weights[day] = book
 
     held_long = (weights > 0).sum(axis=1)
     held_short = (weights < 0).sum(axis=1)
+    gross = np.abs(weights).sum(axis=1)
+    net = weights.sum(axis=1)
     summary = {
-        "long_names": float(held_long.mean()),
-        "short_names": float(held_short.mean()),
-        "gross": float(np.abs(weights).sum(axis=1).mean()),
-        "net": float(weights.sum(axis=1).mean()),
+        "long_names": float(held_long.mean()) if n_days else 0.0,
+        "short_names": float(held_short.mean()) if n_days else 0.0,
+        "gross": float(gross.mean()) if n_days else 0.0,
+        "lowest_gross": float(gross[gross > 0].min()) if (gross > 0).any() else 0.0,
+        "net": float(net.mean()) if n_days else 0.0,
+        "largest_tilt": float(np.abs(net).max()) if two_sided and n_days else 0.0,
         "largest_position": float(np.abs(weights).max()) if weights.size else 0.0,
     }
     return pd.DataFrame(weights, index=scores.index, columns=scores.columns), summary
+
+
+def _within_band(
+    book: np.ndarray, target: np.ndarray, band: float, cap: float | None
+) -> np.ndarray:
+    """The book after a look with a no-trade band: trade only what is far from its target.
+
+    A position is left alone while it is on the right side, within ``band``
+    average positions of its target, and not above the cap. Every other name
+    is traded: bought, sold, or brought back. The names that are traded do
+    not go to their own targets exactly but share what the names left alone
+    leave of their side, so that the side as a whole is as invested as the
+    targets say. Without that, positions left alone below their targets
+    would add up to idle cash, and in a long-short book to a tilt.
+
+    A side on which nothing needs trading is left as it is while its total is
+    within ``band`` average positions of what the targets say, and is put on
+    its targets otherwise (a name sold between two looks leaves cash that no
+    single position is far enough from its target to take up).
+    """
+    typical = np.abs(target).sum() / np.count_nonzero(target)
+    near = (
+        (target != 0)
+        & (np.sign(book) == np.sign(target))
+        & (np.abs(target - book) <= band * typical)
+    )
+    if cap is not None:
+        near &= np.abs(book) <= cap * (1 + 1e-12)
+    new = np.where(near, book, target)
+    for sign in (1.0, -1.0):
+        side = sign * target > 0
+        moved, left = side & ~near, side & near
+        if not left.any():
+            continue
+        wanted = float(np.abs(target[side]).sum())
+        rest = wanted - float(np.abs(book[left]).sum())
+        if not moved.any():
+            if abs(rest) > band * typical:
+                new[left] = target[left]
+            continue
+        if rest > 0:
+            new[moved] = sign * _fit_budget(np.abs(target[moved]), rest, cap)
+        total = float(np.abs(new[side]).sum())
+        if total > wanted * (1 + 1e-12):
+            new[side] *= wanted / total
+    return new

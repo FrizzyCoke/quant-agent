@@ -496,7 +496,8 @@ def score_with_daily_returns(
     if per_stock:
         rate = cost_bps.set_axis(pd.DatetimeIndex(cost_bps.index).as_unit("ns"), axis=0)
         rate = rate.reindex(index=dates, columns=close.columns).astype("float64")
-        unpriced = int(((trades > 0) & rate.isna()).to_numpy().sum())
+        # (Above rounding error: a position that is only held can differ in the last digit.)
+        unpriced = int(((trades > 1e-12) & rate.isna()).to_numpy().sum())
         if unpriced:
             warnings.append(
                 f"{unpriced} trades had no rate in the cost table and paid its highest rate"
