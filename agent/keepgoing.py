@@ -53,7 +53,7 @@ from typing import Any
 
 import anyio
 
-from .config import AgentConfig
+from .config import BLEND_MODEL, AgentConfig
 from .library import flat, fmt, settings_line
 from .paired import lead_test
 from .recall import MARK
@@ -100,6 +100,7 @@ TRIED_FILE = "tried.md"
 EVERY_RUN_FILE = "every_run.md"
 NOTES_FILE = "notes.md"
 PAGE_FILES = 60  # strategy files on the summary page
+BLENDS = "(blends of earlier runs)"  # the line that stands for all blends in "by strategy file"
 PAGE_BEST = 30  # configurations in its table of the best
 PAGE_LATEST = 30  # and in its table of the latest
 
@@ -582,7 +583,9 @@ def by_file(session: Session) -> list[FileSummary]:
     for record in runs.values():
         if record.baseline:
             continue
-        entry = found.setdefault(record.strategy_file, FileSummary(record.strategy_file))
+        # A blend has no file of its own: its "file" names its members.
+        name = BLENDS if record.model == BLEND_MODEL else record.strategy_file
+        entry = found.setdefault(name, FileSummary(name))
         entry.runs += 1
         entry.last_round = max(entry.last_round, rounds.get(record.session, 0))
         if record.run_id in verdicts:

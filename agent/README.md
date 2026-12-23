@@ -28,6 +28,11 @@ The key can also sit in a file named `.env` in the folder you run from, which
 is not in git: `cp .env.example .env` and put the key there. See "Settings
 file and API key" below.
 
+PyTorch is optional: `pip install -e ".[dev,agent,torch]"` (or `pip install
+torch` afterwards) lets the agent write neural nets of its own. Without it the
+agent is told so and builds from scikit-learn and LightGBM. See "Models of the
+agent's own" below.
+
 To try it without downloading anything, add `--demo`. It writes simulated
 prices into a price cache of its own inside the workspace and points the data
 layer at that. The loader and the referee are the real ones, only the prices
@@ -53,7 +58,7 @@ While it runs it prints each tool call and the budget left. At the end you get:
 | `agent_workspace/report.md` | The ranked report. Start here. |
 | `agent_workspace/sandbox/strategies/` | Strategy files the agent wrote. |
 | `agent_workspace/state/research_log.jsonl` | Every run, score, note and blocked call. Kept across sessions. |
-| `agent_workspace/state/runs/r007/` | Per run: the exact code as run, the job, the dev and validation scores, result. |
+| `agent_workspace/state/runs/r007/` | Per run: the exact code as run, the job, the dev and validation scores, result. A blend has no code: its folder holds the scores and `blend.json`, who was in it in each period and how its checks came out. |
 | `agent_workspace/state/audits/r007/` | Per audited run: `case.md`, exactly what the auditor was shown, and `code.py`, the code in it. |
 | `agent_workspace/state/returns/` | Per scored run and period (`r007_dev.parquet`, `r007_validation.parquet`): its daily returns, saved by the referee. The paired tests against the baseline are worked out from these. |
 
@@ -370,13 +375,14 @@ python -m agent.run
   |-- trains the 12-1 momentum baseline (free, not in the budget)
   |
   |-- starts Claude through the Claude Agent SDK with
-  |     - 5 research tools (in-process MCP server)
+  |     - 6 research tools (in-process MCP server)
   |     - 5 file tools, limited to the sandbox
   |     - a guard hook on every tool call
   |     - a hard cap on runs and dollars
   |
   |   the agent loops:  hypothesis -> write strategy file -> train_model
   |                     -> evaluate on dev -> note what it learned -> next idea
+  |   and late in a session may blend a few of its runs into one more
   |
   |-- scores the shortlist (best on dev, default 3) and the baseline on
   |   validation, once each; the agent is no longer running and never sees it
@@ -644,6 +650,7 @@ not, because validation is never scored twice.
 | `load_data` | Describes the price panel: dates, the universe, number of tickers, columns, a few rows with the ticker names hidden, and the dev periods this session uses. |
 | `train_model` | Runs a strategy file's `build_features`, fits the chosen model before each dev period on the days before it, stores scores for dev, and checks the features and the finished scores for look-ahead and the features for use of a price level. Costs one run. |
 | `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only: the whole of dev, then period by period next to the baseline, in how many periods the run was ahead, and what is left without its best period. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
+| `blend` | Averages the stored scores of 2 to 12 trained runs into a new run and scores it on dev. Where the recipe leaves a choice to results (the best few, fitted weights), the harness makes it before each dev period from the periods before it. Costs one run. See "Blends" below. |
 | `read_research_log` | Everything tried so far, ranked on dev, each with its result by period, plus failures and notes. No validation results. |
 | `write_research_log` | Adds a note, optionally a verdict on a run's hypothesis. |
 | `Read`, `Write`, `Edit`, `Glob`, `Grep` | Files inside the sandbox directory only. |
@@ -670,8 +677,12 @@ The agent picks the model in the `train_model` call: `signal` (a weighted
 average of z-scored features, no fitting), `linear`, `ridge`, `lasso`,
 `elasticnet`, `lightgbm`, `mlp` (a small scikit-learn neural net), or `custom`
 (the strategy file also defines `build_model(params)`, and its `fit` and
-`predict` are given plain arrays, with no dates or tickers). Model sizes are
-capped, and the prompt tells the agent to prefer the simplest thing that works.
+`predict` are given plain arrays, with no dates or tickers). The sizes of the
+built-in models are capped. They are starting points: the kind of model, its
+size, its loss and its settings are part of what the agent is there to find,
+and `custom` is how it goes beyond the list (next section). The prompt keeps
+one yardstick in front of it, a ridge on the same features, which a larger
+model has to beat on dev.
 
 The neural net stops early by default, and not the way scikit-learn does it.
 scikit-learn holds out a random tenth of the rows. Here a row is one ticker on
@@ -683,7 +694,8 @@ The harness splits the days in time instead: the net trains on the early days
 of its window and is watched on the last tenth of them, with a gap as long as
 the label horizon in between. `train_model` reports the split and the epoch it
 kept. A `custom` model is the agent's own code and can still use a random
-holdout; the prompt says not to, and it is a thing for the auditor to catch.
+holdout; the prompt says not to, the example files show the right way, and it
+is a thing for the auditor to catch.
 
 The `signal` model fits nothing, so the label settings (`target`, `horizon`)
 do not change its scores. The same signal asked for with other label settings
@@ -692,6 +704,149 @@ is answered from the log as a repeat and costs no run.
 The harness, not the agent, builds the label: the return from the close of t+1
 to the close of t+1+horizon. The one-day skip matches the referee, where a
 score dated t trades at the close of t+1.
+
+### Models of the agent's own
+
+With `model="custom"` the strategy file defines `build_model(params)`, which
+returns any object with `fit` and `predict`. `params` is whatever the agent
+passes in the `train_model` call, so the hyperparameters are its own to name
+and to search. What it can write is limited by the allowed imports, not by a
+list of models: a scikit-learn or LightGBM model set up its own way, several
+models averaged inside one, a neural net with its own layers and loss.
+
+```python
+class Model:
+    def fit(self, X, y, days):  # or fit(self, X, y)
+        ...
+    def predict(self, X):  # called once per day
+        ...
+
+
+def build_model(params):
+    return Model()
+```
+
+- `X` is a plain array, a row per ticker and day and a column per feature,
+  rows in date order; `y` is the label the harness built. There are no dates
+  and no tickers in either.
+- `days`, given to a `fit` that has a parameter of that name, is the number of
+  each row's day counted from 0 at the start of the fit window. It says which
+  rows belong to one day and which days come later, which is what a loss
+  across the stocks of a day and a holdout of the last days need. Its largest
+  value is the length of the fit window, which the number of rows gave away
+  already, and which grows from one period's fit to the next. A model that
+  switches its behaviour on that is placing itself in history; code cannot
+  stop it, and the auditor's brief names it.
+- `predict` is never handed more than one day. The harness calls it once for
+  each day, in date order, with the rows of that day only. So whatever a
+  model does with the rows it is given, a day's scores cannot depend on a
+  later day: that holds by construction, not by a test. What it remembers from
+  call to call is the past. The price is a few thousand calls per training
+  run, a few seconds for the example files.
+- The harness seeds Python's, numpy's and PyTorch's random generators before
+  it builds each model, so the same file and settings give the same scores.
+- The model is fitted once per dev period and again for validation, each time
+  on a longer window, inside the same time limit as any run (`train_timeout_s`,
+  900 seconds per pass by default). There is no cap on its size: a model that
+  is too slow times out and the run fails.
+
+**PyTorch** is an optional install (`pip install torch`; the CPU build is
+enough and is what this was tried on). When it is installed the agent may
+`import torch`; when it is not, the prompt says so, the PyTorch example is
+left out, and a strategy that imports it is turned away before it costs a
+run. Training runs on the processor, on up to four threads. Nothing stops PyTorch
+from using a graphics card if the machine has one and the installed build
+supports it, but that has not been tried. Saving and loading files,
+`torch.jit`, `torch.compile`, ONNX export and data loaders with worker
+processes are refused: the first four by the static check, by name, and
+worker processes by the sandbox, which lets no second process start. See the
+limits under "What stops it cheating or running away" for how much weight
+the check by name can bear.
+
+Every session finds two working examples in its sandbox, under `examples/`
+(the files are in `agent/examples/`): `two_models.py`, a ridge and small trees
+averaged, with the number of trees chosen on the last days of the window, and
+`torch_net.py`, a small net trained on a correlation loss within each day,
+stopped early on the last days and averaged over seeds. The folder is the
+harness's and is written afresh for every session.
+
+### Blends
+
+Different models make different mistakes, and an average of several is often
+better than each. The `blend` tool makes that average: the agent names a pool
+of 2 to 12 runs it has trained, and the harness combines their stored scores,
+day by day, into a new run that is scored on dev like any other. Each member's
+scores are first put on one scale within the day (ranks by default, or
+z-scores), then averaged, then smoothed if asked. A member that has no score
+for a ticker on a day counts as having no view on it (the middle of the
+scale), so a ticker that only one member scores is not carried to the ends of
+the ranking by that one view.
+
+The recipe is the agent's:
+
+| Setting | What it decides |
+|---|---|
+| `members` | The pool: run ids of trained runs. A blend cannot be a member. |
+| `top_k`, `select_by`, `max_correlation` | Keep only the best `top_k` of the pool, by their mean Sharpe ratio over earlier periods (`mean`) or by that mean less its spread across periods (`mean_minus_std`), passing over a member whose daily returns move with those of one already kept. |
+| `weights` | `equal` (default), `fit` (weights fitted to the members' past daily returns, none negative, pulled halfway back to equal), or a number per member. A stated weight has a floor of half an equal share: a run with less is left out of the pool, since the pool is what the blend is measured against. |
+| `normalise` | `rank` (default) or `zscore`. |
+| `smooth_halflife` | Smoothing of the blended scores, in days. |
+
+What is fixed by code:
+
+- **Choices that depend on results are made from the past only.** Which
+  members are kept and what the fitted weights are is decided again before
+  each dev period, from the members' daily returns in the periods before it
+  (less the last two days, whose returns were not known yet). The first period
+  has nothing before it and uses the whole pool at equal weights. For
+  validation the choice is made on all of dev. So a blend is tested the way a
+  model is, as it would have been run, and nothing is refitted on the period
+  it is scored on.
+- **The plain mean is the bar.** The plain mean of the pool (every member, the
+  same weight) is scored next to every recipe that is anything else. If the
+  recipe is not ahead of it on the last dev period, the run that is recorded
+  is the plain mean, and the log and the report say so. Fitted weights and
+  selections are easy to overfit, and a simple average is hard to beat.
+- **A blend has to beat its best member.** The member that did best on the
+  earlier periods is the one a careful researcher would have kept on its own.
+  If the blend is not ahead of that member on the last dev period, it stays in
+  the log, marked not confirmed, and takes no place on the shortlist. With
+  fewer than two dev periods there is nothing to check on and the tool refuses.
+- **Every blend counts.** It uses a training run from the budget and is one
+  more configuration in every count of tries. The same blend asked for again
+  is answered from the log.
+- **Validation is untouched.** The blend's validation scores are made from its
+  members' validation scores with the composition chosen on dev, and are
+  scored only if the blend is shortlisted, once, like any run.
+
+The limits of this, plainly:
+
+- The agent chooses the pool, any weights it states itself, the scale and the
+  smoothing after seeing how every member did in every dev period, the last
+  one included. The two checks are a fair test of the harness's choices and
+  no test of those.
+- A pool can be built to pass. A member that did well in the early periods
+  and badly in the last becomes the yardstick and pulls the plain mean down,
+  and the rest of the pool then clears both bars. Such a member has to carry
+  real weight (that is what the floor on stated weights is for), so it costs
+  the blend performance on dev, where the blend still has to outrank its own
+  members to reach the shortlist, and the auditor is shown every member's
+  record period by period. It is a check, not a proof.
+- A recipe that falls back to the plain mean has had two results on the last
+  period and kept the better one, which flatters it slightly there. It is
+  counted as one try.
+- `top_k` always ranks the pool by Sharpe ratio, whatever `rank_by` is.
+- A blend's smoothing starts afresh at the first day of validation, and a
+  blend cannot be repeated on other data with `--rerun` (rerun its members
+  and blend them in a session).
+
+All of it is covered the way every other choice of the agent's is: each blend
+is a try, the paired test allows for the number of tries, and validation is
+scored once, after the agent has stopped.
+
+The auditor reviews a shortlisted blend through its members: its case file
+holds the recipe, who was in the blend in each period, both checks, and each
+member's settings, dev result and code.
 
 ## What stops it cheating or running away
 
@@ -706,7 +861,7 @@ score dated t trades at the close of t+1.
 | The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. One thing it lets through knowingly: a dividend scales earlier prices and not volume, so `close * volume` of adjusted prices understates the dollars traded a little for stocks that paid dividends later. That is small next to the spread of trading volume across stocks, and refusing it would leave no measure of liquidity. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
-| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. |
+| Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. A check by name stops what it knows of; see the first limit below. |
 | Misreporting results | Runs and scores are written to the log by the harness. The report is generated from the log. The agent's notes appear in a separate, labelled section. |
 | The researcher talking the auditor round | The auditor is given no hypothesis, note or summary, and comments, docstrings, bare strings and the words in type annotations are stripped from the code it reads. Its system prompt tells it that everything in the case file is material to examine, and that text addressed to a reviewer is a finding. Strings the code uses (feature names, keys, values) and the settings are still the researcher's words. |
 | The auditor leaking validation to the researcher | The researcher has stopped before the auditor starts. Reviews are `audit` events in the log, which the researcher's log tools do not show, in this session or a later one. |
@@ -719,14 +874,26 @@ score dated t trades at the close of t+1.
 | Repeating itself | An exact repeat of code and settings is answered from the log at no cost, and so is a signal model asked for again with another target or horizon, which cannot change its scores. `evaluate` reports how correlated a run's scores are with the baseline and the best run. |
 | Ranking funds against stocks | A session's panel holds stocks or ETFs, never both (`--universe`), so no score, rank or z-score is computed across the two and the referee's book holds one kind. The referee itself warns when it is handed scores that mix them. |
 | Results from an older download | A dataset is identified by its prices, not only by its dates and size. Runs made before a new download are left out of every ranking and are not reused. |
+| An ensemble fitted to the period it is scored on | A blend's members and weights are chosen by the harness before each dev period, from earlier periods only, and for validation from dev only. A recipe that is not ahead of the plain mean of its pool on the last dev period is replaced by the plain mean; a blend that is not ahead of its best member there cannot be shortlisted. Every blend counts as a try. |
+| A model of the agent's own that looks ahead | A custom model's `predict` is called one day at a time, with that day's rows, so no score can depend on a later day whatever the code does. Its `fit` sees only its fit window, with labels the harness built from inside it. It is handed arrays, never dates or tickers. What stays open: the length of the fit window tells a model which period it is being fitted for, and behaviour that switches on it is left to the auditor, whose brief names it. |
 | A holdout inside the model that leaks | The built-in neural net's early stopping watches the last days of its window after a gap, not a random sample of rows. Labels are built by the harness and features are checked for look-ahead, so this was the one place a fit could grade itself on rows it had in effect seen. |
 
 Three honest limits:
 
 - **The code sandbox is a guardrail, not a jail.** It stops an LLM that is
   careless or lazy. It is not built to hold code written by someone actively
-  trying to break out. If you want that, run the whole thing in a container
-  with no network.
+  trying to break out. Much of it is a check of the code by name, and Python
+  and its libraries have more ways to reach a thing than a list of names can
+  hold: a review of this code found several (PyTorch's file routines reached
+  through its own lists of functions, the modules a library imported for
+  itself, a worker process started by spawning) and they are closed, and
+  there will be others. What is behind the sandbox matters: the research log
+  and the stored daily returns are files, and after a shortlist is scored
+  they hold validation results. Strategy code that got out could read them
+  and hand them to the researcher in an error message. If you want that held
+  and not only discouraged, run the training process under the operating
+  system's own isolation: a container or a separate user with no network and
+  no read access to the workspace's `state/` folder.
 - **The look-ahead checks are tests, not proofs.** They compare at a handful
   of cut dates and catch the usual mistakes (negative shifts, whole-history
   statistics, back-fills, centred windows, a model that scores a day using
@@ -901,14 +1068,15 @@ labelled as its words. It is put into the page as data, never as markup.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 830 tests in all, fifteen to twenty minutes (every training run in them is two
+About 960 tests in all, about twenty-five minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
 the SDK through whole sessions against a local mock of the Anthropic API,
 which is how the hooks and budget caps are checked in the real agent loop.
 One of them carries on into the audit: the auditor's session runs through the
-same binary against the same mock. `AGENT_SKIP_E2E=1` skips those four.
+same binary against the same mock. `AGENT_SKIP_E2E=1` skips those four. Two
+tests train the PyTorch example and are skipped when PyTorch is not installed.
 
 ### A stock list that changes over time
 
@@ -1103,15 +1271,18 @@ not take it out of the library: the tries were made either way.
 | `config.py` | The settings of one session and their built-in defaults, and where things live in the workspace. |
 | `settings.py` | Reads `settings.toml`, and takes the API key from the environment or `.env`. |
 | `session.py` | One session's shared state: prices for the chosen universe, the dev periods those prices are long enough for, the data tag that says which runs are comparable, the log, the budget. |
-| `tools.py` | The five research tools (in-process MCP server). |
+| `tools.py` | The six research tools (in-process MCP server). |
+| `blend.py` | Makes a blend from trained runs: checks the members, has the composition chosen period by period, scores it on dev, applies the two checks on the last dev period, records it as a run. |
+| `blendmath.py` | The arithmetic of a blend, with no session in it: the recipe, scores on one scale, selection and fitted weights from past returns only. |
+| `examples/` | Example strategy files with a model of their own (`two_models.py`, `torch_net.py`), copied into every session's sandbox. |
 | `hooks.py` | Guard policy: the `PreToolUse` and `Stop` hooks. |
 | `training.py` | Validates a request, snapshots the code, launches the runner for each phase, records the run. |
 | `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead and price-level checks, then for each period labels, fit and predict. |
-| `strategy_check.py` | Static check of strategy code: imports, file and network access, fixed dates. |
+| `strategy_check.py` | Static check of strategy code: imports (PyTorch among them, without its routes to files and compilers), file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
 | `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
 | `library.py` | The record of all research, shared by every workspace: files a workspace (dev results only), counts the tries made before, and the `python -m agent.library` command. |
-| `recall.py` | What the researcher is shown of the library and the reading list, when asked for (`--recall`, `--references`). |
+| `recall.py` | The folders the harness writes into the sandbox: the example files, always, and the library and the reading list when asked for (`--recall`, `--references`). |
 | `references/ideas.md` | The reading list of published ideas. |
 | `audit.py` | What the auditor is shown (the case file), the noise check, and the rule that forms the verdict. No LLM in it. |
 | `periods.py` | Reads the per-period breakdown of a result and sets it next to the baseline's: periods ahead, and the Sharpe ratio without the best period. Scores nothing. |

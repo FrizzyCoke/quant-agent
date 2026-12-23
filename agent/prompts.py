@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from .config import MAX_HORIZON, MODEL_CHOICES, RECALL_FOLDER, REFERENCES_FOLDER
+from .blendmath import MAX_MEMBERS, MIN_MEMBERS
+from .config import (
+    EXAMPLES_FOLDER,
+    MAX_HORIZON,
+    MODEL_CHOICES,
+    RECALL_FOLDER,
+    REFERENCES_FOLDER,
+)
 from .keepgoing import HISTORY_FOLDER, MAX_DRY_ROUNDS, kickoff_note
-from .recall import digest
+from .modelspec import installed
+from .recall import digest, example_files
 from .research_log import summarize
 from .session import Session
 from .training import BASELINE_FILE
@@ -155,6 +163,56 @@ def fundamentals_rules_for(session: Session) -> str:
     )
 
 
+def custom_model_rules(session: Session) -> str:
+    """The part of the contract on a model the researcher writes itself."""
+    cfg = session.config
+    torch = installed("torch")
+    n_dev, n_validation = len(session.dev_periods()), len(session.validation_periods())
+    examples = [source.name for source in example_files()]
+    if torch:
+        torch_rules = (
+            "\n  - PyTorch is installed (import torch): layers, losses and optimizers of your "
+            "own are all possible. It runs on the processor, on a few threads, so think in small "
+            "nets and a few dozen passes over the data. net.eval() and load_state_dict are "
+            "fine; saving or loading files, torch.jit, torch.compile and data loaders with "
+            "worker processes are refused."
+        )
+    else:
+        torch_rules = (
+            "\n  - PyTorch is not installed on this machine, so import torch is refused. Build "
+            "from numpy, scipy, sklearn and lightgbm."
+        )
+    shown = (
+        f"\n  - {' and '.join(f'{EXAMPLES_FOLDER}/{name}' for name in examples)} "
+        f"{'are working examples' if len(examples) > 1 else 'is a working example'}. Read "
+        "one before you write your own."
+        if examples
+        else ""
+    )
+    return f"""- custom: the model is yours. The strategy file also defines build_model(params), \
+which returns an object with fit and predict. params is whatever you pass as params to \
+train_model, so the hyperparameters are yours to name. Anything the allowed imports let you \
+write goes: a net with your own layers and loss, a model from sklearn or lightgbm set up your \
+way, several models averaged inside one, one net trained from several seeds.
+  - fit(X, y) is given plain arrays: X has a row per ticker and day and a column per feature \
+(gaps filled with that day's median), y is the label. Write fit(X, y, days) and you are also \
+given days: for each row the number of its day, counted from 0 at the start of the block, so the \
+rows of one day share a number and later days have larger ones. A loss that works within the day \
+(correlation or ranking across the day's stocks) needs that, and so does holding out days.
+  - predict(X) returns one score per row. The harness calls it once for each day, in date \
+order, with the rows of that day only, so whatever it works out across its rows is across the \
+stocks of one day. What the scores need from more than a day (a scale, a mean) has to be measured \
+in fit and kept.
+  - To stop early or to tune itself, a model holds out the LAST days of its window, with a gap \
+at least as long as the label horizon before them. Never random rows (early_stopping=True in \
+sklearn does that): neighbouring rows share days and overlapping labels, so a random holdout \
+tells the model its own answers and stops too late.
+  - The harness seeds the random generators before it builds each model, so the same file gives \
+the same scores. It fits the model {n_dev} time(s) for dev and {n_validation} more for \
+validation, on a longer window each time, with {cfg.train_timeout_s} seconds for each of the two \
+passes. A model that needs minutes for one fit will time out.{torch_rules}{shown}"""
+
+
 def system_prompt(session: Session) -> str:
     cfg, splits = session.config, session.splits
     if cfg.shortlist:
@@ -203,6 +261,8 @@ round should improve the features or the model.
 - load_data: describes the price panel (it does not return the panel itself).
 - train_model: trains one configuration from a strategy file. Costs one training run.
 - evaluate: scores a trained run on the dev period. Free.
+- blend: combines runs you have trained into one new run and scores it on dev. Costs one \
+training run. See "Blending runs" below.
 - read_research_log / write_research_log: your memory. It persists across sessions and already \
 records every run and score automatically. Read it first; do not repeat what has been tried.
 - Read, Write, Edit, Glob, Grep: for files in your sandbox directory only (the current directory). \
@@ -243,9 +303,12 @@ a level, for liquidity or as a rough measure of size.
 - No fixed calendar dates. Code that names a point in history (a date or year in a string, \
 pd.Timestamp(2020, ...), .year) is rejected. Month, quarter, dayofweek and day are available, and \
 so is anything measured relative to each row.
-- Imports are limited to numpy, pandas, scipy, sklearn, lightgbm and a few standard modules \
-(math, statistics, itertools, functools, collections, dataclasses, typing, warnings). No file, \
-network or system access; no open, eval, exec, getattr.
+- Imports are limited to numpy, pandas, scipy, sklearn, lightgbm{
+        ", torch" if installed("torch") else ""
+    } and a few standard modules (math, random, copy, statistics, itertools, functools, \
+collections, dataclasses, typing, warnings). No file, network or system access; no open, eval, \
+exec, getattr. A name that begins with an underscore can be used on self only (self._net), not \
+on a library or another object.
 - Keep it deterministic and reasonably fast (there is a {cfg.train_timeout_s}-second limit per \
 run, and a run fits the model {len(dev_periods)} time(s) for dev, on a longer window each time).
 
@@ -257,12 +320,16 @@ target or horizon is answered from the log as a repeat.
 - linear, ridge, lasso, elasticnet: linear models on standardised features.
 - lightgbm: small gradient-boosted trees. mlp: a small neural net. Its early stopping (on by \
 default) trains on the early days of the fit window and watches the last tenth of them.
-- custom: the strategy file also defines build_model(params) returning an object with \
-fit(X, y) and predict(X), built from sklearn or lightgbm. Do not let a custom model hold out \
-random rows to stop early or to tune itself (early_stopping=True in sklearn does): neighbouring \
-rows share days and overlapping labels, so a random holdout is not independent and stops too late.
-Prefer the simplest model that works. With a few thousand days and noisy returns, a linear \
-factor model or small trees usually beat anything larger, and fewer features generalise better.
+{custom_model_rules(session)}
+
+The model is part of what you are here to find, like the features: the kind of learner, its \
+size and shape, its loss, the label it is fitted to (target and horizon), how hard it is \
+regularised. None of that is fixed in advance, and the built-in models are starting points, not \
+the list to choose from. Keep one yardstick: a ridge on the same features. Returns are mostly \
+noise and there are only a few thousand days, so a larger model has to show on dev that it gets \
+more out of the same features than the ridge does, and an in-sample IC that pulls away from the \
+dev IC means it is fitting noise. Change the features or the model in a step, not both, so that \
+you know which of them made the difference.
 
 The label is built by the harness, not by you: the return from the close of t+1 to the close of \
 t+1+horizon (horizon 1 to {MAX_HORIZON} trading days, default {cfg.horizon}), optionally \
@@ -301,6 +368,35 @@ The periods are different markets, and an idea with a real mechanism behind it s
 one of them. A result carried by a single period is a fit to that period: treat it as refuted, \
 not as something to tune. A period is short, though, so one lost period among several does not \
 refute an idea either.
+
+# Blending runs
+
+Different models make different mistakes, and an average of several can be better than each of \
+them. That only holds when the members differ: runs that work for different reasons (other \
+features, another kind of model, another horizon) add more than variations of one model. \
+evaluate gives each run's daily rank correlation with the baseline and with the best run \
+so far, which is the nearest thing you have to how alike two of them are.
+
+blend takes a pool of {MIN_MEMBERS} to {MAX_MEMBERS} runs you have trained and gives back a new \
+run, scored on dev like any other. The recipe is yours: the members; whether all are kept or \
+the harness keeps the best top_k (select_by, max_correlation); the weights (equal, fit, or your \
+own numbers); the scale the scores are put on (normalise); the smoothing of the result.
+
+What is not yours:
+- Whatever depends on results is settled by the harness, from the past only. Before each dev \
+period it picks the top_k and fits the weights again, on the periods before that one. The first \
+period has nothing before it and uses the whole pool with equal weights. For validation it uses \
+all of dev. So a blend is tested the way a model is: as it would have been run.
+- The plain mean of the pool (every member, the same weight) is the bar for a recipe. If a \
+recipe's choices are not ahead of the plain mean on the last dev period, the run you get back \
+is the plain mean. Simple averages are hard to beat, so expect that often.
+- A blend has to be ahead of its best member, the one that did best on the earlier periods, on \
+the last dev period. If it is not, it stays in the log and cannot be shortlisted.
+- Every blend is a configuration: it costs a run and counts as a try. Trying recipe after \
+recipe on one pool is a parameter sweep like any other. And you choose the pool knowing how \
+each member did in every period, the last one included, which no check can take back. So make \
+a few blends with a reason each, late in the session, from runs that hold up on their own. A \
+blend cannot be a member of another blend.
 
 # Hindsight is look-ahead too
 
@@ -350,6 +446,7 @@ def kickoff_prompt(session: Session) -> str:
         f"Research log so far:\n{history}\n\n"
         f"{search}"
         f"{earlier}"
-        "Start by calling load_data and reading the baseline strategy file, then begin the "
-        "research loop."
+        "Start by calling load_data and reading the baseline strategy file"
+        + (f" and the files in {EXAMPLES_FOLDER}/" if example_files() else "")
+        + ", then begin the research loop."
     )

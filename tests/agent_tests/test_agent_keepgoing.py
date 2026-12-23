@@ -723,6 +723,20 @@ def test_the_summary_page_stops_growing_and_the_full_list_does_not(session):
     assert len(tried) < 40_000
 
 
+def test_blends_share_one_line_of_the_summary(session):
+    log = session.log
+    tag = session.data_tag()
+    first = start_round(log, "one")
+    add_run(first, "r001", 0.2, baseline=True, data_tag=tag)
+    add_run(first, "r002", 0.5, data_tag=tag)
+    add_run(first, "r003", 0.6, data_tag=tag)
+    for run_id, sharpe in (("r004", 0.7), ("r005", 0.65)):
+        add_run(first, run_id, sharpe, model="blend", data_tag=tag)
+    tried = render_tried(session)
+    assert f"- {keepgoing.BLENDS}: 2 run(s), best r004" in tried
+    assert "strategies/r004.py: 1 run(s)" not in tried and "| r005 |" in tried
+
+
 def test_a_history_folder_of_the_researchers_own_is_moved_aside(session):
     own = session.config.sandbox_dir / HISTORY_FOLDER
     own.mkdir(parents=True)

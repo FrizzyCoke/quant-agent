@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import BLEND_MODEL
+
 
 def fingerprint(
     source: str,
@@ -79,6 +81,17 @@ class RunRecord:
     # The auditor's review (see agent/auditor.py). It is written after the
     # run was scored on validation, so the researcher never sees it either.
     audit: dict[str, Any] | None = None
+
+    @property
+    def blend(self) -> dict[str, Any] | None:
+        """What the harness recorded about a blend when it made it; None for any other run.
+
+        A blend is several trained runs combined into one (``agent/blend.py``).
+        """
+        if self.model != BLEND_MODEL:
+            return None
+        info = self.train.get("blend")
+        return info if isinstance(info, dict) else {}
 
     @property
     def audited(self) -> bool:
@@ -243,6 +256,34 @@ def _by_period(record: RunRecord, metric: str) -> str:
     return f", {metric} by period " + " / ".join(_fmt(value, 2) for value in values)
 
 
+def _train_ic(record: RunRecord) -> str:
+    return f", train_ic {_fmt(record.train.get('train_ic'), 4)}"
+
+
+def _what(record: RunRecord) -> str:
+    """What a run is, in a few words: its model and file, or a blend's members and outcome."""
+    info = record.blend
+    if info is None:
+        return (
+            f"{record.model} on {record.strategy_file} "
+            f"(target {record.target}, horizon {record.horizon}, "
+            f"smooth {record.smooth_halflife:g})"
+        )
+    settings = {k: v for k, v in record.params.items() if k != "members"}
+    notes = []
+    if info.get("fell_back"):
+        notes.append("replaced by the plain mean of its pool")
+    notes.append(
+        "confirmed against its best member"
+        if info.get("confirmed")
+        else "NOT confirmed against its best member, so not for the shortlist"
+    )
+    return (
+        f"blend of {record.strategy_file} ({json.dumps(settings, sort_keys=True)}, "
+        f"smooth {record.smooth_halflife:g}; {'; '.join(notes)})"
+    )
+
+
 def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
     """Compact text view of the log for the LLM. Dev results only.
 
@@ -265,13 +306,11 @@ def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | No
     for record in order[:limit]:
         tag = " [baseline]" if record.baseline else ""
         lines.append(
-            f"- {record.run_id}{tag}: {record.model} on {record.strategy_file} "
-            f"(target {record.target}, horizon {record.horizon}, "
-            f"smooth {record.smooth_halflife:g}) "
+            f"- {record.run_id}{tag}: {_what(record)} "
             f"sharpe {_fmt(record.metric('sharpe'))}, ic {_fmt(record.metric('ic'), 4)}, "
             f"cagr {_fmt(record.metric('cagr'))}, maxdd {_fmt(record.metric('max_drawdown'))}, "
-            f"turnover {_fmt(record.metric('turnover'), 1)}, "
-            f"train_ic {_fmt(record.train.get('train_ic'), 4)}"
+            f"turnover {_fmt(record.metric('turnover'), 1)}"
+            + ("" if record.blend is not None else _train_ic(record))
             + _by_period(record, metric)
             + (f" | {record.hypothesis[:120]}" if record.hypothesis else "")
         )

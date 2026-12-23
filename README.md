@@ -34,10 +34,14 @@ python -m baselines.run      # baseline scores on the validation split
 ## Research agent
 
 An LLM, run through the Claude Agent SDK, that does the research loop unattended: it writes a
-feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
+feature file, picks a model (a plain factor, a linear model, LightGBM, a small net, or one it
+writes itself, with PyTorch if that is installed), has the
 harness train it and score it with `evaluate` on the **dev** window (2011 to 2019, walked through
 in four periods with the model fitted again before each), reads the result and decides what to try
-next. When the budget is used up, the harness
+next. It can also blend several of its runs into one: the harness chooses members and weights
+before each period from the periods before it. A recipe that does not beat the plain average of
+its pool on the last dev period is replaced by that plain average, and a blend that does not beat
+its best member there is kept out of the shortlist. When the budget is used up, the harness
 scores the best few configurations on validation, once each, has a second model audit them, and
 writes a report: that shortlist, a verdict on each entry, a paired test of each entry against the
 baseline that says whether its lead is more than luck, and every configuration tried.
@@ -49,6 +53,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 
 python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
 python -m agent.run --goal "beat 12-1 momentum after costs" --budget 0.5 --demo   # simulated prices
+
+pip install torch                          # optional: lets the agent write neural nets of its own
 ```
 
 `--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
@@ -138,8 +144,8 @@ last session used, so there is nothing to retype.
 
 What the agent can and cannot do:
 
-- It has five research tools (describe the data, train, evaluate, read and write the research
-  log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
+- It has six research tools (describe the data, train, evaluate, blend, read and write the
+  research log) and file tools limited to its sandbox folder. No shell, no web, no sub-agents.
 - It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
   or gold fund ranked among stocks turns the long-short book into a bet between asset classes.
   `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.

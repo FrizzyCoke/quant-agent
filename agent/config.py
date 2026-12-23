@@ -54,10 +54,19 @@ DEFAULT_MEMORY_DIR = Path("research_memory")
 # library or the reading list. They are rewritten for every session.
 RECALL_FOLDER = "memory"
 REFERENCES_FOLDER = "references"
+# Example strategy files the harness puts in every sandbox (agent/examples/).
+EXAMPLES_FOLDER = "examples"
 
 # Tools the LLM can call. Anything else is refused by the guard hook.
 MCP_SERVER = "quant"
-RESEARCH_TOOLS = ("load_data", "train_model", "evaluate", "read_research_log", "write_research_log")
+RESEARCH_TOOLS = (
+    "load_data",
+    "train_model",
+    "evaluate",
+    "blend",
+    "read_research_log",
+    "write_research_log",
+)
 FILE_TOOLS = ("Read", "Write", "Edit", "Glob", "Grep")
 
 
@@ -89,6 +98,9 @@ AUDIT_TOOL = f"mcp__{AUDIT_SERVER}__submit_verdict"
 
 MODEL_CHOICES = ("signal", "linear", "ridge", "lasso", "elasticnet", "lightgbm", "mlp", "custom")
 TARGET_CHOICES = ("xs_demean", "xs_rank", "raw")
+# What a blend is logged as where other runs have their model. Not one of
+# MODEL_CHOICES: train_model cannot make one, only the blend tool (agent/blend.py).
+BLEND_MODEL = "blend"
 
 
 class Period(NamedTuple):
