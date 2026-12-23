@@ -32,7 +32,11 @@ ALLOWED_IMPORTS = frozenset(
         "scipy",
         "sklearn",
         "lightgbm",
+        # Optional: only there when PyTorch is installed (see OPTIONAL_IMPORTS).
+        "torch",
         "math",
+        "random",
+        "copy",
         "statistics",
         "itertools",
         "functools",
@@ -43,6 +47,12 @@ ALLOWED_IMPORTS = frozenset(
         "__future__",
     }
 )
+# Allowed, but not installed with the agent. A strategy that imports one is
+# turned away before it costs a run when the package is missing.
+OPTIONAL_IMPORTS = {"torch": "pip install torch"}
+# Libraries that open files of their own when they start. The runner imports
+# the ones a strategy uses before its sandbox goes on.
+HEAVY_IMPORTS = ("scipy", "lightgbm", "torch")
 
 # Sub-module names that open a route to files, the network or the interpreter.
 BANNED_MODULE_PARTS = frozenset(
@@ -67,6 +77,24 @@ BANNED_MODULE_PARTS = frozenset(
         "multiprocessing",
         "pickle",
         "joblib",
+        # PyTorch's routes to files, compilers and shared libraries. Its own
+        # file reading and writing is done in C++, where the runner's audit
+        # hook does not see it, so these are closed here by name.
+        "serialization",
+        "jit",
+        "onnx",
+        "export",
+        "package",
+        "distributed",
+        "cpp_extension",
+        "tensorboard",
+        "model_zoo",
+        "dlpack",
+        "library",
+        "classes",
+        "ops",
+        "fx",
+        "_C",
     }
 )
 
@@ -130,6 +158,9 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
         "dumps",
         "save_model",
         "model_to_string",
+        "from_file",
+        "load_library",
+        "compile",
         "HDFStore",
         "ExcelWriter",
         "ExcelFile",
@@ -296,6 +327,39 @@ def _date_problems(tree: ast.AST) -> list[str]:
     return problems
 
 
+def imported_packages(source: str) -> set[str]:
+    """The top-level packages a strategy file imports. Empty for code that does not parse."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found.add(node.module.split(".")[0])
+    return found
+
+
+def _bare_eval_calls(tree: ast.AST) -> set[int]:
+    """Ids of the ``x.eval`` in every ``x.eval()`` that is called with no argument.
+
+    That is how a PyTorch module is switched to inference. What the check is
+    there to stop is ``DataFrame.eval("...")``, which runs the text it is
+    given, and that needs an argument.
+    """
+    return {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "eval"
+        and not node.args
+        and not node.keywords
+    }
+
+
 def find_problems(source: str) -> list[str]:
     """Return the reasons this source is rejected. Empty means it passed."""
     if len(source.encode("utf-8", errors="replace")) > MAX_SOURCE_BYTES:
@@ -306,6 +370,7 @@ def find_problems(source: str) -> list[str]:
         return [f"syntax error on line {exc.lineno}: {exc.msg}"]
 
     problems: list[str] = []
+    bare_eval = _bare_eval_calls(tree)
     for node in ast.walk(tree):
         lineno = getattr(node, "lineno", 0)
         if isinstance(node, ast.Import):
@@ -329,6 +394,8 @@ def find_problems(source: str) -> list[str]:
                 problems.append(f"line {lineno}: use of '{node.id}' is not allowed")
         elif isinstance(node, ast.Attribute):
             attr = node.attr
+            if id(node) in bare_eval:
+                continue
             if attr in BANNED_ATTRIBUTES or attr.startswith("read_"):
                 problems.append(
                     f"line {lineno}: use of '.{attr}' is not allowed (file or system access)"

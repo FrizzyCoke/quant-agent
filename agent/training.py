@@ -18,7 +18,7 @@ import pandas as pd
 
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
-from .modelspec import validate_params
+from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
 from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
@@ -47,6 +47,8 @@ _ENV_ALLOWLIST = (
     "CONDA_PREFIX",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
+    # Which graphics cards PyTorch may use, for a custom model that asks for one.
+    "CUDA_VISIBLE_DEVICES",
 )
 
 BASELINE_FILE = "strategies/baseline_momentum_12_1.py"
@@ -314,6 +316,12 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     else:
         strategy_file = request.strategy_file
     check_source(source)
+    for package, how in missing_packages(source).items():
+        raise RequestError(
+            f"this strategy imports {package}, which is not installed on this machine "
+            f"({how}). Nobody can install it while you work, so write the model with numpy, "
+            "scipy, sklearn or lightgbm instead."
+        )
 
     smooth = float(request.smooth_halflife)
     data_tag = session.data_tag()

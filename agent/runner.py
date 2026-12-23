@@ -53,9 +53,11 @@ What this process enforces:
 from __future__ import annotations
 
 import builtins
+import inspect
 import itertools
 import json
 import os
+import random
 import site
 import sys
 import time
@@ -72,8 +74,10 @@ from .strategy_check import (
     ALLOWED_IMPORTS,
     BANNED_MODULE_PARTS,
     BANNED_NAMES,
+    OPTIONAL_IMPORTS,
     StrategyError,
     check_source,
+    imported_packages,
 )
 
 MAX_FEATURES = 100
@@ -745,6 +749,59 @@ def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[st
     return hidden, {hidden_id: ticker for ticker, hidden_id in alias.items()}
 
 
+def day_numbers(index: pd.MultiIndex) -> np.ndarray:
+    """For each row, the number of its day among the days of the block it is in.
+
+    0 for the rows of the earliest day, 1 for the next day that has rows, and
+    so on. This is what a custom model is told about time: which rows belong
+    to the same day, and which days come later. It needs the first for a loss
+    or a layer that works across the stocks of one day, and the second to
+    hold out the last days of its window instead of random rows. The numbers
+    start again at 0 in every block, so they do not say where in history the
+    block lies.
+    """
+    codes, _ = pd.factorize(index.get_level_values("date"), sort=True)
+    return codes.astype("int64")
+
+
+def wants_days(method: Any) -> bool:
+    """Whether a custom model's ``fit`` or ``predict`` has a parameter named ``days``."""
+    try:
+        return "days" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def seed_everything(seed: int) -> None:
+    """Seed the random generators a custom model may draw from, so a run can be repeated."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.manual_seed(seed)
+
+
+def warm_up_torch(n_threads: int) -> None:
+    """Import PyTorch and let it finish starting up, before the sandbox goes on.
+
+    PyTorch loads parts of itself the first time they are used, and the first
+    optimizer makes a cache folder on the way. Done here, that is the
+    library's own start-up and not the strategy's file access.
+    """
+    try:
+        import torch
+    except ImportError as exc:
+        raise StrategyError(
+            "this strategy imports torch, and PyTorch is not installed here "
+            f"({OPTIONAL_IMPORTS['torch']})"
+        ) from exc
+    torch.set_num_threads(max(1, n_threads))
+    layer = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(layer.parameters(), lr=0.1)
+    layer(torch.zeros(1, 2)).sum().backward()
+    optimizer.step()
+
+
 @dataclass
 class Fitted:
     """A model fitted on one window, with what is needed to describe the fit."""
@@ -848,6 +905,8 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
 
     if model == "lightgbm":
         import lightgbm  # noqa: F401
+    if "torch" in imported_packages(source):
+        warm_up_torch(n_jobs)
 
     guard = SandboxGuard(
         writable=[out_dir],
@@ -904,6 +963,9 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
             raise StrategyError(
                 "model 'custom' needs a function build_model(params) in the strategy file"
             )
+        # The same seed before every fit: fitting the same model on the same
+        # window twice gives the same scores.
+        seed_everything(seed)
         estimator = builder(dict(params))
         if not (hasattr(estimator, "fit") and hasattr(estimator, "predict")):
             raise StrategyError("build_model must return an object with fit and predict")
@@ -913,6 +975,12 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         x = rows if tree else xs_impute(rows)
         # Custom models get plain arrays: no dates or tickers to look things up by.
         return x.to_numpy() if custom else x
+
+    def about_days(method: Any, rows: pd.DataFrame) -> dict[str, Any]:
+        """The ``days`` argument for a custom model's method that asks for one."""
+        if custom and wants_days(method):
+            return {"days": day_numbers(rows.index)}
+        return {}
 
     def fit_model(fit_until: pd.Timestamp) -> Fitted:
         """Fit on train_start..fit_until, with labels from that window only.
@@ -939,7 +1007,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
                     f"{MIN_TRAIN_ROWS}); the features are mostly missing in that window"
                 )
             estimator = new_estimator()
-            estimator.fit(model_input(x_used), y.to_numpy())
+            estimator.fit(model_input(x_used), y.to_numpy(), **about_days(estimator.fit, x_used))
         return Fitted(estimator, x_all, None if listed is None else listed[mask], x_used, outcome)
 
     def scores_from(estimator: Any, feature_rows: pd.DataFrame) -> pd.Series:
@@ -947,7 +1015,12 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         if estimator is None:
             scores = signal_scores(feature_rows, params)
         else:
-            predicted = np.asarray(estimator.predict(model_input(feature_rows)), dtype=float)
+            predicted = np.asarray(
+                estimator.predict(
+                    model_input(feature_rows), **about_days(estimator.predict, feature_rows)
+                ),
+                dtype=float,
+            )
             if predicted.ravel().shape[0] != len(feature_rows):
                 raise StrategyError("predict must return one value per row")
             # No features that day for that ticker means no opinion, not a guess.
@@ -1038,7 +1111,10 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         importance = {k: float(v) for k, v in (params.get("weights") or {}).items()}
     else:
         fitted_values = np.asarray(
-            fitted.estimator.predict(model_input(fitted.x_used)), dtype=float
+            fitted.estimator.predict(
+                model_input(fitted.x_used), **about_days(fitted.estimator.predict, fitted.x_used)
+            ),
+            dtype=float,
         ).ravel()
         fit_scores = pd.Series(fitted_values, index=fitted.x_used.index, name="score")
         importance = feature_importance(fitted.estimator, names)
