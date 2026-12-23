@@ -104,6 +104,9 @@ class BudgetTracker:
         self.max_runs = max_runs
         self.max_usd = max_usd
         self.runs_used = 0
+        # Set when the person asks the search to stop (see agent/keepgoing.py).
+        # From then on nothing new is trained, whatever tool asks.
+        self.stop_requested = False
         self.reported_usd: float | None = None  # from Claude Code, at the end
         # message id -> (model, usage). Usage fields only ever grow.
         self._messages: dict[str, tuple[str | None, dict[str, float]]] = {}
@@ -188,6 +191,11 @@ class BudgetTracker:
 
     def training_blocked_reason(self) -> str | None:
         """Why a new training run may not start, or None if it may."""
+        if self.stop_requested:
+            return (
+                "The search is being stopped by the person running it. No more training is "
+                "possible. Do not start anything new: reply with one line and finish."
+            )
         if self.runs_left <= 0:
             return (
                 f"Run budget exhausted ({self.runs_used}/{self.max_runs} training runs used). "

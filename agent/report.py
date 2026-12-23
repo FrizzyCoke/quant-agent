@@ -24,6 +24,7 @@ from .audit import (
 )
 from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
+from .keepgoing import report_lines as search_lines
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested, typical_lead_error
@@ -848,6 +849,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append("- Reading list: given to the researcher (`--references`).")
     if outcome.get("stop_reason"):
         lines.append(f"- Session ended: {outcome['stop_reason']}")
+    lines += search_lines(session)
     lines.append("")
 
     reruns = reruns_by_run(session.log)

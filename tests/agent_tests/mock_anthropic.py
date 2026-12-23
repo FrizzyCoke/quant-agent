@@ -106,7 +106,7 @@ class MockAnthropic:
             blocks = [{"type": "text", "text": "Script finished."}]
         for n, block in enumerate(blocks):
             if block["type"] == "tool_use":
-                block.setdefault("id", f"toolu_mock_{serial:03d}_{n}")
+                block.setdefault("id", f"toolu_mock_{serial:05d}_{n}")
         stop = "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn"
         return blocks, stop
 
@@ -194,10 +194,18 @@ class MockAnthropic:
             def log_message(self, *args: Any) -> None:  # silence
                 pass
 
-            def _send(self, status: int, payload: bytes, content_type: str) -> None:
+            def _send(
+                self,
+                status: int,
+                payload: bytes,
+                content_type: str,
+                headers: dict[str, str] | None = None,
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(payload)
 
@@ -229,6 +237,24 @@ class MockAnthropic:
                 except json.JSONDecodeError:
                     body = {}
                 blocks, stop = mock._respond(body)
+                if blocks and blocks[0].get("type") == "http_error":
+                    # A step that answers with an API error instead of a message.
+                    failure = blocks[0]
+                    payload = {
+                        "type": "error",
+                        "error": {
+                            "type": failure.get("kind", "api_error"),
+                            "message": failure.get("message", "mock failure"),
+                        },
+                    }
+                    self._send(
+                        int(failure.get("status", 500)),
+                        json.dumps(payload).encode(),
+                        "application/json",
+                        # Tells the client not to try the request again by itself.
+                        {"x-should-retry": "false"},
+                    )
+                    return
                 if body.get("stream"):
                     self._send(200, mock._sse(body, blocks, stop), "text/event-stream")
                 else:

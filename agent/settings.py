@@ -72,6 +72,13 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "recall": ("recall", _SWITCH),
         "references": ("references", _SWITCH),
     },
+    "keep_going": {
+        "enabled": ("keep_going", _SWITCH),
+        "total_budget_usd": ("total_budget_usd", _NUMBER),
+        "total_runs": ("total_runs", _COUNT),
+        "max_hours": ("max_hours", _NUMBER),
+        "min_free_gb": ("min_free_gb", _NUMBER),
+    },
 }
 
 

@@ -35,6 +35,9 @@ class Session:
     _prices: pd.DataFrame | None = field(default=None, repr=False)
     _data_tag: str | None = field(default=None, repr=False)
     _dev_periods: tuple[Period, ...] | None = field(default=None, repr=False)
+    # The session that loaded the panel, when it was taken over from an earlier
+    # round (see ``successor``): its copy on disk is still the right one.
+    _prices_id: str | None = field(default=None, repr=False)
 
     def rules_for(self, trade_rules: dict[str, Any] | None) -> dict[str, Any] | None:
         """The trade rules a run is scored with: its own, or this session's standard book.
@@ -68,6 +71,30 @@ class Session:
             log=ResearchLog(config.log_path, session=session_id),
             budget=BudgetTracker(config.max_runs, config.budget_usd),
             session_id=session_id,
+        )
+
+    def successor(self, config: AgentConfig | None = None) -> Session:
+        """A new session on the same data, for the next round of a search that keeps going.
+
+        It has an id, a budget and a log view of its own, as every researcher
+        session does, and shares what was read once: the backend, the price
+        panel with its tag and periods, and the library. ``config`` may carry
+        other limits for the round; it must select the same data.
+        """
+        config = config or self.config
+        session_id = uuid.uuid4().hex[:8]
+        return Session(
+            config=config,
+            backend=self.backend,
+            log=ResearchLog(config.log_path, session=session_id),
+            budget=BudgetTracker(config.max_runs, config.budget_usd),
+            session_id=session_id,
+            memory=self.memory,
+            memory_error=self.memory_error,
+            _prices=self._prices,
+            _data_tag=self._data_tag,
+            _dev_periods=self._dev_periods,
+            _prices_id=self._prices_id or self.session_id,
         )
 
     @property
@@ -193,10 +220,11 @@ class Session:
         """Write the panel where strategy subprocesses read it. Refreshed per session."""
         path = self.config.prices_path
         marker = path.with_suffix(".session")
-        if not path.exists() or not marker.exists() or marker.read_text() != self.session_id:
+        owner = self._prices_id or self.session_id
+        if not path.exists() or not marker.exists() or marker.read_text() != owner:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.prices().to_parquet(path)
-            marker.write_text(self.session_id)
+            marker.write_text(owner)
         return path
 
     def protected_dirs(self) -> list[Path]:
