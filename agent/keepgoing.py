@@ -311,10 +311,10 @@ def read_stop_file(path: Path) -> str | None:
     """
     try:
         word = path.read_text(encoding="utf-8", errors="replace").strip().lower()
-    except FileNotFoundError:
-        return None
     except OSError:
-        return "pause"
+        # Not there, or not readable at this moment (on Windows a file that
+        # is just being put in place). It is looked for again in a second.
+        return None
     return "finish" if word == "finish" else "pause"
 
 
@@ -338,7 +338,15 @@ def request_stop(config: AgentConfig, finish: bool) -> str:
     # Written beside and moved into place, so that the search never reads it half made.
     scratch = path.with_name(path.name + ".tmp")
     scratch.write_text("finish\n" if finish else "pause\n", encoding="utf-8")
-    os.replace(scratch, path)
+    for attempt in range(20):
+        try:
+            os.replace(scratch, path)
+            break
+        except OSError:
+            # On Windows a file cannot be replaced in the instant the search reads it.
+            if attempt == 19:
+                raise
+            time.sleep(0.1)
     after = (
         "Its shortlist is then scored on validation and the final report is written."
         if finish
@@ -495,7 +503,9 @@ def _limit_reached(outcome: dict[str, Any]) -> bool:
     return (outcome.get("rate_limit") or {}).get("status") == "rejected"
 
 
-def classify(outcome: dict[str, Any], trained: int | None = None) -> str:
+def classify(
+    outcome: dict[str, Any], trained: int | None = None, answered: bool | None = None
+) -> str:
     """ "stopped", "ok", "limit", "transient" or "fatal": what to do after a round.
 
     ok: it ran to an end (finished, or used its budget or its turns).
@@ -503,10 +513,14 @@ def classify(outcome: dict[str, Any], trained: int | None = None) -> str:
     transient: an API or connection failure that waiting usually cures.
     fatal: one that it does not (no login, no credit, a refused request).
 
-    ``trained`` is how many training runs the round used, when known. A round
-    that is not reported as failed but trained nothing while a usage limit
-    was refusing its requests is a limit too: it must be waited out, not
-    taken for a researcher with nothing left to try.
+    ``trained`` is how many training runs the round used and ``answered``
+    whether the model answered at all (any tokens or spend on record), when
+    known. A round that is not reported as failed but trained nothing while a
+    usage limit was refusing its requests is a limit too, and so is one in
+    which the model never answered, whatever the agent's process called it:
+    such a round must be waited out, not taken for a researcher with nothing
+    left to try, because two of those would end the search and spend its one
+    look at validation.
     """
     if outcome.get("stopped"):
         return "stopped"
@@ -518,7 +532,7 @@ def classify(outcome: dict[str, Any], trained: int | None = None) -> str:
         # notice its process prints at a limit, not a researcher's summary.
         closing = str(outcome.get("final_text") or "").lower()
         notice = len(closing) < 400 and any(word in closing for word in LIMIT_NOTICES)
-        if trained == 0 and (_limit_reached(outcome) or notice):
+        if trained == 0 and (_limit_reached(outcome) or notice or answered is False):
             return "limit"
         return "ok"
     status, error = outcome.get("api_error_status"), outcome.get("api_error")
@@ -1216,7 +1230,8 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
                 close_open_round(config, log)
             save_checkpoint(current)
             trained = current.budget.runs_used
-            kind = classify(outcome, trained)
+            answered = current.budget.spent_usd > 0 or any(current.budget.tokens)
+            kind = classify(outcome, trained, answered)
             console.say(
                 f"[harness] round {state.rounds + 1} ended: {outcome.get('stop_reason')} "
                 f"({current.budget.status_line()})"
@@ -1287,7 +1302,13 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
                     )
                     break
                 seconds, named = wait_after(kind, outcome, failures, time.time())
-            what = "a usage limit was reached" if kind == "limit" else "the round failed"
+            what = "the round failed"
+            if kind == "limit":
+                what = (
+                    "a usage limit was reached"
+                    if outcome.get("failed") or _limit_reached(outcome) or answered
+                    else "the model did not answer in this round, as at a usage limit"
+                )
             limit = (outcome.get("rate_limit") or {}).get("type")
             console.say(
                 f"[harness] {what}"

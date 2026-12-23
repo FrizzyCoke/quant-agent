@@ -176,7 +176,11 @@ otherwise 5, 15, 30, then 60 minutes at a time, for as long as it takes: only
 a limit that has refused every round for eight days pauses the search. After
 another failure (an overloaded API, a dropped connection, an agent process
 that did not answer) it waits 1 to 30 minutes, and eight such rounds in a row
-with nothing trained pause the search. It prints when it will try again and
+with nothing trained pause the search. A round in which the model never
+answered at all (no run, no tokens) is treated as a usage limit and waited
+out, whatever the agent's process called it: it is never taken for a
+researcher with nothing left to try, which would end the search and spend its
+look at validation. It prints when it will try again and
 says every half hour that it is still waiting. Ctrl+C, `--stop` and `--pause`
 work during a wait. Waits are measured by the clock on the wall, so a computer
 that slept through the reset carries on when it wakes.

@@ -133,6 +133,8 @@ def tries(n: int, usd: float = 0.0, sharpe: float = 0.5):
 
 
 def nothing(session, stop):
+    """A round in which the researcher answers, and ends it without training anything."""
+    session.budget.record_reported_cost(0.01)
     return None
 
 
@@ -144,8 +146,18 @@ def failing(**fields):
 
 
 @pytest.fixture
-def rounds(monkeypatch):
-    """Install a stand-in researcher; the test says what each round does."""
+def rounds(monkeypatch, request):
+    """Install a stand-in researcher; the test says what each round does.
+
+    A search that waits (after a failure, at a limit) in a test that did not
+    ask for ``no_waiting`` fails at once instead of sleeping through it.
+    """
+
+    def unexpected(seconds, stop, say=None, sleep=None):
+        raise AssertionError(f"the search waited {seconds:.0f} s in a test that expected no wait")
+
+    if "no_waiting" not in request.fixturenames:
+        monkeypatch.setattr(keepgoing, "wait", unexpected)
 
     def install(*steps) -> Rounds:
         fake = Rounds(*steps)
@@ -342,6 +354,9 @@ def test_the_stop_file_says_finish_or_pause(tmp_path):
     assert stop.requested and stop.finish is False
     stop.clear_file()
     assert not path.exists()
+    # Something that cannot be read as a file is no request (looked for again later).
+    path.mkdir()
+    assert read_stop_file(path) is None and not StopRequest(path).requested
 
 
 def test_the_careful_request_wins_when_several_follow_each_other(tmp_path):
@@ -570,6 +585,7 @@ def test_a_round_that_breaks_off_unexpectedly_is_waited_out(tmp_path, rounds, no
 
 def test_rounds_that_run_out_before_their_first_run_pause_the_search(tmp_path, rounds):
     def out_of_budget(session, stop):
+        session.budget.record_reported_cost(session.config.budget_usd)
         return {"stop_reason": "the dollar budget was reached"}
 
     fake = rounds(out_of_budget)
@@ -593,6 +609,23 @@ def test_a_limit_met_by_a_round_that_did_not_fail_is_not_a_researcher_out_of_ide
     session, _ = run_keep_going(config)
     assert len(fake.sessions) == 6 and len(no_waiting) == 3
     assert "trained nothing in 2 rounds" in so_far(session.log).reason
+
+
+def test_rounds_in_which_the_model_never_answered_do_not_end_the_search(
+    tmp_path, rounds, no_waiting
+):
+    def silent(session, stop):
+        return None  # "the agent finished", with no run, no tokens and no spend
+
+    fake = rounds(silent, silent, silent, tries(1), nothing)
+    config = search_config(tmp_path, baseline=True)
+    session, _ = run_keep_going(config)
+    assert not any(r.validated for r in session.log.runs().values()) or len(fake.sessions) == 6
+    # Waited out like a usage limit; had they counted as "nothing left to try",
+    # the search would have finished after the second and scored validation.
+    assert len(fake.sessions) == 6
+    assert no_waiting == [m * 60.0 for m in keepgoing.LIMIT_WAITS_MIN[:3]]
+    assert [e["why"] for e in events(config) if e["event"] == "wait"] == ["limit"] * 3
 
 
 def test_a_failure_that_waiting_does_not_cure_pauses_at_once(tmp_path, rounds, no_waiting):
@@ -710,7 +743,8 @@ def test_a_round_cut_off_by_a_crash_is_closed_on_the_next_start(tmp_path, rounds
     session, _ = run_keep_going(search_config(tmp_path))
     state = so_far(session.log)
     # The cut-off round's run and spend are in the totals, and the lock was free.
-    assert state.open_round is None and state.runs == 1 and state.usd == pytest.approx(0.4)
+    # (0.4 from the cut-off round, and a cent for each of the two that followed.)
+    assert state.open_round is None and state.runs == 1 and state.usd == pytest.approx(0.42)
     assert "This is round 2" in fake.kickoffs[0]
 
 
@@ -1087,7 +1121,12 @@ def test_a_run_cut_short_in_its_second_part_is_not_kept_as_trained(session, monk
 def test_training_is_shielded_from_ctrl_c_only_while_a_search_keeps_going(tmp_path, rounds):
     assert training._apart_from_the_console() == {}
     seen = []
-    rounds(lambda session, stop: seen.append(training._apart_from_the_console()))
+
+    def look(session, stop):
+        seen.append(training._apart_from_the_console())
+        nothing(session, stop)
+
+    rounds(look)
     run_keep_going(search_config(tmp_path))
     assert seen[0] in ({"start_new_session": True}, {"creationflags": 0x200})
     assert training._apart_from_the_console() == {}
