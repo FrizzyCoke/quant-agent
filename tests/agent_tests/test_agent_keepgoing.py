@@ -917,6 +917,11 @@ def test_the_prompt_speaks_of_rounds_only_in_a_search_that_keeps_going(tmp_path)
     assert "# A search that keeps going" in system_prompt(going)
     assert "history/tried.md" in system_prompt(going)
     assert "This is round 1 of a search" in kickoff_prompt(going)
+    # A round is told one thing about when validation is scored: at the end of
+    # the search, not of its own session.
+    assert "When the session ends, the harness takes the best" in system_prompt(plain)
+    assert "When the session ends" not in system_prompt(going)
+    assert "When the person ends the search, the harness takes the best" in system_prompt(going)
 
 
 def test_the_report_says_where_the_search_stands(session):

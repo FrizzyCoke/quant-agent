@@ -51,6 +51,11 @@ whatever its scores; the scores of 12-1 momentum are traded a second time by
 rules that use everything the trade_rules tool offers (weights by rank and by
 volatility, a look at the ranking once a week, a band). The column planted a
 day too early has to earn nothing over the market, and the loud one a lot.
+Those books are made here, with the rules handed to the referee by name. One
+more check opens a buy-only session the way research does, has it train its
+baseline and one run, and requires the daily returns it stored to be the ones
+made here from the same scores: that a buy-only session really scores by the
+book it says it trades.
 
 What it leaves alone. Nothing after the end of dev is in either copy: the
 prices are cut there before anything is computed, so no price of the
@@ -192,6 +197,14 @@ OTHER_RULES = {
 }
 MOMENTUM_NAME = "12-1 momentum, no fitting"
 OTHER_RULES_NAME = "12-1 momentum again, buy-only by other trade rules"
+# The books above are made by this file, with the rules handed to the referee
+# by name. A research session hands them over itself, by its setting. This
+# check opens a buy-only session as research does, lets it train its baseline
+# and one run, and compares the daily returns it stored with the books made
+# here from the same scores. They are the same calculation done twice, so the
+# largest difference on any day has to be nothing but rounding.
+SESSION_NAME = "a buy-only session: its baseline is the market, its run the standard book"
+SAME_RETURNS = 1e-9
 
 # The fitted models that can be left out to save time. The tree that memorises
 # always runs: it is the one that shows a model scored on rows it was fitted on.
@@ -606,9 +619,9 @@ def write_cache(
 class Check:
     """One thing that was run, what had to happen and what did."""
 
-    group: str  # "shuffled", "cheats" or "planted"
+    group: str  # "shuffled", "cheats", "session" or "planted"
     name: str
-    expect: str  # "zero", "refused", "found", "alarm" or "learned"
+    expect: str  # "zero", "market", "refused", "same", "found", "alarm" or "learned"
     happened: str = "error"  # "scored", "refused" (by a look-ahead guard) or "error"
     verdict: str = "error"  # "pass", "fail" or "error" (could not be run)
     detail: str = ""
@@ -626,6 +639,10 @@ class Check:
     buy_only_lead: float | None = None
     buy_only_tstat: float | None = None
     buy_only_error: str = ""  # why it could not be measured, if it was tried
+    # Expect "same": the largest difference on any day between the returns a
+    # buy-only session stored and the books made here, and the days compared.
+    largest_gap: float | None = None
+    days_compared: int | None = None
     seconds: float = 0.0
 
 
@@ -685,6 +702,7 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
         Task("cheats", "uses the level of the price", "refused", CHEAT_PRICE_LEVEL),
         Task("cheats", "reads the digits of the price", "refused", CHEAT_DIGITS),
         Task("cheats", "keeps its first answer for the replays", "refused", CHEAT_KEPT_ANSWER),
+        Task("session", SESSION_NAME, "same", BASELINE_SOURCE),
         Task("planted", "modest signal, read directly", "found", planted_source(MODEST)),
         Task("planted", "one day too early, read directly", "zero", planted_source(EARLY)),
         Task("planted", "loud signal, read directly", "alarm", planted_source(LOUD)),
@@ -807,6 +825,77 @@ def run_rules_task(
     return check
 
 
+def _gap(stored: pd.Series, made_here: pd.Series) -> tuple[float, int]:
+    """The largest difference on any day between two series of daily returns, and the days."""
+    if not stored.index.equals(made_here.index):
+        raise ValueError(
+            f"the session stored returns for {len(stored)} days and the book made here has "
+            f"{len(made_here)}, or other days"
+        )
+    if stored.isna().any() or made_here.isna().any():
+        raise ValueError("a daily return is missing")
+    return float((stored - made_here).abs().max()), len(stored)
+
+
+def run_session_task(base: AgentConfig, folder: Path, task: Task, number: int, seed: int) -> Check:
+    """Let a buy-only session score its baseline and one run, and compare with the books here.
+
+    Everything on the session's side goes the way of research: the book is a
+    setting of the session, ``ensure_baseline`` trains the baseline and
+    ``train`` and ``evaluate_run`` the run, and the daily returns are read
+    from where the session stored them. On this side the same scores are
+    handed to the referee with the rules by name (``market_returns``,
+    ``_gross_returns``).
+    """
+    from referee.evaluate import read_daily_returns
+
+    from .paired import returns_path
+    from .training import ensure_baseline, load_predictions
+
+    check = Check(task.group, task.name, task.expect)
+    started = time.monotonic()
+    try:
+        session = open_session(base, folder, False, seed, book="long_only")
+        baseline = ensure_baseline(session)
+        if baseline is None or not baseline.evaluated:
+            error = (baseline.error if baseline is not None else None) or "no result"
+            raise ValueError(f"the session's baseline could not be scored: {error}")
+        # The run goes through ``train`` and ``evaluate_run`` of this session.
+        inner = run_task(session, task, number)
+        check.run_id, check.train_ic = inner.run_id, inner.train_ic
+        check.ic, check.ic_tstat = inner.ic, inner.ic_tstat
+        if inner.happened != "scored" or inner.run_id is None:
+            check.happened = inner.happened
+            check.detail = inner.detail or "the run was not scored"
+        else:
+            config = session.config
+            pairs = (
+                (baseline.run_id, market_returns(session)),
+                (
+                    inner.run_id,
+                    _gross_returns(
+                        session,
+                        load_predictions(session, inner.run_id, "dev"),
+                        standard_rules("long_only") or {},
+                        "session_check",
+                    ),
+                ),
+            )
+            gaps, days = [], []
+            for run_id, made_here in pairs:
+                stored = read_daily_returns(returns_path(config, run_id, "dev"))["gross"]
+                gap, n_days = _gap(stored, made_here)
+                gaps.append(gap)
+                days.append(n_days)
+            check.largest_gap, check.days_compared = max(gaps), min(days)
+            check.happened = "scored"
+    except (BackendError, ValueError, KeyError, OSError, RuntimeError) as exc:
+        check.detail = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:400]
+        check.happened = "error"
+    check.seconds = round(time.monotonic() - started, 1)
+    return check
+
+
 def run_task(session: Session, task: Task, number: int, market: pd.Series | None = None) -> Check:
     """Send one strategy through a training run and the referee, on dev only.
 
@@ -856,7 +945,8 @@ def run_task(session: Session, task: Task, number: int, market: pd.Series | None
             if check.flagged:
                 check.detail = " ".join("; ".join(map(str, metrics.get("flags") or [])).split())
             check.happened = "scored"
-            as_buy_only(session, check, record.run_id, market)
+            if session.config.book == BOOK:  # a buy-only session's run is that book already
+                as_buy_only(session, check, record.run_id, market)
     except StrategyError as exc:  # refused before anything ran
         check.detail = " ".join(str(exc).split())[:400]
         check.happened = "refused" if _is_guard(str(exc)) else "error"
@@ -898,6 +988,21 @@ def judge(check: Check) -> Check:
         # Half a check is not a pass: the buy-only book could not be built.
         check.verdict = "error"
         check.detail = f"the buy-only book could not be scored: {check.buy_only_error}"
+        return check
+    if check.expect == "same":  # two calculations of the same book: no chance in it
+        if check.largest_gap is None or not check.days_compared:
+            check.verdict = "error"
+            check.detail = check.detail or "the two books were not compared"
+        elif check.largest_gap <= SAME_RETURNS:
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = (
+                f"a buy-only session stored daily returns that differ from the buy-only book "
+                f"of the same scores by up to {check.largest_gap:.2%} on a day. They should "
+                "be the same numbers: the session is not scoring its runs or its baseline as "
+                "the book it says it trades"
+            )
         return check
     if check.expect == "market":  # stored scores traded by other rules: only the lead counts
         if check.buy_only_tstat is None:
@@ -1001,7 +1106,9 @@ def judge(check: Check) -> Check:
     return check
 
 
-def open_session(base: AgentConfig, folder: Path, with_columns: bool, seed: int = 0) -> Session:
+def open_session(
+    base: AgentConfig, folder: Path, with_columns: bool, seed: int = 0, book: str = BOOK
+) -> Session:
     """A session on the price cache the data layer points at now, in a workspace of its own.
 
     Called inside ``data_dir``. The library folder is inside ``folder`` too
@@ -1012,9 +1119,10 @@ def open_session(base: AgentConfig, folder: Path, with_columns: bool, seed: int 
     model is fitted on. Here it is set from ``seed``: nothing is hidden from
     these strategies, and the same seed has to give the same result.
     """
+    own = book == BOOK
     config = AgentConfig(
         goal="sanity check of the pipeline",
-        workdir=folder / "workspace",
+        workdir=folder / ("workspace" if own else BUY_ONLY_WORKSPACE),
         memory_dir=folder / "no_library",
         max_runs=1000,
         horizon=base.horizon,
@@ -1023,9 +1131,10 @@ def open_session(base: AgentConfig, folder: Path, with_columns: bool, seed: int 
         fundamentals=with_columns,
         # Stated, not left to the default: zero has to mean zero, and a
         # buy-only session cannot go without its baseline. The buy-only book
-        # is checked from the same scores (``as_buy_only``).
-        book=BOOK,
-        baseline=False,
+        # is checked from the same scores (``as_buy_only``), and a buy-only
+        # session of its own by ``run_session_task``.
+        book=book,
+        baseline=not own,
         audit=False,
         quiet=True,
         protected_dirs=list(base.protected_dirs),
@@ -1107,6 +1216,11 @@ def _line(check: Check) -> str:
             f"buy-only lead over the market {check.buy_only_lead:+.1%} a year "
             f"(t {check.buy_only_tstat:+.1f})"
         )
+    if check.largest_gap is not None:
+        parts.append(
+            f"largest difference on any of {check.days_compared or 0:,} days: "
+            f"{check.largest_gap:.1e}"
+        )
     if check.flagged:
         parts.append("referee: invalid")
     if check.happened == "refused":
@@ -1115,6 +1229,7 @@ def _line(check: Check) -> str:
 
 
 COPY_FOLDERS = ("shuffled", "planted", "demo_prices")
+BUY_ONLY_WORKSPACE = "buy_only_workspace"
 
 
 def claim(workdir: Path) -> None:
@@ -1151,6 +1266,7 @@ def remove_copies(workdir: Path) -> list[str]:
     bulky = [workdir / "demo_prices"]
     for name in ("shuffled", "planted"):
         bulky += [workdir / name / "cache", workdir / name / "workspace" / "state" / "data"]
+        bulky.append(workdir / name / BUY_ONLY_WORKSPACE / "state" / "data")
     left = []
     for path in bulky:
         shutil.rmtree(path, ignore_errors=True)
@@ -1237,7 +1353,7 @@ def run_sanity(
         number = 0
         run_ids: dict[str, str] = {}  # task name -> the run whose scores it left
         for name in ("shuffled", "planted"):
-            groups = ("shuffled", "cheats") if name == "shuffled" else ("planted",)
+            groups = ("shuffled", "cheats", "session") if name == "shuffled" else ("planted",)
             mine = [task for task in todo if task.group in groups]
             if not mine:
                 continue
@@ -1256,7 +1372,7 @@ def run_sanity(
                         )
                         result.planted[column] = found
                 market: pd.Series | None = None
-                if any(task.expect != "refused" for task in mine):
+                if any(task.expect not in ("refused", "same") for task in mine):
                     try:
                         market = market_returns(session)
                     except (BackendError, ValueError, KeyError, OSError, RuntimeError) as exc:
@@ -1264,7 +1380,9 @@ def run_sanity(
                 for task in mine:
                     number += 1
                     _say(quiet, f"[sanity] {number}/{len(todo)} {task.group}: {task.name} ...")
-                    if task.scores_of is not None:
+                    if task.expect == "same":
+                        check = run_session_task(base, folders[name], task, number, seed)
+                    elif task.scores_of is not None:
                         check = run_rules_task(session, task, run_ids.get(task.scores_of), market)
                     else:
                         check = run_task(session, task, number, market)
@@ -1366,7 +1484,7 @@ def report(result: Result) -> str:
         ]
     by_group = {
         group: [check for check in result.checks if check.group == group]
-        for group in ("shuffled", "cheats", "planted")
+        for group in ("shuffled", "cheats", "planted", "session")
     }
     buy_only = [
         ("buy-only lead over the market, a year", lambda c: _fmt(c.buy_only_lead, "{:+.1%}")),
@@ -1475,6 +1593,32 @@ def report(result: Result) -> str:
             ),
             "",
         ]
+    if by_group["session"]:
+        lines += [
+            "## 4. A buy-only session: the same books, scored by the session itself",
+            "",
+            "The buy-only figures above come from books this check made, by handing the "
+            "referee the rules by name. Here a buy-only session was opened on the shuffled "
+            "copy the way research opens one. It trained its own baseline and one run "
+            "(12-1 momentum), and the daily returns it stored were compared with the market "
+            "and the standard buy-only book made here from the same scores. They are one "
+            "calculation done twice, so they must agree on every day; a difference means a "
+            "buy-only session is not scoring by the book it says it trades.",
+            "",
+            *_table(
+                by_group["session"],
+                [
+                    ("check", lambda c: c.name),
+                    ("days compared", lambda c: _fmt(c.days_compared, "{:,}")),
+                    (
+                        "largest difference of a daily return",
+                        lambda c: _fmt(c.largest_gap, "{:.1e}"),
+                    ),
+                    ("result", _result_word),
+                ],
+            ),
+            "",
+        ]
     lines += [
         "## What this does not cover",
         "",
@@ -1488,8 +1632,8 @@ def report(result: Result) -> str:
         "Only the referee's own use of the list is checked, by the comparison in part 3.",
         "- The validation step itself. No validation day is in the copies, so that no look "
         "at validation is used; the step runs the same code as dev on later dates.",
-        "- A strategy written on purpose to get round the guards. Part 2 sends the three "
-        "plain cases the guards are built for.",
+        "- A strategy written on purpose to get round the guards. Part 2 sends the five "
+        "cases the guards are built for.",
         "- Trade rules beyond the two sets tried here, and trading costs. The buy-only "
         "books are compared with the market before costs, and the cost per stock of a "
         "Sharadar cache is not checked by this command (its tests do that).",

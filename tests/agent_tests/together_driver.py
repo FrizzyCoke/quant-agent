@@ -206,11 +206,80 @@ class Researcher:
 
 def audit_script():
     fine = {"result": "ok", "why": "looked, found nothing"}
-    doubt = {"result": "concern", "why": "the result rests on announcement scores"}
-    verdict = dict(leakage=doubt, snooping=fine, bugs=fine, summary="Scorer hindsight possible.")
+    doubt = {"result": "concern", "why": AUDIT_WORDS[1]}
+    verdict = dict(leakage=doubt, snooping=fine, bugs=fine, summary=AUDIT_WORDS[0] + ".")
     return [lambda body: [tool_use(AUDIT_TOOL, **verdict)]] * 6 + [
         lambda body: [{"type": "text", "text": "done"}]
     ] * 6
+
+
+AUDIT_WORDS = ("Scorer hindsight possible", "the result rests on announcement scores")
+HELD_BACK = ("sharpe", "sharpe_gross", "cagr", "max_drawdown", "ic")
+
+
+def what_comes_next(session, cfg, overrides: dict) -> dict:
+    """Everything a researcher would be given after this search has looked at validation.
+
+    The search is over: the shortlist has validation results and an audit in
+    the log. This is what the next round in this workspace would be handed
+    (system prompt, kickoff, the history files, the research log, evaluate on
+    every run), and what a session elsewhere with --recall would be shown of
+    it. With it, the validation figures of this search in the forms they are
+    printed in (three and four decimals), without those that are also a dev
+    figure of some run, which would be found for another reason.
+    """
+    import asyncio
+
+    from agent.keepgoing import write_history
+    from agent.library import attach
+    from agent.prompts import kickoff_prompt, system_prompt
+    from agent.recall import digest, prepare_sandbox
+    from agent.recall import render_tried as recalled
+    from agent.session import Session
+    from agent.tools import ResearchTools
+
+    def said(result) -> str:
+        return "\n".join(part.get("text", "") for part in result["content"])
+
+    texts = [system_prompt(session), kickoff_prompt(session)]
+    folder = write_history(session)
+    texts += [path.read_text(encoding="utf-8") for path in sorted(folder.glob("*"))]
+    tools = ResearchTools(session)
+    texts.append(said(asyncio.run(tools.read_research_log({}))))
+    runs = session.log.runs()
+    for run_id, record in runs.items():
+        if record.status == "trained":
+            texts.append(said(asyncio.run(tools.evaluate({"run_id": run_id}))))
+
+    elsewhere = make_config(
+        cfg.workdir.parent / "next", **{**overrides, "memory_dir": cfg.memory_dir, "recall": True}
+    )
+    other = Session.create(elsewhere)
+    memory = attach(other)
+    texts += [recalled(memory), digest(other), kickoff_prompt(other)]
+    prepare_sandbox(other)
+    texts += [
+        path.read_text(encoding="utf-8")
+        for path in sorted(elsewhere.sandbox_dir.rglob("*.md"))
+        if path.is_file()
+    ]
+
+    def forms(value) -> set[str]:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+            return set()
+        return {f"{abs(value):.3f}", f"{abs(value):.4f}"}
+
+    held_back, seen_on_dev = set(), set()
+    for record in runs.values():
+        for value in (record.metrics or {}).values():
+            seen_on_dev |= forms(value)
+        for period in (record.metrics or {}).get("periods") or []:
+            for value in period.values():
+                seen_on_dev |= forms(value)
+        if record.validated:
+            for name in HELD_BACK:
+                held_back |= forms((record.validation or {}).get(name))
+    return {"view": "\n\n".join(texts), "needles": sorted(held_back - seen_on_dev)}
 
 
 def main() -> None:
@@ -248,6 +317,7 @@ def main() -> None:
         mock.stop()
 
     events = session.log.events()
+    after = what_comes_next(session, cfg, overrides)
     state = so_far(session.log)
     runs = session.log.runs()
     history = cfg.sandbox_dir / "history"
@@ -310,6 +380,9 @@ def main() -> None:
         "every_run": (history / "every_run.md").read_text(encoding="utf-8")
         if (history / "every_run.md").is_file()
         else "",
+        "next_view": after["view"],
+        "validation_figures": after["needles"],
+        "audit_words": list(AUDIT_WORDS),
         "library": [
             json.loads(path.read_text(encoding="utf-8"))
             for path in cfg.memory_dir.glob("workspaces/*.json")

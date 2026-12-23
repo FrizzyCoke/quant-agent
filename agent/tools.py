@@ -33,7 +33,7 @@ from .blendmath import (
     WEIGHT_CHOICES,
     parse_recipe,
 )
-from .book import baseline_label, rules_text
+from .book import baseline_label, is_market, rules_text
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .library import earlier_search
@@ -597,12 +597,23 @@ class ResearchTools:
                     f"{test['tstat']:.2f}. Below a t of about 1.6 a lead cannot be told from "
                     "luck, and the bar rises with every configuration you try."
                 )
-        others = {r.run_id: r for r in ([baseline] if baseline else []) + order[:1]}
+        # The market gives every stock the same score: there is no ranking to
+        # be alike. In a buy-only session the comparison is with the best run
+        # the researcher trained, also while the market is still ahead of all.
+        ranking = baseline is not None and not is_market(baseline)
+        trained = [r for r in order if not is_market(r)][:1]
+        others = {r.run_id: r for r in ([baseline] if ranking else []) + trained}
         others.pop(record.run_id, None)
         for other in others.values():
             similarity = prediction_similarity(session, record.run_id, other.run_id)
             if similarity is not None:
-                label = "the baseline" if other.baseline else "the best run so far"
+                label = (
+                    "the baseline"
+                    if other.baseline
+                    else "the best run so far"
+                    if ranking
+                    else "the best run you have trained so far"
+                )
                 lines.append(
                     f"Daily rank correlation of these scores with {label} ({other.run_id}): "
                     f"{similarity:.2f}" + (" (nearly the same bet)" if similarity > 0.9 else "")
@@ -645,8 +656,13 @@ class ResearchTools:
             f"the more you try, the more the best one is flattered by luck.{luck}"
         )
         if session.config.shortlist:
+            when = (
+                "When the person ends the search (not at the end of this round)"
+                if session.config.keep_going
+                else "When the session ends"
+            )
             lines.append(
-                f"When the session ends, the harness takes the best {session.config.shortlist} "
+                f"{when}, the harness takes the best {session.config.shortlist} "
                 "distinct configurations that beat the baseline on dev and scores them on "
                 "validation. You will not see those results."
             )

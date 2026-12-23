@@ -29,6 +29,7 @@ from agent.sanity import (
     MOMENTUM_NAME,
     OTHER_RULES_NAME,
     PLANTED_COLUMNS,
+    SESSION_NAME,
     Check,
     Grid,
 )
@@ -207,6 +208,10 @@ def rules_check(**values) -> Check:
     return Check("shuffled", "other trade rules", "market", **values)
 
 
+def session_check(**values) -> Check:
+    return Check("session", "a buy-only session", "same", **values)
+
+
 @pytest.mark.parametrize(
     ("check", "verdict"),
     [
@@ -264,6 +269,15 @@ def rules_check(**values) -> Check:
         (rules_check(happened="scored"), "error"),
         (rules_check(buy_only_error="KeyError: no scores", happened="scored"), "error"),
         (rules_check(), "error"),
+        # A buy-only session's own returns against the books made here: the
+        # same calculation twice, so any difference beyond rounding fails.
+        (session_check(largest_gap=0.0, days_compared=1800, happened="scored"), "pass"),
+        (session_check(largest_gap=1e-12, days_compared=1800, happened="scored"), "pass"),
+        (session_check(largest_gap=1e-6, days_compared=1800, happened="scored"), "fail"),
+        (session_check(largest_gap=0.0, days_compared=0, happened="scored"), "error"),
+        (session_check(happened="scored"), "error"),
+        (session_check(happened="refused"), "error"),
+        (session_check(), "error"),
     ],
 )
 def test_what_counts_as_a_pass(check, verdict):
@@ -309,12 +323,14 @@ def test_the_report_says_plainly_whether_it_passed():
 
 def test_the_models_can_be_left_out_and_the_rest_still_runs():
     every = sanity.tasks(sanity.MODEL_CHOICES)
-    assert len(every) == 17
+    assert len(every) == 18
     assert [task.expect for task in every if task.group == "cheats"] == ["refused"] * 5
     # Momentum without fitting and the tree that memorises run whatever is left out.
     without = sanity.tasks(())
-    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 11
+    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 12
     # One check trains nothing: it trades the scores of the momentum run by other rules.
+    (wired,) = [task for task in every if task.expect == "same"]
+    assert wired.name == SESSION_NAME and wired in without
     (again,) = [task for task in every if task.scores_of]
     assert again.name == OTHER_RULES_NAME and again.scores_of == MOMENTUM_NAME
     assert again.expect == "market" and again.rules["side"] == "long_only"
@@ -335,9 +351,9 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     code = sanity.main(["--demo", "--workdir", str(workdir), *small])
     out = capsys.readouterr().out
     assert code == 0, out
-    assert "Sanity check PASSED: all 17 checks" in out
+    assert "Sanity check PASSED: all 18 checks" in out
     result = json.loads((workdir / sanity.RESULT_FILE).read_text())
-    assert result["passed"] is True and len(result["checks"]) == 17
+    assert result["passed"] is True and len(result["checks"]) == 18
     assert {check["verdict"] for check in result["checks"]} == {"pass"}
     by_name = {check["name"]: check for check in result["checks"]}
     # A model that memorises its rows scores them well and dev not at all.
@@ -355,15 +371,22 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     # the market: no lead where there is nothing, a large one where the loud
     # column was planted.
     for check in result["checks"]:
-        if check["happened"] == "scored":
+        if check["happened"] == "scored" and check["expect"] != "same":
             assert check["buy_only_tstat"] is not None and not check["buy_only_error"], check
         if check["expect"] in ("zero", "market"):
             assert abs(check["buy_only_tstat"]) <= sanity.ZERO_BAND, check
     assert by_name["loud signal, read directly"]["buy_only_tstat"] > 2 * sanity.BUY_ONLY_FOUND
     other = by_name[OTHER_RULES_NAME]
     assert other["run_id"] == by_name[MOMENTUM_NAME]["run_id"] and other["ic"] is None
+    # A buy-only session opened the way research opens one stored the same
+    # daily returns, for its baseline and for its run, as the books made here.
+    wired = by_name[SESSION_NAME]
+    assert wired["largest_gap"] <= sanity.SAME_RETURNS and wired["days_compared"] > 1000
+    assert (workdir / "shuffled" / sanity.BUY_ONLY_WORKSPACE / "state").is_dir()
+    assert not (workdir / "shuffled" / sanity.BUY_ONLY_WORKSPACE / "state" / "data").exists()
     report = (workdir / sanity.REPORT_FILE).read_text()
-    assert "PASSED: all 17 checks" in report
+    assert "PASSED: all 18 checks" in report
+    assert "## 4. A buy-only session" in report
     assert "buy-only" in report and OTHER_RULES_NAME in report
     # The copies of the prices are gone; the code and the scores are kept.
     assert not (workdir / "shuffled" / "cache").exists()
@@ -868,3 +891,43 @@ def test_the_market_the_books_are_measured_against_is_the_sessions_baseline(tmp_
     ours = sanity.market_returns(session)
     assert len(ours) > 200
     pd.testing.assert_series_equal(ours, theirs, check_names=False, rtol=1e-12)
+
+
+def test_a_buy_only_session_that_scores_by_another_book_fails_the_session_check(
+    tmp_path, monkeypatch
+):
+    # The seam this check is for: a buy-only session whose runs reach the
+    # referee without the session's rules, and are scored as the referee's
+    # default long-short book. Nothing is a day early and no score leaks, so
+    # every other check passes; only the comparison with the session's own
+    # stored returns can see it.
+    from agent.session import Session
+
+    def rules_only_when_a_run_has_its_own(self, trade_rules=None):
+        return dict(trade_rules) if trade_rules else None
+
+    monkeypatch.setattr(Session, "rules_for", rules_only_when_a_run_has_its_own)
+    base = make_config(tmp_path)
+    only = ("12-1 momentum", "a buy-only session")
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=only)
+    assert not result.errors, [(c.name, c.detail) for c in result.errors]
+    by_name = {check.name: check for check in result.checks}
+    assert by_name[MOMENTUM_NAME].verdict == "pass" and by_name[OTHER_RULES_NAME].verdict == "pass"
+    wired = by_name[SESSION_NAME]
+    assert wired.verdict == "fail" and wired.largest_gap > 1e-4
+    assert "not scoring its runs or its baseline as the book it says it trades" in wired.detail
+    assert not result.passed
+
+
+def test_a_buy_only_session_whose_baseline_is_not_the_market_fails_the_session_check(
+    tmp_path, monkeypatch
+):
+    # The other half: the baseline every buy-only lead is measured against.
+    # Here it holds the market but puts it back to equal amounts every day
+    # where the session says once a month.
+    import agent.training as training
+
+    monkeypatch.setattr(training, "MARKET_RULES", {**training.MARKET_RULES, "rebalance_every": 1})
+    checks = run_only(tmp_path, "a buy-only session", models=())
+    wired = checks[SESSION_NAME]
+    assert wired.verdict == "fail" and wired.largest_gap > sanity.SAME_RETURNS

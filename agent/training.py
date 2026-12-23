@@ -657,6 +657,14 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
     Raises RequestError if the run cannot be evaluated.
     """
     record = _trained_run(session, run_id)
+    if record.data_tag != session.data_tag():
+        # A workspace can hold runs of other prices, other columns or the other
+        # kind of book. Scored or shown here, such a run would stand next to
+        # this session's baseline and be described by this session's rules.
+        raise RequestError(
+            f"{run_id} was made on other data than this session's, or as the other kind of "
+            "book, so it cannot be scored or compared here. Train it again in this session."
+        )
     if record.evaluated:
         _restore_dev_returns(session, record)
         return record, True

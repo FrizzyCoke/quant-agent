@@ -1,6 +1,6 @@
 """Command line entry point.
 
-    python -m agent.run --goal "beat 12-1 momentum after costs" --budget 2
+    python -m agent.run --goal "beat holding the market after costs" --budget 2
 
 Settings not given on the command line come from ``settings.toml`` in the
 current directory, if there is one, and otherwise from the built-in defaults.

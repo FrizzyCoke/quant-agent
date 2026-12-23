@@ -87,7 +87,7 @@ A normal session ends when its budget is used. With `--keep-going` the harness
 then starts the next one, and the next, until you stop it:
 
 ```bash
-python -m agent.run --goal "beat 12-1 momentum after costs" --workdir runs/long1 --keep-going
+python -m agent.run --goal "beat holding the market after costs" --workdir runs/long1 --keep-going
 ```
 
 Each of these sessions is a **round**: an ordinary researcher session with the
@@ -218,7 +218,8 @@ seconds at 500 configurations (the test over all of them); the comparison of
 each shortlisted configuration with every other one, at the finish, takes
 about 0.2 seconds per pair, so one to two minutes per shortlisted configuration
 at 500. Each run stores 10 to 15 MB of scores, so 500 runs are 5 to 8 GB under
-`state/runs/`.
+`state/runs/`. On the default list of 1,500 stocks expect about three times
+those times and sizes (by the number of rows; not measured).
 
 **On Windows.** Run it in PowerShell or Windows Terminal as above (paths with
 `\` work). Turn off sleep for the time it runs (`powercfg /change
@@ -543,7 +544,7 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--budget` | `2` | Hard cap on model spend, in US dollars. |
 | `--max-runs` | `20` | Hard cap on training runs. |
 | `--model` | `claude-haiku-5-5` | The researcher. Haiku is cheap enough to iterate on; try `claude-sonnet-5-6` or `claude-opus-5-6` to compare. |
-| `--rank-by` | `sharpe` | Metric that ranks configurations on dev and chooses the shortlist: `sharpe`, `ic` or `cagr`. |
+| `--rank-by` | `sharpe` | Metric that ranks configurations on dev and chooses the shortlist: `sharpe`, `ic` or `cagr`. `ic` only with `--book long_short`: the market a buy-only session is measured against has no IC, and a buy-only session refuses to start with it. |
 | `--shortlist` | `3` | How many configurations, the best on dev, are scored on validation when the session ends. `0` scores none. |
 | `--horizon` | `21` | Default label horizon in trading days (1 to 21). The agent can choose per run. |
 | `--workdir` | `agent_workspace` | Where the sandbox, log and report live. |
@@ -1451,7 +1452,7 @@ labelled as its words. It is put into the page as data, never as markup.
 ```bash
 python -m agent.sanity            # on your price cache; 15 to 20 minutes on 500 stocks
 python -m agent.sanity --demo     # on simulated prices, a few minutes
-python -m agent.sanity --models ridge,lightgbm   # leave out the slow neural net
+python -m agent.sanity --models ridge,lightgbm   # leave out the slow neural net: start with this
 python -m agent.sanity --seed 1   # another shuffle; the same seed gives the same result
 ```
 
@@ -1470,14 +1471,16 @@ return no longer depends on anything that came before. This is training on
 shuffled labels: a model may still memorise its training rows (the report
 shows its in-sample IC next to its dev IC, like training accuracy next to
 validation accuracy), and on dev it must score nothing. The 12-1 momentum
-baseline, ridge, LightGBM with smoothed scores, the neural net and a decision
-tree that memorises (through the `custom` model path) are each run; the
-baseline and the tree run even when `--models` leaves the others out, because
+strategy, ridge, LightGBM with smoothed scores, the neural net and a decision
+tree that memorises (through the `custom` model path) are each run; momentum
+and the tree run even when `--models` leaves the others out, because
 the tree is the one that shows a model scored on rows it was fitted on.
 "About zero" means the IC and the mean daily return before costs are both
-within 3.5 standard errors of zero. One number crosses that by chance about
-once in 2,000 tries and a run looks at about a dozen, so about one sound run
-in 200 fails a check here.
+within 3.5 standard errors of zero, and so is the lead over the market of the
+same scores traded buy-only (see "Both kinds of book" below). One number
+crosses that by chance about once in 2,000 tries and a run looks at about
+twenty, some of which move together, so about one sound run in 100 fails a
+check here.
 
 **2. Known cheats: each must be refused.** Five strategies that use the
 future in ways the guards are built for: the return of the days after,
@@ -1498,7 +1501,7 @@ as further columns of the panel.
 |---|---|---|
 | `sanity_modest` | the return two days later, a little: the size of a good real edge (a Sharpe of about 1.5 before costs) | the referee reports exactly the planted IC, and accepts it |
 | `sanity_early` | the return of the very next day, which is over before the referee's trade | about zero. If it earns, something is a day ahead of itself |
-| `sanity_loud` | the return two days later, far more than a real signal could (IC 0.20): what a column that knows the future looks like | the referee reports exactly the planted IC and its alarm rings; ridge, LightGBM and the neural net each learn it (50% to 110% of the planted IC) |
+| `sanity_loud` | the return two days later, far more than a real signal could (IC 0.20): what a column that knows the future looks like | the referee reports exactly the planted IC and its alarm rings; traded buy-only it leads the market by more than 6 standard errors; ridge, LightGBM and the neural net each learn it (50% to 110% of the planted IC) |
 
 "Exactly the planted IC" is a comparison of two calculations, not a
 measurement. The IC each column has with the return it is paid is worked out
@@ -1520,6 +1523,37 @@ early would teach them the early column instead. On a handful of tickers
 over a few years (12 tickers from 2015, say) the neural net can fall short of
 50% for want of rows to learn from. That is not a leak; the default `--demo`
 panel and a real cache have plenty.
+
+**Both kinds of book.** A research session is buy-only unless told otherwise
+(see [the book](#buy-only-and-long-short-the-book)), and the buy-only book is
+made by other code than the long-short one: the trade rules in
+`referee/portfolio.py`. The checks above train and score every run as the
+referee's long-short book, where zero means zero and the planted IC is known
+exactly. Each run that was scored is then traded a second time from the same
+stored scores, as the standard buy-only book (the best fifth, kept to two
+fifths, equal amounts), and compared day by day with the market: every stock
+on the list in equal amounts, which is the baseline of a buy-only session. On
+the shuffled copy the lead has to be within 3.5 standard errors of zero. The
+loud column has to lead by more than 6 (it comes out in the dozens). One more
+check trades the momentum scores by rules that use the rest of the rule code
+(weights by rank and by volatility, a look at the ranking once a week, a band)
+and must not lead the market either. The leads are taken before costs: a book
+that trades more than the market pays more, which is no sign of a fault.
+
+Those books are made by the check itself, which hands the referee the rules
+by name. A research session hands them over from its own setting, and a
+session that lost them on the way would score its runs as the referee's
+default long-short book without anything being a day early. So one more check
+opens a buy-only session on the shuffled copy the way research opens one,
+lets it train its baseline and one run, and compares the daily returns it
+stored with the market and the standard book made here from the same scores.
+They are one calculation done twice and must agree on every day. That is 16
+checks with all three models and 14 with `--models ridge,lightgbm`.
+
+The rule code deserves the extra look because it is handed the return each
+position goes on to earn, so that a book can drift with prices between two
+trades. Rules that used that return to choose what to hold would beat the
+market on shuffled prices, and only this part of the check would see it.
 
 **What it leaves alone.** The prices are cut at the end of dev before
 anything is computed, so no price of the validation years or of the sealed
@@ -1558,24 +1592,41 @@ check; anything else is left alone and the command stops.
 - What the researcher model remembers about the years it is tested on.
 - A leak smaller than the noise. The report says how small a leak the run
   could have seen: on 500 stocks over nine years, a dev IC of about 0.003.
+- Trade rules other than the two sets it trades, and the trading costs. The
+  buy-only leads are before costs, and the cost per stock (see the top-level
+  README) is only applied, not checked against anything planted. The tests of
+  `referee/portfolio.py` and `referee/costs.py` are what covers those.
+- The columns of real data a session can add (company financials, events,
+  announcement scores). The copies have prices and the planted columns only.
 
 **If a check fails.** Run it once more with another `--seed`. A leak fails
 again; a fluke does not. A failure that repeats means research results are
 not to be trusted until it is understood: the report names the check, and the
 table above says what kind of fault each one is there for. The tests in
-`tests/agent_tests/test_agent_sanity.py` break the pipeline on purpose in ten
-ways (the referee pays the signal day's return, trades a day early, uses the
-stock list of two days later, or drops companies that are about to stop
-trading; a model is fitted on the days it is scored on, seen from the
+`tests/agent_tests/test_agent_sanity.py` break the pipeline on purpose in
+fourteen ways (the referee pays the signal day's return, trades a day early,
+uses the stock list of two days later, or drops companies that are about to
+stop trading; a model is fitted on the days it is scored on, seen from the
 shuffled and from the planted side; a dev period is scored by the model of
 the period after it; scores are made from the next day's features; labels
-begin a day early; the guards are switched off) and check that the sanity
-check fails each time.
+begin a day early; the guards are switched off; the trade rules choose what
+to hold by the return it will earn; the buy-only book holds the wrong end of
+the ranking; a buy-only session scores its runs by the long-short book; its
+baseline is not the market it is said to be) and check that the sanity check
+fails each time.
 
 Run it again whenever the loader, the runner, the training code or the
 referee changes. It takes the universe, tickers, start, label horizon and
 training timeout from `settings.toml`, like a research session, and
-`--universe`, `--tickers` and `--start` override them.
+`--universe`, `--tickers` and `--start` override them. The book is not taken
+from the settings: the runs are scored long-short, traded again buy-only, and
+one buy-only session is opened, every time.
+
+**Time and memory.** The times above are for 500 stocks. On the default list
+of 1,500 expect about three times as long, and the memory of a training run on
+that list (9 to 12 GB, see the top-level README), because each check is a
+training run. `--models ridge,lightgbm` leaves out the neural net, which is
+more than half of the time.
 
 ## Tests
 
@@ -1835,11 +1886,12 @@ not take it out of the library: the tries were made either way.
 | `budget.py` | Run and dollar caps, cost from token usage. |
 | `research_log.py` | Append-only log, ranking on dev, the summary the agent reads (dev results only). |
 | `report.py` | The markdown report. |
-| `sanity.py` | `python -m agent.sanity`: runs the pipeline on a shuffled and a planted copy of the prices, where the right answer is known. Dev only; writes nothing to the real research. |
+| `sanity.py` | `python -m agent.sanity`: runs the pipeline on a shuffled and a planted copy of the prices, where the right answer is known, as a long-short and as a buy-only book. Dev only; writes nothing to the real research. |
 | `dashboard.py`, `dashboard_page.html` | `python -m agent.dashboard`: reads workspaces and writes one self-contained page of charts for the human. Scores nothing. |
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |
 | `prompts.py` | System prompt and kickoff message. |
-| `demo_data.py` | Simulated prices, and simulated company reports, for `--demo` and the tests. |
+| `column_groups.py` | The groups of columns a session can add to the prices (company financials, events, announcement scores): for each, its setting, where the data layer keeps it, and the words the prompt, the auditor and the report use. A new kind of data is one more entry here. |
+| `demo_data.py` | Simulated prices, company reports, events and announcement scores, for `--demo` and the tests. |
 | `text_scoring.py` | The fixed scoring step for company announcements: one instruction, one request per text, five numbers back. Not part of a research session; run once before `--announcements` (`python -m agent.text_scoring`). |
 
 ## Design notes
