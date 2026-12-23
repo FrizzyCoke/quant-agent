@@ -32,6 +32,7 @@ from functools import lru_cache
 from typing import Any
 
 from . import periods
+from .blend import asked_for_text, check_lines, composition_lines
 from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested
@@ -477,10 +478,12 @@ def _period_lines(session: Session, record: RunRecord, baseline: RunRecord | Non
             for fit in fits[split]
             if isinstance(fit, dict) and fit.get("start") and fit.get("fit_end")
         )
-        lines.append(
-            f"- {split.capitalize()} by period, Sharpe after costs (each period was scored by "
-            "a model fitted on the days up to the date given):"
+        how = (
+            "the members' models were fitted again before each period"
+            if record.blend is not None
+            else "each period was scored by a model fitted on the days up to the date given"
         )
+        lines.append(f"- {split.capitalize()} by period, Sharpe after costs ({how}):")
         for row in period_rows:
             # The referee names a period by its first scored day, the runner by
             # the calendar day it begins on, which is the same day or a few
@@ -520,6 +523,13 @@ def _search_table(session: Session, record: RunRecord) -> list[str]:
         mark = " (this run)" if other.run_id == record.run_id else ""
         name = other.run_id + (" (baseline)" if other.baseline else mark)
         settings = _given(other, MAX_TABLE_SETTINGS_CHARS).replace("|", "/")
+        if other.blend is not None:
+            # A blend has no code, label or horizon of its own: its members have.
+            lines.append(
+                f"| {name} | none | blend | {settings} | its members' | its members' | "
+                f"{other.smooth_halflife:g} | {_num(other.metric('sharpe'))} | {status} |"
+            )
+            continue
         lines.append(
             f"| {name} | {_code_id(session, other.run_id) or 'n/a'} | {other.model} | "
             f"{settings} | {other.target} | {other.horizon} | {other.smooth_halflife:g} | "
@@ -623,30 +633,15 @@ class Case:
     code: str  # the code inside it, comments removed, without line numbers
     noise: NoiseCheck
     search: SearchRecord
+    blend: bool = False  # the run is a blend: the code is its members'
 
 
-def build_case(session: Session, record: RunRecord) -> Case:
-    """Write the case file for one run. Raises if its code cannot be read or parsed.
-
-    Deliberately absent: ``record.hypothesis``, the notes in the log, the
-    researcher's closing summary, the name it gave the strategy file, error
-    text from its failed runs, and the comments in its code.
-    """
-    splits = session.splits
-    runs = on_data(session.log.runs(), session.data_tag())
-    baseline = latest_baseline(runs)
-    code = strip_commentary(run_source(session, record.run_id))
-    noise = validation_noise(session, record, baseline)
-    search = search_record(session, record)
+def _what_was_run(record: RunRecord) -> list[str]:
+    """The settings of a trained run and what the harness measured while training it."""
     info = record.train
     refit = info.get("validation_fit") or {}
     features = [str(name) for name in info.get("features") or []]
-
     lines = [
-        f"# Audit case: run {record.run_id}",
-        "",
-        "## What was run",
-        "",
         f"- Model: {record.model}",
         f"- Settings the researcher chose: {_given(record, MAX_SETTINGS_CHARS)}",
         "- Settings in full, defaults included: "
@@ -677,16 +672,111 @@ def build_case(session: Session, record: RunRecord) -> Case:
             "- The harness's look-ahead replay, fits for validation: "
             f"{refit.get('lookahead_check')}"
         )
-    lines += [
+    return lines
+
+
+def _code_block(code: str) -> list[str]:
+    return ["```", numbered(code), "```"]
+
+
+def _blend_parts(
+    session: Session, record: RunRecord, runs: dict[str, RunRecord], baseline: RunRecord | None
+) -> tuple[list[str], str]:
+    """What a blend is made of: the recipe, what came of it, and every member.
+
+    Returns the lines for the case file and the members' code in one piece. A
+    blend has no code of its own, so its members' code is what there is to
+    read. Members are shown with their dev results only: a member that was
+    also shortlisted has a case file of its own.
+    """
+    info = record.blend or {}
+    members = [str(name) for name in info.get("members") or []]
+    lines = [
+        "- Model: a blend. It has no code of its own. Its score for a ticker on a day is a "
+        "weighted average of the scores that other runs of this search, its members, gave "
+        "that ticker on that day, each member's scores first put on one scale within the day.",
+        f"- The recipe the researcher chose: {asked_for_text(record)}.",
+        f"- The recipe as given to the harness: {_given(record, MAX_SETTINGS_CHARS)}",
+        "- What came of it. Where a recipe leaves a choice to results (which members to keep, "
+        "fitted weights), the harness made that choice before each dev period from the daily "
+        "returns of the periods before it, and for validation from all of dev:",
+        *(f"  {line}" for line in composition_lines(record)),
+        "- Two checks the harness ran on the last dev period, which the choices for that "
+        "period were made without. The researcher was shown both:",
+        *(f"  - {line}" for line in check_lines(record)),
+        f"- Dev scores: {record.train.get('n_pred_rows')} on {record.train.get('pred_days')} days",
         "",
-        "## Strategy code",
+        "## The members",
         "",
-        "As the run executed it. The harness removed comments and docstrings; nothing "
-        "else was changed.",
+        "Each is a run of this search, trained and scored by the harness like any other, and "
+        "each passed the harness's look-ahead replay and price-level check when it was "
+        "trained. The researcher chose the pool after seeing every member's dev result in "
+        "every period, the last one included.",
+    ]
+    sources: list[str] = []
+    shown: dict[str, str] = {}  # code tag -> the member it was printed under
+    for name in members:
+        member = runs.get(name)
+        lines += ["", f"### Member {name}", ""]
+        if member is None:
+            lines.append("- Not found in the log.")
+            continue
+        code = strip_commentary(run_source(session, name))
+        lines += _what_was_run(member)
+        lines.append(f"- On dev: {_referee_line(member, 'dev')}")
+        by_period = periods.rows(member, baseline, "sharpe", "dev")
+        if len(by_period) > 1:
+            lines.append(
+                "- Dev Sharpe by period: "
+                + ", ".join(f"{row.start} {_num(row.value, 2)}" for row in by_period)
+            )
+        tag = _code_tag(code)
+        if tag in shown:
+            lines.append(f"- Code: the same as member {shown[tag]}'s, shown there.")
+            continue
+        shown[tag] = name
+        lines += [f"- Code of member {name} (tag {tag}), comments removed:", "", *_code_block(code)]
+        sources.append(f"# --- member {name} ---\n{code}")
+    return lines, "\n\n".join(sources)
+
+
+def build_case(session: Session, record: RunRecord) -> Case:
+    """Write the case file for one run. Raises if its code cannot be read or parsed.
+
+    Deliberately absent: ``record.hypothesis``, the notes in the log, the
+    researcher's closing summary, the name it gave the strategy file, error
+    text from its failed runs, and the comments in its code.
+
+    A blend has no code of its own. Its case file gives the recipe, what the
+    harness made of it period by period, and each member with its code.
+    """
+    splits = session.splits
+    runs = on_data(session.log.runs(), session.data_tag())
+    baseline = latest_baseline(runs)
+    is_blend = record.blend is not None
+    if is_blend:
+        what, code = _blend_parts(session, record, runs, baseline)
+    else:
+        code = strip_commentary(run_source(session, record.run_id))
+        what = [
+            *_what_was_run(record),
+            "",
+            "## Strategy code",
+            "",
+            "As the run executed it. The harness removed comments and docstrings; nothing "
+            "else was changed.",
+            "",
+            *_code_block(code),
+        ]
+    noise = validation_noise(session, record, baseline)
+    search = search_record(session, record)
+
+    lines = [
+        f"# Audit case: run {record.run_id}",
         "",
-        "```",
-        numbered(code),
-        "```",
+        "## What was run",
+        "",
+        *what,
         "",
         "## Referee results",
         "",
@@ -720,9 +810,12 @@ def build_case(session: Session, record: RunRecord) -> Case:
         f"{search.lookahead_rejections} were rejected by the harness for look-ahead.",
         "- Other runs whose dev scores rank the tickers almost as this one does (daily rank "
         f"correlation above {NEAR_COPY}): {', '.join(search.near_copies) or 'none'}.",
-        f"- Other runs that executed this same code with other settings: "
-        f"{', '.join(search.same_code) or 'none'}.",
     ]
+    if not is_blend:
+        lines.append(
+            f"- Other runs that executed this same code with other settings: "
+            f"{', '.join(search.same_code) or 'none'}."
+        )
     if search.baseline_similarity is not None:
         lines.append(
             "- Daily rank correlation of this run's dev scores with the baseline's: "
@@ -736,7 +829,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
         *_search_table(session, record),
         "",
     ]
-    return Case(record.run_id, "\n".join(lines), code, noise, search)
+    return Case(record.run_id, "\n".join(lines), code, noise, search, blend=is_blend)
 
 
 def audit_targets(session: Session) -> list[RunRecord]:

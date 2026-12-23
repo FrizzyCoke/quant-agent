@@ -7,9 +7,11 @@ Shared by the parent process (to reject bad requests early) and the runner.
 
 from __future__ import annotations
 
+import importlib.util
 from typing import Any
 
 from .config import MODEL_CHOICES
+from .strategy_check import OPTIONAL_IMPORTS, imported_packages
 
 LIGHTGBM_OBJECTIVES = ("regression", "regression_l1", "huber", "fair")
 MLP_ACTIVATIONS = ("relu", "tanh", "logistic")
@@ -82,6 +84,20 @@ MAX_LEAVES = 255
 MAX_MLP_LAYERS = 3
 MAX_MLP_WIDTH = 128
 MAX_ITER = 10_000
+
+
+def installed(package: str) -> bool:
+    """Whether a package strategy code may import is installed here."""
+    try:
+        return importlib.util.find_spec(package) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def missing_packages(source: str) -> dict[str, str]:
+    """Optional packages a strategy file imports that are not installed, with how to get each."""
+    wanted = imported_packages(source) & set(OPTIONAL_IMPORTS)
+    return {name: OPTIONAL_IMPORTS[name] for name in sorted(wanted) if not installed(name)}
 
 
 def _is_number(value: Any) -> bool:

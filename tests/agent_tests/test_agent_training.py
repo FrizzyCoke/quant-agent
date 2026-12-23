@@ -317,9 +317,9 @@ def build_features(prices):
     assert not outcome.ok and "Look-ahead" in outcome.message
 
 
-def test_custom_model_that_peeks_across_days_is_caught(session):
-    """Honest features, but predict() ranks each row against the whole batch,
-    so a day's score depends on later days. Only the prediction replay sees it."""
+def test_a_custom_model_is_asked_for_one_day_at_a_time(session):
+    """predict() centres its scores on everything it is handed. Handed a whole block, a day's
+    score would depend on later days. It is handed one day, so this is centring within the day."""
     source = (
         MOMENTUM
         + """
@@ -338,8 +338,76 @@ def build_model(params):
 """
     )
     outcome = train(session, request(session, source, "batch.py", model="custom", target="raw"))
-    assert not outcome.ok
-    assert "Look-ahead detected in the finished predictions" in outcome.message
+    assert outcome.ok, outcome.message
+    assert "passed" in outcome.record.train["lookahead_check"]
+    scores = load_predictions(session, outcome.record.run_id, "dev")
+    assert scores.groupby(level="date").mean().abs().max() < 1e-9
+    assert scores.groupby(level="date").std().min() > 0
+
+
+def test_a_custom_model_cannot_reach_a_later_day_through_the_rows_it_is_handed(session):
+    """A model that tries to add the feature values from two days ahead to its scores.
+
+    With a block of several days in hand it would find them two days further
+    down. It never has more than a day, so it gets the same scores as the
+    honest model next to it.
+    """
+    body = """
+import numpy as np
+
+class Model:
+    def __init__(self, peek):
+        self.peek = peek
+
+    def fit(self, x, y):
+        return self
+
+    def predict(self, x):
+        today = np.nan_to_num(x[:, 0])
+        score = -today
+        if self.peek:
+            per_day = 12
+            later = np.roll(today, -2 * per_day)
+            later[max(0, len(today) - 2 * per_day):] = 0.0
+            score = score + 0.25 * later
+        return score
+
+def build_model(params):
+    return Model(bool(params.get("peek")))
+"""
+    honest = train(
+        session, request(session, MOMENTUM + body, "peek.py", model="custom", params={"peek": 0})
+    )
+    peeking = train(
+        session, request(session, MOMENTUM + body, "peek.py", model="custom", params={"peek": 1})
+    )
+    assert honest.ok and peeking.ok, honest.message + peeking.message
+    assert honest.record.run_id != peeking.record.run_id
+    pd.testing.assert_series_equal(
+        load_predictions(session, honest.record.run_id, "dev"),
+        load_predictions(session, peeking.record.run_id, "dev"),
+    )
+
+
+def test_predict_has_to_answer_for_every_row_of_the_day(session):
+    source = (
+        MOMENTUM
+        + """
+import numpy as np
+
+class Model:
+    def fit(self, x, y):
+        return self
+
+    def predict(self, x):
+        return np.zeros(len(x) - 1)
+
+def build_model(params):
+    return Model()
+"""
+    )
+    outcome = train(session, request(session, source, "short.py", model="custom"))
+    assert not outcome.ok and "one value per row" in outcome.message
 
 
 def test_custom_models_get_arrays_not_dates(session):

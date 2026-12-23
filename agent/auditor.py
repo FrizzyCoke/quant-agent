@@ -155,7 +155,35 @@ harness's price-level check rejects the plain cases; look for ones it would miss
 """
 
 
-def system_prompt(session: Session) -> str:
+# Added to the brief when the run under review is a blend of other runs.
+BLEND = """
+# This run is a blend
+
+The run in front of you has no code of its own. The researcher named a pool of runs it had \
+trained and a recipe (keep all of them or the best few, equal, fitted or stated weights, the \
+scale, the smoothing), and the harness averaged the members' stored scores day by day. The case \
+file gives the recipe, who was in the blend in each period, and every member with its code.
+
+- What the harness settles, and you need not check again: a choice that depends on results (which \
+members are kept, fitted weights) was made before each dev period from the members' daily returns \
+in the periods before it, leaving out the last days whose returns were not yet known. The first \
+period uses the whole pool at equal weights. Validation uses the choice made on all of dev, and \
+the members' own validation scores, made by models fitted before each validation period.
+- What it cannot settle: the researcher chose the pool, any stated weights, the scale and the \
+smoothing after seeing every member's dev result in every period, the last one included. So the \
+two checks on the last dev period test the harness's choices fairly, and the researcher's own \
+choices not at all. Weigh that under snooping: stated weights with no natural value, a pool that \
+is simply the top of the dev ranking, several blends of one pool in the search table (each recipe \
+is a try), a lead over the best member that is small next to the noise yardsticks.
+- Leakage and bugs live in the members. Read each member's code as you would a single run's: a \
+fault in a member that carries weight is a fault in the blend. Name the member with the line.
+- Members that rank the tickers alike add little. A blend of near copies is one bet counted \
+several times, and its smoother result is not evidence of an edge.
+"""
+
+
+def system_prompt(session: Session, blend: bool = False) -> str:
+    """The auditor's brief. ``blend`` adds the part on a run made of other runs."""
     splits = session.splits
     note = session.backend.changing_list
     changing_list = CHANGING_LIST.format(note=note) if note else ""
@@ -209,8 +237,9 @@ recomputed on history cut at four dates and compared, the finished scores were r
 prices cut at two dates inside the scored window, the features were recomputed on prices \
 restated as if every ticker's shares had been split later (prices times a constant, volume \
 divided by it) and had to come out unchanged, and a static check rejected literal dates and \
-years, file and network access, and imports beyond numpy, pandas, scipy, sklearn, lightgbm and a \
-few standard modules. Do not spend your review repeating those. Look where they cannot see:
+years, file and network access, and imports beyond numpy, pandas, scipy, sklearn, lightgbm, \
+torch and a few standard modules. Do not spend your review repeating those. Look where they \
+cannot see:
 
 - A position in history worked out without naming a date: counting rows or days from the start \
 of the data, cumulative counters, a switch at a hard-coded row number, thresholds on price or \
@@ -219,6 +248,17 @@ volume levels that only make sense for one known period.
 pattern) and treat them differently.
 {fundamentals_checks}\
 - Look-ahead that sits between the cut dates, or in a branch the replays did not exercise.
+- A model the researcher wrote itself (model custom: build_model in the strategy file, with fit \
+and predict of its own, perhaps a neural net). fit is handed the rows of its fit window in date \
+order, their labels, and on request days, the number of each row's day counted from the start of \
+that window. predict is called by the harness once per day, in date order, with the rows of that \
+day only, so it cannot reach a later day and you need not check that. Sound uses of days: \
+grouping the rows of one day (a loss within the day), holding out the last days to stop early. \
+Unsound: days as an input to the model; behaviour that switches on the length of the fit window \
+or on how many times predict has been called, which places the model in history (each period's \
+fit window is longer than the one before); a holdout of random rows (neighbouring days share \
+overlapping labels, so it measures nothing and the model overfits); choices of size, epochs or \
+seeds with no natural value.
 - Code that reads its own docstrings or text (__doc__ and the like). Those were removed from what \
 you see, so anything kept in them is hidden from you.
 - Operations that mix tickers by accident: shift, rolling, pct_change, diff, ewm, cumsum or ffill \
@@ -230,7 +270,7 @@ that is constant or almost entirely missing, infinities, a model fitted to nothi
 to three decimals), many near-identical runs, a dev lead smaller than what luck gives that many \
 tries, an in-sample IC far above the dev IC, a result that fades from dev to validation, a dev \
 result that one period carries while the others give nothing.
-
+{BLEND if blend else ""}
 # Your three checks
 
 - leakage: does any score depend on information from after the day it is dated, or on knowledge \
@@ -345,12 +385,14 @@ def make_stop_hook(box: VerdictBox):
     return on_stop
 
 
-def build_options(session: Session, box: VerdictBox, cwd: Any, usd_cap: float) -> Any:
+def build_options(
+    session: Session, box: VerdictBox, cwd: Any, usd_cap: float, blend: bool = False
+) -> Any:
     """Everything that defines what the auditor can and cannot do."""
     cfg = session.config
     return ClaudeAgentOptions(
         model=cfg.audit_model,
-        system_prompt=system_prompt(session),
+        system_prompt=system_prompt(session, blend=blend),
         # No built-in tools at all: the case file is in the prompt.
         tools=[],
         disallowed_tools=[*NEVER_TOOLS, *FILE_TOOLS],
@@ -384,7 +426,7 @@ async def run_audit_session(
     cfg = session.config
     box = VerdictBox()
     spend = BudgetTracker(max_runs=0, max_usd=usd_cap)
-    options = build_options(session, box, cfg.audits_dir / case.run_id, usd_cap)
+    options = build_options(session, box, cfg.audits_dir / case.run_id, usd_cap, case.blend)
     error: str | None = None
     interrupted = False
     try:

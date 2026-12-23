@@ -112,6 +112,12 @@ def read_source(workdir: Path, run_id: str) -> Source:
         )
     if record.status != "trained":
         raise RerunError(f"{run_id} failed in training there, so there is nothing to repeat")
+    if record.blend is not None:
+        raise RerunError(
+            f"{run_id} is a blend of other runs ({record.strategy_file}) and has no code of "
+            "its own to repeat. Rerun the members it was made of; a blend of them is made in "
+            "a research session, with the blend tool"
+        )
 
     snapshot = there.runs_dir / run_id / SNAPSHOT
     in_sandbox = there.sandbox_dir / record.strategy_file
