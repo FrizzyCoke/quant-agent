@@ -358,6 +358,6 @@ def test_a_workspace_from_before_the_switch_is_reported_as_prices_only(plain, tm
     path.write_text("[data]\nfundamentals = true\n")
     arguments = ["--workdir", str(plain.config.workdir), "--report-only", "--settings", str(path)]
     assert main([*arguments, "--memory-dir", str(plain.config.memory_dir)]) == 0
-    assert "prices only" in capsys.readouterr().out
+    assert "without company financials" in capsys.readouterr().out
     report = plain.config.report_path.read_text()
     assert outcome.record.run_id in report and "Company financials: not used" in report

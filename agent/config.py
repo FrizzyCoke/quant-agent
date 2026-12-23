@@ -41,6 +41,10 @@ UNIVERSE_NOTES = {
     ),
 }
 
+# Groups of columns a session can add to the price panel, each behind a switch
+# of its name in AgentConfig (see agent/column_groups.py for what they are).
+COLUMN_GROUPS = ("fundamentals", "events")
+
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
 # little here, and a different model is less likely to share its blind spots.
@@ -199,6 +203,9 @@ class AgentConfig:
     # data/fundamentals.py). Off: the panel holds prices and volume only, and
     # is the same panel as before the financials existed.
     fundamentals: bool = False
+    # The same for company events, insider trades and industries (see
+    # data/events.py).
+    events: bool = False
     baseline: bool = True
     demo: bool = False
     quiet: bool = False
@@ -235,6 +242,10 @@ class AgentConfig:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
         if not 0 < self.audit_budget_usd < math.inf:
             raise ValueError("audit_budget_usd must be positive and finite")
+
+    def column_groups(self) -> tuple[str, ...]:
+        """The groups of columns this session adds to the prices, in a fixed order."""
+        return tuple(key for key in COLUMN_GROUPS if getattr(self, key))
 
     # The agent may read and write here, and nowhere else.
     @property

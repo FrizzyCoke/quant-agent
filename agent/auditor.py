@@ -155,19 +155,47 @@ harness's price-level check rejects the plain cases; look for ones it would miss
 """
 
 
+# Added to "How the result was produced" when the panel has the company events.
+EVENTS = """\
+- prices also has company events as columns ({columns}). The harness, not the strategy, \
+decides what a row holds. {rule}. So reading such a column on its own row, or on earlier rows \
+of the same ticker, is not look-ahead. The days_since_ columns are blank when there was no \
+such event in the last year; earnings_reaction is the stock's return around its latest results \
+against the median stock's, known from the trading day after the filing. sector and industry \
+are codes without meaning, reshuffled for every strategy file, given for grouping. Source: \
+{source}.
+"""
+
+# Added to the list of where to look, in the same case.
+EVENTS_CHECKS = """\
+- Events used with hindsight: a signal, or its sign, that has no argument except that it did \
+well in the years being scored. A sector or industry code used as a feature, compared with a \
+number, or treated differently from the other codes, or a group picked out by what its data \
+looks like (the largest one, the one that moves with some other series) and then favoured: \
+the codes are for grouping only, and which industries went on to do well is widely known.
+- Blank days_since_ values left as they are: the harness fills a blank with the median of the \
+day, so "no such event" becomes "an event some typical time ago". Insider amounts in dollars \
+used as levels, which mostly measure the size of the company.
+"""
+
+# What the auditor is told of each group of columns (agent/column_groups.py), by the name of
+# its switch: how the columns came about, and where to look.
+GROUP_NOTES = {"fundamentals": FUNDAMENTALS, "events": EVENTS}
+GROUP_CHECKS = {"fundamentals": FUNDAMENTALS_CHECKS, "events": EVENTS_CHECKS}
+
+
 def system_prompt(session: Session) -> str:
     splits = session.splits
     note = session.backend.changing_list
     changing_list = CHANGING_LIST.format(note=note) if note else ""
-    backend = session.backend
     fundamentals = fundamentals_checks = ""
-    if session.config.fundamentals and backend.fundamentals_columns:
-        fundamentals = FUNDAMENTALS.format(
-            columns=", ".join(backend.fundamentals_columns),
-            rule=backend.fundamentals_rule.rstrip("."),
-            source=backend.fundamentals_source.rstrip("."),
+    for group in session.column_groups():
+        fundamentals += GROUP_NOTES[group.spec.key].format(
+            columns=", ".join(group.columns),
+            rule=group.rule.rstrip("."),
+            source=group.source.rstrip("."),
         )
-        fundamentals_checks = FUNDAMENTALS_CHECKS
+        fundamentals_checks += GROUP_CHECKS[group.spec.key]
     return f"""You are an independent auditor of quantitative research. Another model, the \
 researcher, searched for a cross-sectional equity signal by writing small Python strategy files \
 and having a harness train and score them. The best few were shortlisted. You are given one of \

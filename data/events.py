@@ -300,7 +300,10 @@ def _earnings(
         hit = (sorted_keys[found] == wanted) & (position >= 0)
         return np.where(hit, close[order[found]], np.nan)
 
-    growth = np.concatenate([[0.0], np.cumsum(np.log1p(market.to_numpy(dtype="float64")))])
+    # Clipped so that a day on which the median stock lost everything (possible only in a
+    # panel of one or two tickers) does not turn every later reaction into a blank.
+    daily = np.clip(market.to_numpy(dtype="float64"), -0.99, None)
+    growth = np.concatenate([[0.0], np.cumsum(np.log1p(daily))])
     with np.errstate(divide="ignore", invalid="ignore"):
         own = close_on(last) / close_on(first) - 1
     of_market = np.exp(growth[last + 1] - growth[np.clip(first + 1, 0, None)]) - 1

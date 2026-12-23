@@ -67,7 +67,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import config as config_module
-from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
+from .column_groups import SPECS
+from .config import COLUMN_GROUPS, DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
 from .interfaces import BackendError
 from .noise import luck_allowance
 from .paired import lead_test
@@ -159,7 +160,7 @@ def how_scored(recorded: Any, splits: Splits) -> str | None:
 
 # What has to agree for a dataset scored the earlier way to be taken as the
 # prices a session has now.
-_SAME_PRICES_FIELDS = ("universe", "demo", "tickers", "first", "last", "list", "fundamentals")
+_SAME_PRICES_FIELDS = ("universe", "demo", "tickers", "first", "last", "list")
 
 
 def same_prices(dataset: dict[str, Any], now: dict[str, Any]) -> bool:
@@ -169,13 +170,15 @@ def same_prices(dataset: dict[str, Any], now: dict[str, Any]) -> bool:
     tag before dev was walked through in periods and another after. For
     results from before, "the same data" is therefore judged by what a session
     recorded about its prices: the universe, the number of tickers, the first
-    and last day, the rule for the stock list, and whether financials were
-    loaded. That cannot tell a newer download of the same list apart, which
+    and last day, the rule for the stock list, and whether financials or
+    company events were loaded. That cannot tell a newer download of the same list apart, which
     errs on the side of counting a look at validation.
     """
     if not dataset.get("exact"):
         return False
-    return all(dataset.get(name) == now.get(name) for name in _SAME_PRICES_FIELDS)
+    # A dataset described before a group of columns existed had none of it.
+    same_groups = all(bool(dataset.get(key)) == bool(now.get(key)) for key in COLUMN_GROUPS)
+    return same_groups and all(dataset.get(name) == now.get(name) for name in _SAME_PRICES_FIELDS)
 
 
 def earlier_way_note(dataset: dict[str, Any]) -> str:
@@ -270,8 +273,8 @@ def describe_dataset(session: Session) -> dict[str, Any]:
         "last": dates.max().date().isoformat(),
         # One sentence on how the tradable list is made; empty for a fixed list.
         "list": str(session.backend.changing_list or ""),
-        # Whether strategies could read the company financials.
-        "fundamentals": bool(session.config.fundamentals),
+        # Whether strategies could read the company financials, the company events.
+        **{key: bool(getattr(session.config, key)) for key in COLUMN_GROUPS},
         "source": str(session.backend.name),
     }
 
@@ -287,7 +290,7 @@ _DATASET_FIELDS = (
     "first",
     "last",
     "list",
-    "fundamentals",
+    *COLUMN_GROUPS,
 )
 
 
@@ -880,8 +883,7 @@ def dataset_line(dataset: dict[str, Any]) -> str:
         parts.append(f"about {dataset['about_per_day']} tickers a day")
     if dataset.get("first") and dataset.get("last"):
         parts.append(f"prices from {dataset['first']}")
-    if dataset.get("fundamentals"):
-        parts.append("with company financials")
+    parts += [f"with {spec.label}" for key, spec in SPECS.items() if dataset.get(key)]
     if dataset.get("note"):
         parts.append(str(dataset["note"]).rstrip("."))
     if not dataset.get("exact") and not dataset.get("note"):

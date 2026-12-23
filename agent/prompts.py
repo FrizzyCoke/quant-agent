@@ -62,6 +62,50 @@ needs a mechanism of its own, not a fix. Do not single out companies by the size
 either: a threshold in dollars picks out names as surely as a ticker does.
 """
 
+# Added to the strategy file contract when the panel has the company events.
+EVENTS_RULES = """
+`prices` also has the company events, one column each, on the same rows:
+{columns}
+{rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
+you use the close of t. Source: {source}. What this means for your code:
+- The days_since_ columns count up by the calendar and drop back to a low number (1 after a \
+filing on a weekday) on the trading day after a new filing. They are blank when the company \
+reported no such event in the last year, which is the usual case for most kinds. A blank \
+means "no event", not "unknown". Turn it into a feature on purpose, such as an indicator \
+(`days_since_trouble <= 60`) or a decay \
+(`np.exp(-days / 30)` with blanks as 0). Left blank, the harness fills in the median of the \
+day, which says "an event some typical time ago".
+- Events are rare. On most days most tickers have none of a kind, so a feature built on one \
+kind says something about few tickers, and a model can use it only next to features that cover \
+everyone. The counts (filings_90d and the insider_ columns) are zeros when nothing was filed.
+- earnings_reaction is a return. It is known from the trading day after the announcement and \
+repeats unchanged until the next one, about a quarter later. Whatever it says should fade over \
+weeks: use it together with days_since_earnings, and do not treat a reaction of three months \
+ago like one of yesterday.
+- Insider amounts in dollars are skewed and grow with the size of the company. Use the number \
+of people, or divide the dollars by the dollars traded (close * volume, averaged over some \
+months) or by marketcap when the panel has it, and rank or winsorise across the day's tickers. \
+Sales are common and mostly routine, because pay comes in shares. Purchases are rare.
+- sector and industry are for comparing a company with its peers: demean, rank or z-score a \
+feature within the group of the day, for example \
+`day = x.index.get_level_values("date")` and then \
+`x - x.groupby([day, prices["sector"]]).transform("mean")`. \
+Rows without a label drop out of such a group and need a fallback (the whole day's \
+cross-section), and so do groups of only a few tickers; industry is fine-grained, so prefer \
+sector unless the list is large. The codes are reshuffled for every strategy file and mean \
+nothing: never use one as a feature, compare it with a number, or treat one group differently \
+from another.
+- The records carry no text and no detail. One kind of event lumps different things together \
+(officer_change does not say who left or joined, agreement not what was agreed), so expect \
+weak and noisy signals.
+- The hindsight rule applies here as everywhere: take the direction of a signal from its \
+mechanism, as it would have been argued before the dev period, not from what you remember of \
+how such companies went on to do.
+"""
+
+# The text on each group of columns (agent/column_groups.py), by the name of its switch.
+GROUP_RULES = {"fundamentals": FUNDAMENTALS_RULES, "events": EVENTS_RULES}
+
 # Added when the researcher is shown the library (--recall).
 RECALL_RULES = f"""
 # Earlier research
@@ -105,19 +149,17 @@ fair test.
 """
 
 
-def fundamentals_rules_for(session: Session) -> str:
-    """The part of the contract on company financials, or "" for a session without them."""
-    backend = session.backend
-    if not session.config.fundamentals or not backend.fundamentals_columns:
-        return ""
-    columns = "\n".join(
-        f"- {name}: {meaning}" for name, meaning in backend.fundamentals_columns.items()
-    )
-    return FUNDAMENTALS_RULES.format(
-        columns=columns,
-        rule=backend.fundamentals_rule.rstrip("."),
-        source=backend.fundamentals_source.rstrip("."),
-    )
+def group_rules_for(session: Session) -> str:
+    """The parts of the contract on the groups of columns this session has, or ""."""
+    parts = []
+    for group in session.column_groups():
+        columns = "\n".join(f"- {name}: {meaning}" for name, meaning in group.columns.items())
+        parts.append(
+            GROUP_RULES[group.spec.key].format(
+                columns=columns, rule=group.rule.rstrip("."), source=group.source.rstrip(".")
+            )
+        )
+    return "".join(parts)
 
 
 def system_prompt(session: Session) -> str:
@@ -132,7 +174,7 @@ def system_prompt(session: Session) -> str:
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
     changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
-    fundamentals_rules = fundamentals_rules_for(session)
+    group_rules = group_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
     dev_periods = session.dev_periods()
@@ -185,7 +227,7 @@ volume (adjusted). It covers every ticker from the first date to the end of vali
 tickers are {session.backend.universe_note(cfg.universe)}. Return a \
 DataFrame on the same index with one numeric column per feature (at most 100). \
 See {BASELINE_FILE} for a working example.
-{changing_list_rules}{fundamentals_rules}
+{changing_list_rules}{group_rules}
 The ticker level holds opaque ids (id000, id001, ...), not names, and the ids are reshuffled for \
 every strategy file. Group by them freely; never key anything on a particular id.
 

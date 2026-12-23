@@ -32,12 +32,15 @@ What it relies on:
   its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
   read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
   ``universe_note`` describes the list in a sentence.
-* A cache may hold company financials. ``data.store.has_fundamentals()`` says
-  whether it does, ``data.loader.load_fundamentals`` takes the arguments of
+* A cache may hold more tables with one row per price row: company financials
+  and company events (``agent.column_groups`` lists them). For the
+  financials, ``data.store.has_fundamentals()`` says whether the cache has
+  them, ``data.loader.load_fundamentals`` takes the arguments of
   ``load_prices`` and returns a float table on the same (date, ticker) rows,
   and ``data.fundamentals`` has ``COLUMNS`` (name to meaning) and ``RULE``
   (one sentence on when a report reaches a row). ``meta.json`` names their
-  source under ``fundamentals``.
+  source under ``fundamentals``. The events are the same with ``events`` in
+  place of ``fundamentals``.
 """
 
 from __future__ import annotations
@@ -55,7 +58,15 @@ import pandas as pd
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
 
-from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, UNIVERSE_NOTES, Period, Splits
+from .column_groups import SPECS, GroupSpec
+from .config import (
+    COLUMN_GROUPS,
+    DEFAULT_UNIVERSE,
+    UNIVERSE_CHOICES,
+    UNIVERSE_NOTES,
+    Period,
+    Splits,
+)
 
 
 class BackendError(RuntimeError):
@@ -100,6 +111,22 @@ def _every_ticker_is_a_stock(ticker: str, group: str) -> bool:
     return group == "stocks"
 
 
+@dataclass(frozen=True)
+class ColumnGroup:
+    """A group of columns the cache has, ready to be joined to the prices.
+
+    The loader takes the arguments of ``load_fn`` of the backend and returns
+    a table on the same rows. ``columns`` maps each column to its meaning and
+    ``rule`` says, in a sentence, what keeps them free of look-ahead.
+    """
+
+    spec: GroupSpec
+    load_fn: Callable[..., pd.DataFrame]
+    source: str
+    columns: dict[str, str]
+    rule: str
+
+
 @dataclass
 class Backend:
     """Sealed-test-safe access to prices and to the referee."""
@@ -116,17 +143,23 @@ class Backend:
     # is made. The prices then have an ``in_universe`` column. Empty for a
     # fixed list.
     changing_list: str = ""
-    # Company financials, when the data has them: the loader (same arguments
-    # and rows as ``load_fn``), where they come from, the columns with their
-    # meaning, and the rule that keeps them free of look-ahead.
-    load_fundamentals_fn: Callable[..., pd.DataFrame] | None = None
-    fundamentals_source: str = ""
-    fundamentals_columns: dict[str, str] = field(default_factory=dict)
-    fundamentals_rule: str = ""
+    # The groups of columns the data has besides the prices, by the name of
+    # their switch (``agent.column_groups``). A session reads one only when
+    # it asks for it.
+    groups: dict[str, ColumnGroup] = field(default_factory=dict)
 
     @property
     def has_fundamentals(self) -> bool:
-        return self.load_fundamentals_fn is not None
+        return "fundamentals" in self.groups
+
+    @property
+    def fundamentals_source(self) -> str:
+        return self.groups["fundamentals"].source if self.has_fundamentals else ""
+
+    def active_groups(self, keys) -> list[ColumnGroup]:
+        """The groups named in ``keys`` that the data has, in the fixed order."""
+        wanted = set(keys)
+        return [self.groups[key] for key in COLUMN_GROUPS if key in wanted and key in self.groups]
 
     def universe_note(self, universe: str) -> str:
         """What a session on ``universe`` ranks, for the prompt, the tools and the report."""
@@ -156,7 +189,7 @@ class Backend:
         start: str | None = None,
         end: str | None = None,
         universe: str = DEFAULT_UNIVERSE,
-        fundamentals: bool = False,
+        groups: tuple[str, ...] = (),
     ) -> pd.DataFrame:
         """Prices of one universe up to the end of validation. Never returns test-period rows.
 
@@ -166,9 +199,10 @@ class Backend:
         against ETFs, never one against the other. ``tickers`` narrows the
         universe further; naming a ticker of the other kind is an error.
 
-        With ``fundamentals`` the panel has the company financials as further
-        columns, on the same rows. Without, it is exactly the price panel:
-        nothing about the financials is read.
+        ``groups`` names the groups of columns to add (``"fundamentals"``,
+        ``"events"``): the panel then has them as further columns, on the
+        same rows, in the fixed order of ``COLUMN_GROUPS``. Without, it is
+        exactly the price panel: nothing else is read.
         """
         if universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
@@ -193,41 +227,46 @@ class Backend:
         if outside and len(outside) == len(member):
             raise BackendError(f"the price data holds no {universe}")
         prices = prices[names.isin([ticker for ticker, inside in member.items() if inside])]
-        if fundamentals:
-            prices = self._with_fundamentals(prices, tickers, start, end_stamp)
+        unknown = sorted(set(groups) - set(COLUMN_GROUPS))
+        if unknown:
+            raise ValueError(f"groups must be among {COLUMN_GROUPS}, got {unknown}")
+        for key in COLUMN_GROUPS:
+            if key in groups:
+                prices = self._with_group(key, prices, tickers, start, end_stamp)
         return prices
 
-    def _with_fundamentals(
+    def _with_group(
         self,
+        key: str,
         prices: pd.DataFrame,
         tickers: list[str] | None,
         start: str | None,
         end: pd.Timestamp,
     ) -> pd.DataFrame:
-        """``prices`` with the company financials of the same rows as further columns."""
-        if self.load_fundamentals_fn is None:
+        """``prices`` with one group's columns of the same rows as further columns."""
+        spec = SPECS[key]
+        group = self.groups.get(key)
+        if group is None:
             raise BackendError(
-                "this session asks for company financials (--fundamentals, or fundamentals = "
-                "true in the settings file), and the price cache has none. They are built "
-                "from Sharadar's fundamentals table: python -m data.sharadar "
-                "--add-fundamentals. Or run without them."
+                f"this session asks for {spec.label} (--{key}, or {key} = true in the settings "
+                f"file), and the price cache has none. They are built from Sharadar's tables: "
+                f"{spec.build}. Or run without them."
             )
-        table = self.load_fundamentals_fn(tickers=tickers, start=start, end=end.date().isoformat())
+        table = group.load_fn(tickers=tickers, start=start, end=end.date().isoformat())
         if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
-            raise BackendError("load_fundamentals must return a frame indexed by (date, ticker)")
+            raise BackendError(f"{spec.load} must return a frame indexed by (date, ticker)")
         dates = table.index.get_level_values("date")
         table = table[dates <= end]  # belt and braces, as for the prices
         clash = sorted(set(map(str, table.columns)) & set(map(str, prices.columns)))
         if clash:
-            raise BackendError(f"the financials repeat columns of the prices: {clash}")
-        # The financials are built for one set of prices, row for row. A price
-        # row without one means they belong to other prices; joining anyway
-        # would fill the gap with missing values and hide that.
+            raise BackendError(f"the {spec.label} repeat columns already in the panel: {clash}")
+        # The table is built for one set of prices, row for row. A price row
+        # without one means it belongs to other prices; joining anyway would
+        # fill the gap with missing values and hide that.
         if not prices.index.isin(table.index).all():
             raise BackendError(
-                "the company financials in the cache were built for other prices than the "
-                "ones in it now. Build them again: python -m data.sharadar "
-                "--add-fundamentals --skip-download."
+                f"the {spec.label} in the cache were built for other prices than the ones in "
+                f"it now. Build them again: {spec.build} --skip-download."
             )
         return prices.join(table.reindex(prices.index))
 
@@ -336,7 +375,8 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
     the real ones either way.
     """
     try:
-        import data.fundamentals as financials
+        import importlib
+
         import data.loader as loader
         import data.seal as seal
         import data.store as store
@@ -379,21 +419,31 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
-    # Company financials, when the cache has them. Read only by a session
-    # that asks for them.
-    with_financials: dict[str, Any] = {}
-    if store.has_fundamentals():
+    # The groups of columns the cache has besides the prices. Each is read
+    # only by a session that asks for it.
+    groups: dict[str, ColumnGroup] = {}
+    for key, spec in SPECS.items():
+        has = getattr(store, spec.has, None)
+        if not callable(has) or not has():
+            continue
         if demo_cache is not None:
-            source = "simulated company reports (not real companies)"
+            source = spec.demo_source
         else:
-            recorded = store.read_meta().get("fundamentals")
+            recorded = store.read_meta().get(key)
             source = str((recorded if isinstance(recorded, dict) else {}).get("source") or "")
-        with_financials = {
-            "load_fundamentals_fn": loader.load_fundamentals,
-            "fundamentals_source": source or "company reports in the price cache",
-            "fundamentals_columns": dict(financials.COLUMNS),
-            "fundamentals_rule": str(financials.RULE),
-        }
+        try:
+            described = importlib.import_module(spec.module)
+            groups[key] = ColumnGroup(
+                spec=spec,
+                load_fn=getattr(loader, spec.load),
+                source=source or spec.default_source,
+                columns=dict(described.COLUMNS),
+                rule=str(described.RULE),
+            )
+        except (ImportError, AttributeError) as exc:
+            raise BackendError(
+                f"the data layer's side of the {spec.label} does not look as expected: {exc!r}"
+            ) from exc
 
     # Places strategy code must never read: the price cache (which holds the
     # sealed test file) and the referee's own code and logs.
@@ -413,5 +463,5 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         protected_dirs=protected,
         in_group_fn=universe.in_group,
         changing_list=changing_list,
-        **with_financials,
+        groups=groups,
     )
