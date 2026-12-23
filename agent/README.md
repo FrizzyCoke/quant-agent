@@ -146,6 +146,57 @@ and that binary: strategy code runs in a process with no key in its
 environment and is refused the `.env` file, the home folder and the
 repository by the sandbox.
 
+### Company financials
+
+By default a strategy sees prices and volume. With `--fundamentals` (or
+`fundamentals = true` under `[data]` in `settings.toml`) the same panel has 17
+more columns with what each company reported: sales, profit, cash flow, assets,
+debt, shares issued or bought back, and market value. That lets the researcher test ideas that
+are not versions of a price trend: is a stock cheap for what the company earns,
+is the company really profitable, are sales speeding up.
+
+```bash
+python -m data.sharadar --add-fundamentals          # once: add them to the price cache
+python -m agent.run --goal "..." --fundamentals --workdir runs/financials1
+python -m agent.run --demo --fundamentals --goal "..."   # try it on simulated companies first
+```
+
+The main README ([Company financials](../README.md#company-financials)) lists
+the columns and how the table is built. What matters for the agent:
+
+- **Each row holds only what was public before that day**: the latest report
+  filed before it, as first reported. The harness places the reports, not the
+  strategy, so the usual look-ahead checks cover these columns exactly as they
+  cover prices: when history is cut at a date, every report filed after it is
+  gone too, and a feature that changes is rejected.
+- **The researcher is told** what each column means, that these numbers change
+  about four times a year (so a one-month change of them is meaningless), to
+  build ratios instead of levels, and that choosing a signal because it is
+  known to have worked in these years is hindsight. The auditor is told the
+  same and looks for it.
+- **A session with financials is another dataset** than one without, although
+  the prices are the same. Its runs are ranked among themselves, the baseline
+  is trained again there, and `--report-only` and the other offline commands
+  pick the setting up from the workspace's log. The count of tries in the
+  report ("Earlier research") still covers both kinds, because every one of
+  them was a look at the same years.
+- **Without the flag nothing changes.** The panel, its identity and every
+  earlier result are exactly as they were before financials existed.
+- **With `--demo`** the reports are simulated like the prices, and go through
+  the real code that decides which report is known on which day.
+- **Price levels are not to be used.** The panel's `close` and `volume` are
+  adjusted backwards for every later split and dividend, so how high a close
+  stands says something about the stock's future. For a company's size the
+  researcher is told to use `marketcap`, which is built from the traded price,
+  and the auditor looks for a financial figure divided by `close`. The check
+  that cuts history at a date cannot see this, so here the words are the guard.
+- **Memory and time.** The panel has 17 more columns. Measured here on a made-up
+  panel of the real size (5.2 million rows), validation phase: a ridge on
+  momentum features took 22 s and 1.8 GB on prices alone and 27 s and 2.8 GB
+  with the financials loaded; a ridge on financial ratios 81 s and 3.6 GB; a
+  LightGBM on them 166 s and 3.6 GB. That is inside the default 300 s, but a
+  slower machine may need a higher `--train-timeout`.
+
 ### Options
 
 The defaults are the built-in ones. `settings.toml` can change each of them.
@@ -163,10 +214,11 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--workdir` | `agent_workspace` | Where the sandbox, log and report live. |
 | `--universe` | `stocks` | What is ranked: `stocks` or `etfs`. One session ranks one kind; see "Stocks and ETFs" above. |
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
+| `--fundamentals` | off | Give strategies the company financials next to the prices. The cache must have them (`python -m data.sharadar --add-fundamentals`); with `--demo` they are simulated. `--no-fundamentals` turns it off over a settings file that has it on. See [Company financials](#company-financials). |
 | `--max-turns` | `200` | Safety cap on agent turns. |
 | `--train-timeout` | `300` | Seconds allowed per training run. |
 | `--no-baseline` | off | Skip the 12-1 momentum baseline. `--baseline` turns it back on over a settings file that has it off. |
-| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, demo), unless a flag says otherwise. |
+| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
 | `--no-audit` | off | Skip the audit of the shortlist when the session ends. `--audit` turns it back on over a settings file that has it off. |
 | `--audit-model` | `claude-opus-5-5` | The auditor. A stronger model than the researcher's, and a different one, on purpose: it reads a few short case files, so it costs little, and it is less likely to share the researcher's blind spots. |
@@ -439,6 +491,7 @@ score dated t trades at the close of t+1.
 | Tuning to validation | The agent never sees a validation result: not from `evaluate`, not from the log tools, not in a later session. The daily validation returns the referee saves are kept in the harness's state folder, which the agent's file tools cannot reach and strategy code may neither read nor write. Validation is scored by the harness after the agent has stopped, for a shortlist chosen on dev. The refit that produces validation scores runs in a process of its own whose output, errors included, is never passed to the agent, so strategy code cannot report what it saw in validation-period prices through an error message. The process whose output the agent does see is given no prices from after dev. See "Fit, dev, validation" above. |
 | Using what the LLM remembers (hindsight) | Strategy code sees tickers as shuffled ids, so a table of "stocks that did well" has nothing to attach to. The shuffle depends on a secret kept outside the sandbox and on the strategy file's text, so an id learned in one run does not carry to an edited file. The static check rejects date-like text (`"2020-02-20"`, `"2020"`), any number from 1900 up or text with digits passed to a date function (`pd.Timestamp`, `to_datetime`, ...), and attributes that read the year or the absolute date (`.year`, `.strftime`, `.to_period`, `.asi8`, ...). Month, quarter and weekday stay available. |
 | Look-ahead | Two replay checks on every fit, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the window the model is fitted on, the middle of the window that is scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, model, smoothing) on prices cut at two dates inside the scored window and compares the finished scores. Both are done for the dev fit and again for the refit that is scored on validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
+| Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
 | A leaky label | The agent cannot define the label. Labels are built from prices inside the window being fitted (fit for the dev scores, train for the validation scores), so nothing from the scored window enters a fit. |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
 | Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. |
@@ -555,7 +608,7 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 660 tests in all, around ten minutes (every training run in them is two
+About 740 tests in all, ten to fifteen minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
@@ -734,7 +787,7 @@ not take it out of the library: the tries were made either way.
 | `report.py` | The markdown report. |
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |
 | `prompts.py` | System prompt and kickoff message. |
-| `demo_data.py` | Simulated prices for `--demo` and the tests. |
+| `demo_data.py` | Simulated prices, and simulated company reports, for `--demo` and the tests. |
 
 ## Design notes
 

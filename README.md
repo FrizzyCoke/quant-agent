@@ -8,7 +8,8 @@ decides whether they are any good, and is built so that it is hard to fool by ac
 Read-only research. Nothing here places trades.
 
 ```
-data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list)
+data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list),
+               and company financials as they were known on each day (Sharadar)
 referee/       locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
 agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
@@ -378,6 +379,10 @@ backtest lies. There are two guards.
 
    The function must be deterministic (fix random seeds).
 
+Company financials have a guard of their own, because their look-ahead does not come from a
+shifted column: it comes from *when a number became public*. See
+[Company financials](#company-financials).
+
 ## Data
 
 `python -m data.download` fetches adjusted daily bars from 2010 for the 50 tickers in
@@ -466,6 +471,106 @@ Things to know:
   classification as of today. The -30% is a convention. And a list of the most traded stocks is
   not an index anyone published.
 
+### Company financials
+
+Prices tell how a stock moved. Financials tell how the company is doing: what it sold, what it
+earned, what it owns and owes. `python -m data.sharadar --add-fundamentals` adds them to a
+Sharadar cache, as a second table with one row per row of the prices. They come from Sharadar's
+[fundamentals table](https://sharadar.com/docs/fundamentals), which is in the **Fundamentals**
+and **Bundle** plans (full history) and not in Prices.
+
+```bash
+# The cache was built from prices alone. Add the financials without touching the prices:
+python -m data.sharadar --add-fundamentals
+# Or, starting from nothing: download and build prices and financials together.
+python -m data.sharadar --fundamentals
+# Then let the research agent use them (or set fundamentals = true in settings.toml):
+python -m agent.run --goal "..." --fundamentals --workdir runs/financials1
+```
+
+**The rule that matters: a number may be used only from the moment the public could read it.**
+A company's third quarter ends in September, the report is filed weeks later, and sometimes the
+company corrects it a year after that. A backtest that uses the September numbers in October, or
+the corrected numbers at any time, has seen the future. So:
+
+- **A report counts from the day after it was filed.** A row dated `t` holds the latest report
+  filed *before* `t`. Filings can arrive after the market has closed, so the filing day itself is
+  not used.
+- **As first reported.** Sharadar keeps each report twice: as filed at the time (dimensions ARQ
+  and ART, dated by the day of the SEC filing), and as later restated (MRQ, MRT, dated by the end
+  of the quarter). Only the first kind is ever read.
+- **Never older news over newer.** A late report for a quarter that an earlier filing has already
+  moved past does not replace the newer numbers, and a second filing for the same quarter is
+  ignored: the first one stands.
+- **Old reports expire.** 550 days after a company's last filing its columns go blank, so a
+  company that has stopped reporting does not look cheap forever on its last good year.
+- **Checked on the finished table.** The build hides every report filed on or after a date,
+  builds the table again, and compares, for a sample of 200 tickers at three dates
+  (`data.fundamentals.check_point_in_time`). A table that fails is not written.
+- **Sealed like the prices.** Rows from 2024 on go into a file of their own behind the same seal,
+  and the build prints counts for the open period only.
+
+The columns (`data.fundamentals.COLUMNS`), all in US dollars:
+
+| Column | What it is |
+| --- | --- |
+| `revenue`, `gp`, `opinc`, `netinc`, `ncfo`, `capex` | Sales, gross profit, operating income, net income to common shareholders, cash flow from operations and capital expenditure (negative when the company spends), each summed over the last four reported quarters |
+| `revenue_q`, `netinc_q` | Sales and net income of the latest reported quarter alone |
+| `revenue_q_yago`, `netinc_q_yago` | The same two for the same quarter one year earlier, as first reported |
+| `assets`, `equity`, `debt`, `cash` | Balance sheet at the end of the latest reported quarter |
+| `share_change` | Shares outstanding on the latest report over those of the same quarter one year earlier, minus 1. Positive when the company issued shares, negative when it bought back |
+| `marketcap` | Market value: shares outstanding times that day's traded price. The only money column that changes every day |
+| `days_since_report` | Calendar days since the latest report was filed |
+
+```python
+from data.loader import load_fundamentals, load_prices, with_fundamentals
+
+panel = with_fundamentals(load_prices(), load_fundamentals())
+earnings_yield = panel["netinc"] / panel["marketcap"]   # how cheap a stock is for what it earns
+```
+
+Things to know:
+
+- **The prices do not change.** `--add-fundamentals` builds the prices again in memory from the
+  files in `data/raw/sharadar/`, checks that they are the prices in the cache, and writes only
+  the two financials files. Results made on the cache stay comparable. This needs the price
+  files the cache was built from. If they were downloaded again since, the prices differ, the
+  command says so and writes nothing; `python -m data.sharadar --skip-download --fundamentals`
+  then builds both from the files you have, as a new dataset.
+- **Nothing reads them unless asked.** A research session without `--fundamentals` works on
+  exactly the price panel it had before, and counts as the same dataset. A session with them
+  counts as another dataset, so the two are ranked apart. Their tries are still counted
+  together in the report's "Earlier research" line.
+- **Market value needs the traded price.** The cache's closes are scaled down in the past for
+  dividends paid since, so shares times the cache's close would understate what a company was
+  worth. The build takes the close adjusted for splits only from the raw price file. It also
+  compares its own market value on each filing day with Sharadar's, and warns if many differ,
+  which happens when the two files were downloaded on different days with a split in between.
+- **There is no share count column, on purpose.** Sharadar states share counts on today's split
+  basis: a company that split four for one in 2022 shows four times its real count in 2015. So
+  the size of the number says which companies split later, and those are the ones whose price
+  rose. `marketcap` and `share_change` do not depend on the basis. The same is true of the
+  cache's own `close` and `volume`: they are adjusted backwards for later splits and dividends,
+  so only their changes over time are safe to use, never how high they stand. The look-ahead
+  check that cuts the data off at a date cannot see this, because the adjustment is already in
+  the numbers. The researcher is told, and its auditor looks for it.
+- **A filing is later than the news.** Companies usually announce results in a press release
+  days or weeks before the formal filing, and the price moves then. The financials here become
+  visible at the filing, so the first reaction is over by the time a strategy sees the numbers.
+  That is the safe side: it cannot see the future, and it misses the first move.
+- **What Sharadar does to the numbers.** "As reported" is Sharadar's reading of the original
+  filing. Where it later fixes an error of its own, the history changes without a trace here.
+  Some lines do not exist for some businesses (a bank has no gross profit in the usual sense),
+  and Sharadar writes 0 for some lines a company did not report.
+- **Hindsight is worse here than with prices.** How cheap, profitable and fast-growing companies
+  fared in the last ten years is widely known, to an LLM too. A researcher that "discovers"
+  that expensive growth stocks beat cheap ones between 2017 and 2020 has remembered, not
+  found. The agent is told to argue from mechanisms and its auditor to look for this, but only
+  data from after the model's training is free of it.
+- **Size.** For a cache of about 5 million rows the financials build took 5 seconds and the
+  two files about 130 MB here, on made-up reports of the real size. The time goes to building
+  the prices again (about two minutes) and to the download.
+
 ## Baselines
 
 `python -m baselines.run` scores three reference strategies on the validation split
@@ -508,6 +613,10 @@ A research result is interesting only if it beats these on the same split.
   stock from its price history or work out the date by counting days from the start of the data.
   Only data from after the model's training cutoff is free of this. Until a result has held up on
   such data, treat it as a hypothesis.
+- **Financials arrive late and are known to everyone.** See
+  [Company financials](#company-financials): reports are used from the day after the formal
+  filing, which is after the market's first reaction, and value, quality and growth are the
+  best-known signals there are, so any edge left in them is small.
 - **Costs are simple.** A flat cost per dollar traded. No market impact, no borrow fees on shorts,
   no interest on cash, zero risk-free rate.
 - **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.

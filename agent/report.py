@@ -658,6 +658,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
+        f"- Company financials: {financials_line(session)}",
         f"- Splits: {splits.describe()}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",
@@ -910,6 +911,17 @@ def set_aside_report(session: Session) -> Path | None:
         number += 1
     path.rename(kept)
     return kept
+
+
+def financials_line(session: Session) -> str:
+    """Whether strategies could read the company financials, and under which rule."""
+    backend = session.backend
+    if not session.config.fundamentals:
+        return "not used. Strategies saw prices and volume only."
+    return (
+        f"available to strategies, next to prices and volume. {backend.fundamentals_rule}. "
+        f"Source: {backend.fundamentals_source.rstrip('.')}."
+    )
 
 
 def write_report(session: Session, outcome: dict[str, Any] | None = None) -> str:

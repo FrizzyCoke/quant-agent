@@ -171,12 +171,24 @@ def describe_dataset(session: Session) -> dict[str, Any]:
         "last": dates.max().date().isoformat(),
         # One sentence on how the tradable list is made; empty for a fixed list.
         "list": str(session.backend.changing_list or ""),
+        # Whether strategies could read the company financials.
+        "fundamentals": bool(session.config.fundamentals),
         "source": str(session.backend.name),
     }
 
 
 # What the library keeps of that. Not the source: it is a path on someone's disk.
-_DATASET_FIELDS = ("tag", "universe", "demo", "splits", "tickers", "first", "last", "list")
+_DATASET_FIELDS = (
+    "tag",
+    "universe",
+    "demo",
+    "splits",
+    "tickers",
+    "first",
+    "last",
+    "list",
+    "fundamentals",
+)
 
 
 def finite(value: Any) -> float | None:
@@ -733,6 +745,8 @@ def dataset_line(dataset: dict[str, Any]) -> str:
         parts.append(f"about {dataset['about_per_day']} tickers a day")
     if dataset.get("first") and dataset.get("last"):
         parts.append(f"prices from {dataset['first']}")
+    if dataset.get("fundamentals"):
+        parts.append("with company financials")
     if dataset.get("note"):
         parts.append(str(dataset["note"]).rstrip("."))
     if not dataset.get("exact") and not dataset.get("note"):

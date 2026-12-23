@@ -259,7 +259,15 @@ class ResearchTools:
         view_dates = view.index.get_level_values("date")
         n_tickers = view.index.get_level_values("ticker").nunique()
         daily = view["close"].groupby(level="ticker").pct_change()
-        missing = {col: int(view[col].isna().sum()) for col in view.columns}
+        # The company financials, when the session has them, are described
+        # in a block of their own below.
+        financials = [
+            col
+            for col in view.columns
+            if session.config.fundamentals and col in backend.fundamentals_columns
+        ]
+        price_columns = [col for col in view.columns if col not in financials]
+        missing = {col: int(view[col].isna().sum()) for col in price_columns}
         lines = [
             f"Source: {backend.name}",
             f"Splits: {splits.describe()}",
@@ -269,7 +277,7 @@ class ResearchTools:
             "Tickers: names are hidden. Strategy code sees opaque ids (id000, id001, ...) "
             "that are reshuffled for every strategy file, so nothing can be keyed on which "
             "company a row belongs to.",
-            f"Columns: {', '.join(map(str, view.columns))} (index: date, ticker)",
+            f"Columns: {', '.join(map(str, price_columns))} (index: date, ticker)",
             f"Missing values per column: {missing}",
             "Daily close-to-close returns: "
             f"mean {daily.mean():.5f}, std {daily.std():.4f}, "
@@ -282,7 +290,7 @@ class ResearchTools:
             last_day = view[view_dates == view_dates.max()]
             hidden, _ = hide_tickers(last_day, self._preview_seed)
             lines.append(f"First {min(rows, len(hidden))} rows of the last day (ids are examples):")
-            lines.append(hidden.head(rows).round(4).to_string())
+            lines.append(hidden[price_columns].head(rows).round(4).to_string())
         lines.append(
             "Strategy code receives this panel (all tickers, from the first date to the end "
             "of validation) as the `prices` argument of build_features."
@@ -297,6 +305,21 @@ class ResearchTools:
                 "scores, tradable rows only, and a ticker has no rows before it first came "
                 "into view or after it stopped trading."
             )
+        if financials:
+            tradable = view
+            if UNIVERSE_COLUMN in view.columns:
+                tradable = view[view[UNIVERSE_COLUMN].astype(bool)]
+            filled = tradable[financials].notna().mean() if len(tradable) else {}
+            lines.append(
+                f"Company financials: {len(financials)} more columns on the same rows. "
+                f"{backend.fundamentals_rule}. Source: {backend.fundamentals_source.rstrip('.')}. "
+                "Money is in US dollars. Each column, with the share of tradable rows in this "
+                "selection that have a value:"
+            )
+            lines += [
+                f"  {col}: {backend.fundamentals_columns[col]} ({filled.get(col, 0.0):.0%})"
+                for col in financials
+            ]
         return _result("\n".join(lines))
 
     # ------------------------------------------------------------------

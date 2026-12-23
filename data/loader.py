@@ -1,4 +1,7 @@
-"""Load cached prices. This is the only way research code should read prices."""
+"""Load cached prices, and company financials when the cache has them.
+
+This is the only way research code should read either.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +38,60 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
         or ``end`` on or after ``TEST_START``, raises ``SealedTestError``
         unless the human owner has unsealed it.
     """
+    return _select(
+        store.read_open_prices,
+        lambda: store.read_sealed_prices("load test-period prices"),
+        tickers,
+        start,
+        end,
+        include_test,
+    )
+
+
+def load_fundamentals(
+    tickers=None, start=None, end=None, *, include_test: bool = False
+) -> pd.DataFrame:
+    """Return company financials as they were known on each day, indexed by (date, ticker).
+
+    One row per row of ``load_prices``, with the columns described in
+    ``data.fundamentals.COLUMNS``. A row dated t holds only what had been
+    filed before t, as first reported, so it can be used like a price of
+    that day. The arguments, and the seal on the test period, are those of
+    ``load_prices``. Raises ``FileNotFoundError`` when the cache has no
+    financials.
+    """
+    return _select(
+        store.read_open_fundamentals,
+        lambda: store.read_sealed_fundamentals("load test-period financials"),
+        tickers,
+        start,
+        end,
+        include_test,
+    )
+
+
+def with_fundamentals(prices: pd.DataFrame, fundamentals: pd.DataFrame) -> pd.DataFrame:
+    """The prices with the financials as further columns, row for row.
+
+    The financials are built for one set of prices. If a row of ``prices``
+    has no row in ``fundamentals``, the two do not belong together and a
+    ``ValueError`` says so: joining them anyway would fill the gap with
+    missing values and hide that the financials are stale.
+    """
+    clash = sorted(set(prices.columns) & set(fundamentals.columns))
+    if clash:
+        raise ValueError(f"the financials repeat columns of the prices: {clash}")
+    if not prices.index.isin(fundamentals.index).all():
+        raise ValueError(
+            "the company financials in the cache were built for other prices than the ones "
+            "in it now. Build them again: `python -m data.sharadar --add-fundamentals "
+            "--skip-download`."
+        )
+    return prices.join(fundamentals.reindex(prices.index))
+
+
+def _select(read_open, read_sealed, tickers, start, end, include_test: bool) -> pd.DataFrame:
+    """Rows of a cached (date, ticker) table, with the test period behind its seal."""
     start = None if start is None else pd.Timestamp(start)
     end = None if end is None else pd.Timestamp(end)
     if start is not None and end is not None and start > end:
@@ -42,27 +99,27 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
 
     reaches_test = any(bound is not None and bound >= TEST_START for bound in (start, end))
     if include_test or reaches_test:
-        sealed = store.read_sealed_prices("load test-period prices")  # refuses while sealed
-        prices = pd.concat([store.read_open_prices(), sealed])
+        sealed = read_sealed()  # refuses while sealed
+        table = pd.concat([read_open(), sealed])
     else:
-        prices = store.read_open_prices()
-    prices = prices.sort_index()
+        table = read_open()
+    table = table.sort_index()
 
     if tickers is not None:
         tickers = [tickers] if isinstance(tickers, str) else list(tickers)
-        available = prices.index.get_level_values("ticker")
+        available = table.index.get_level_values("ticker")
         unknown = sorted(set(tickers) - set(available))
         if unknown:
             raise ValueError(f"tickers not in the cache: {unknown}")
-        prices = prices[available.isin(tickers)]
+        table = table[available.isin(tickers)]
 
-    dates = prices.index.get_level_values("date")
-    keep = np.ones(len(prices), dtype=bool)
+    dates = table.index.get_level_values("date")
+    keep = np.ones(len(table), dtype=bool)
     if start is not None:
         keep &= dates >= start
     if end is not None:
         keep &= dates <= end
-    return prices[keep]
+    return table[keep]
 
 
 def tradable(prices: pd.DataFrame) -> pd.DataFrame | None:

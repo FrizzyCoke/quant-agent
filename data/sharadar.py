@@ -2,6 +2,10 @@
 
 Run:  python -m data.sharadar                  download the files, then build the cache
       python -m data.sharadar --skip-download  build from files already in data/raw/sharadar
+      python -m data.sharadar --add-fundamentals
+                                               add company financials to the cache that is
+                                               there, without changing its prices
+      python -m data.sharadar --fundamentals   download and build prices and financials
 
 The Yahoo cache (data/download.py) holds 40 companies that are large today. A
 list picked that way has survivorship bias: every company on it is known, with
@@ -38,6 +42,24 @@ The result is written to the usual cache (``data.store``), with one more
 column, ``in_universe``. The loader, the referee and the research agent read
 it from there.
 
+Company financials
+------------------
+Sharadar's fundamentals table (https://sharadar.com/docs/fundamentals, in the
+Fundamentals and Bundle plans, not in Prices) has what each company reported
+every quarter. ``--add-fundamentals`` and ``--fundamentals`` turn it into a
+daily table next to the prices, with what was known of each company on each
+day (``data.fundamentals`` has the rules and the columns). Only the rows
+Sharadar marks "as reported" are read (dimensions ARQ and ART): the numbers
+of the original filing, dated by the day it was filed with the SEC. The rows
+that include later corrections (MRQ, MRT) are never read.
+
+``--add-fundamentals`` leaves the prices alone. It builds them again in
+memory from the files in data/raw/sharadar, checks that they are the prices in
+the cache, and writes only the two financials files. So a cache keeps its
+identity, and results made on it stay comparable. It needs the price files
+the cache was built from: if they were downloaded again since, the prices
+differ and the command says so.
+
 The data is licensed for personal use. It must not be committed or shared
 (data/raw and data/cache are in .gitignore), and under Sharadar's terms a
 subscriber who paid for less than twelve months deletes both folders within 30
@@ -64,6 +86,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from data import fundamentals as financials
 from data import store
 from data.checks import check_prices, format_report
 from data.seal import TEST_START
@@ -76,6 +99,19 @@ PRICE_TABLE = "stocks"
 # Tables downloaded whole, after the ticker list. The small one goes first, so
 # that a wrong key or plan fails before the large one starts.
 WHOLE_TABLES = ("actions", "stocks")
+# What each company reported, quarter by quarter. Not in the Prices plan.
+FUNDAMENTALS_TABLE = "fundamentals"
+# Sharadar's "as reported" views of that table: the numbers of the original
+# filing, dated by the filing day. ARQ is one quarter, ART the last four
+# quarters together. The other dimensions (MRQ, MRT, MRY) include later
+# restatements and are dated by the end of the period, so they are never read.
+QUARTER_DIMENSION, TRAILING_DIMENSION = "ARQ", "ART"
+# Name of the helper column that carries the close adjusted for splits only
+# out of ``build``, for the market value of a company. It is not stored.
+SPLIT_CLOSE = "split_close"
+# A report's own market value (Sharadar's, on the filing day) and ours may
+# differ by this much before the report counts as a mismatch.
+MARKETCAP_TOLERANCE = 0.05
 PAGE_ROWS = 100_000  # the most rows Sharadar's query interface returns at a time
 _MAX_PAGES = 20
 SOURCE = "Sharadar"
@@ -108,6 +144,12 @@ DELISTING_MATCH_DAYS = 31
 
 CHUNK_ROWS = 1_000_000
 _PROGRESS_BYTES = 100 * 1024 * 1024
+
+
+_NO_KEY = (
+    f"No Sharadar API key found. Put {KEY_ENV_VAR}=... in .env (see .env.example) or set the "
+    f"{KEY_ENV_VAR} environment variable. The key is on your account page at sharadar.com."
+)
 
 
 class SharadarError(RuntimeError):
@@ -168,7 +210,8 @@ def _response(table: str, key: str, query: dict, opener) -> Iterator:
             said = ""
         hint = ""
         if error.code in (401, 403):
-            hint = " Check the key, and that the plan is Prices or Bundle with full history."
+            plan = "Fundamentals or Bundle" if table == FUNDAMENTALS_TABLE else "Prices or Bundle"
+            hint = f" Check the key, and that the plan is {plan} with full history."
         raise SharadarError(
             f"Sharadar refused the '{table}' download (HTTP {error.code}). "
             f"{_scrub(said, key)}{hint}".strip()
@@ -275,6 +318,11 @@ def download_tickers(key: str, directory: Path, *, opener=None) -> Path:
         part.unlink(missing_ok=True)
 
 
+def has_raw(directory: Path, table: str) -> bool:
+    """Whether the downloaded file of a table is there."""
+    return any((directory / f"{table}{ending}").is_file() for ending in (".csv.zip", ".csv"))
+
+
 def find_raw(directory: Path, table: str) -> Path:
     """The downloaded file of a table: ``<table>.csv.zip`` or ``<table>.csv``."""
     for name in (f"{table}.csv.zip", f"{table}.csv"):
@@ -303,7 +351,25 @@ def _open_csv(path: Path) -> Iterator:
 
 
 # Columns read as text. Everything else is a number.
-_TEXT_COLUMNS = frozenset({"ticker", "date", "action", "table", "category"})
+_TEXT_COLUMNS = frozenset(
+    {
+        "ticker",
+        "date",
+        "action",
+        "table",
+        "category",
+        "dimension",
+        "datekey",
+        "reportperiod",
+        "calendardate",
+    }
+)
+
+
+def _column_names(path: Path) -> set[str]:
+    """The names of a table's columns, lower case."""
+    with _open_csv(path) as handle:
+        return {str(name).strip().lower() for name in pd.read_csv(handle, nrows=0).columns}
 
 
 def _chunks(path: Path, wanted: tuple[str, ...], chunk_rows: int = CHUNK_ROWS) -> Iterator:
@@ -482,12 +548,20 @@ def point_in_time_universe(
 
 # --- the price panel ------------------------------------------------------------
 def read_bars(
-    path: Path, member: pd.DataFrame, in_view: pd.DataFrame, start: pd.Timestamp
+    path: Path,
+    member: pd.DataFrame,
+    in_view: pd.DataFrame,
+    start: pd.Timestamp,
+    *,
+    split_close: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     """Adjusted daily bars of every (day, ticker) that is in view, from ``start`` on.
 
     Returns the long (date, ticker) table with the cache's columns plus
     ``in_universe``, and counts of the rows that were repaired or dropped.
+    With ``split_close`` the table has one more column, ``SPLIT_CLOSE``: the
+    close adjusted for splits only, which the financials need and the cache
+    does not store.
     """
     calendar = in_view.index
     kept = in_view.columns[in_view.to_numpy().any(axis=0)]
@@ -527,6 +601,8 @@ def read_bars(
         bars["close"] = adjusted
         bars["volume"] = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
         bars[store.UNIVERSE_COLUMN] = member_at[position, code]
+        if split_close:
+            bars[SPLIT_CLOSE] = close.astype("float32")
         piece = pd.DataFrame(bars)
         piece.insert(0, "ticker", kept[code])
         piece.insert(0, "date", calendar[position])
@@ -603,7 +679,10 @@ def add_delisting_bars(
             [pd.DatetimeIndex(ended["bar_date"]), ended["ticker"]], names=store.INDEX_NAMES
         ),
     )
-    combined = pd.concat([prices, bars[prices.columns]]).sort_index()
+    # A helper column the prices may carry (``SPLIT_CLOSE``) is missing on these
+    # bars. Same types on both sides, so that the missing column decides none.
+    bars = bars.reindex(columns=prices.columns).astype(prices.dtypes.to_dict())
+    combined = pd.concat([prices, bars]).sort_index()
     return combined, ended[table_columns].reset_index(drop=True)
 
 
@@ -614,11 +693,14 @@ def build(
     size: int = DEFAULT_SIZE,
     watchlist: int | None = None,
     categories: tuple[str, ...] = CATEGORIES,
+    split_close: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     """Build the price panel from the downloaded files in ``directory``.
 
     Returns the long (date, ticker) table, ready for ``store.save_prices``,
-    and a summary of how it was made.
+    and a summary of how it was made. With ``split_close`` the table carries
+    the helper column ``SPLIT_CLOSE`` (see ``read_bars``), to be taken off
+    before it is saved.
     """
     start_stamp = pd.Timestamp(start)
     watchlist = WATCHLIST_FACTOR * size if watchlist is None else watchlist
@@ -630,7 +712,7 @@ def build(
     member, in_view = point_in_time_universe(volume, size, watchlist)
     del volume
     print("reading the prices of the stocks in view ...", flush=True)
-    prices, notes = read_bars(stocks, member, in_view, start_stamp)
+    prices, notes = read_bars(stocks, member, in_view, start_stamp, split_close=split_close)
     calendar = member.index
     delistings = read_delistings(find_raw(directory, "actions"), prices.index.unique("ticker"))
     prices, losses = add_delisting_bars(prices, delistings, calendar)
@@ -659,6 +741,325 @@ def build(
         "repairs": notes,
     }
     return prices, summary
+
+
+# --- company financials ---------------------------------------------------------
+# Money columns Sharadar gives in the reporting currency only. They are
+# converted with the rate the same row uses for its own dollar columns.
+_REPORTING_CURRENCY = ("gp", "opinc", "ncfo", "capex", "assets")
+_REPORT_NUMBERS = (
+    "revenue",
+    "revenueusd",
+    "netinccmnusd",
+    "equity",
+    "equityusd",
+    "debtusd",
+    "cashnequsd",
+    "sharesbas",
+    "sharefactor",
+    "marketcap",
+    *_REPORTING_CURRENCY,
+)
+
+
+def _dollar_rate(raw: pd.DataFrame) -> np.ndarray:
+    """Dollars per unit of the currency each row reports in.
+
+    Taken from the row itself: its sales in dollars over its sales as
+    reported, or the same for equity when it has no sales. 1 when neither
+    says, which is right for nearly every US company.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        by_sales = raw["revenueusd"].to_numpy() / raw["revenue"].to_numpy()
+        by_equity = raw["equityusd"].to_numpy() / raw["equity"].to_numpy()
+    rate = np.where(np.isfinite(by_sales) & (by_sales > 0), by_sales, np.nan)
+    rate = np.where(np.isnan(rate) & np.isfinite(by_equity) & (by_equity > 0), by_equity, rate)
+    return np.where(np.isnan(rate), 1.0, rate)
+
+
+def read_reports(path: Path, tickers) -> tuple[pd.DataFrame, dict]:
+    """The quarterly reports of ``tickers`` as first filed, from the fundamentals table.
+
+    Returns the table ``data.fundamentals.point_in_time`` describes, plus a
+    column ``marketcap_filed`` (Sharadar's own market value on the filing
+    day, for a cross-check), and counts of what was read.
+
+    Only the "as reported" rows are read. A quarter row (ARQ) gives the
+    quarter's own sales and income, the balance sheet and the share count; the
+    trailing row (ART) of the same filing gives the sums over the last four
+    quarters. In both, Sharadar's ``date`` is the day the report was filed
+    with the SEC (``datekey`` in older files), ``reportperiod`` the last day
+    of the fiscal quarter and ``calendardate`` the calendar quarter it is
+    counted as.
+    """
+    names = _column_names(path)
+    filed = "date" if "date" in names else "datekey"
+    wanted = ("ticker", "dimension", filed, "reportperiod", "calendardate", *_REPORT_NUMBERS)
+    chosen = set(tickers)
+    dimensions = (QUARTER_DIMENSION, TRAILING_DIMENSION)
+    pieces = []
+    for chunk in _chunks(path, wanted, chunk_rows=200_000):
+        chunk = chunk[chunk["dimension"].isin(dimensions) & chunk["ticker"].isin(chosen)]
+        if not chunk.empty:
+            pieces.append(chunk)
+    if not pieces:
+        raise SharadarError(
+            f"{path.name} has no {QUARTER_DIMENSION} or {TRAILING_DIMENSION} rows for the stocks "
+            "in the price cache, so there are no reports to use"
+        )
+    raw = pd.concat(pieces, ignore_index=True)
+    for name in _REPORT_NUMBERS:
+        raw[name] = _numbers(raw[name])
+    raw = raw.assign(
+        filed=pd.DatetimeIndex(_days(raw[filed], path)).as_unit("ns"),
+        period=pd.DatetimeIndex(_days(raw["reportperiod"], path)).as_unit("ns"),
+        quarter=pd.DatetimeIndex(_days(raw["calendardate"], path)).as_unit("ns"),
+    )
+    raw = raw.dropna(subset=["filed", "period", "quarter"])
+    rate = _dollar_rate(raw)
+    for name in _REPORTING_CURRENCY:
+        raw[name] = raw[name] * rate
+    keys = ["ticker", "filed", "period"]
+
+    quarter = raw[raw["dimension"] == QUARTER_DIMENSION]
+    not_dollars = int(
+        (np.abs(rate[(raw["dimension"] == QUARTER_DIMENSION).to_numpy()] - 1) > 1e-6).sum()
+    )
+    shares = quarter["sharesbas"] * quarter["sharefactor"].fillna(1.0)
+    reports = pd.DataFrame(
+        {
+            "ticker": quarter["ticker"],
+            "filed": quarter["filed"],
+            "period": quarter["period"],
+            "quarter": quarter["quarter"],
+            "revenue_q": quarter["revenueusd"],
+            "netinc_q": quarter["netinccmnusd"],
+            "assets": quarter["assets"],
+            "equity": quarter["equityusd"],
+            "debt": quarter["debtusd"],
+            "cash": quarter["cashnequsd"],
+            "shares": shares.where(shares > 0),
+            "marketcap_filed": quarter["marketcap"],
+        }
+    )
+    trailing = raw[raw["dimension"] == TRAILING_DIMENSION].drop_duplicates(keys, keep="last")
+    trailing = trailing[[*keys, "revenueusd", "gp", "opinc", "netinccmnusd", "ncfo", "capex"]]
+    trailing = trailing.rename(columns={"revenueusd": "revenue", "netinccmnusd": "netinc"})
+    reports = reports.merge(trailing.assign(has_trailing=True), on=keys, how="left")
+    notes = {
+        "quarter_rows": len(reports),
+        "without_trailing_row": int(reports.pop("has_trailing").isna().sum()),
+        "not_in_dollars": not_dollars,
+    }
+    return reports, notes
+
+
+def marketcap_mismatches(
+    prices: pd.DataFrame, reports: pd.DataFrame, split_close: pd.Series
+) -> tuple[int, int]:
+    """How many reports disagree with Sharadar's own market value on the filing day.
+
+    Sharadar gives each report the company's market value on the day it was
+    filed: its share count times that day's split-adjusted close. Share count
+    times the close from the price file must give the same number. If it does
+    not for many reports, the two files are on different split bases (one was
+    downloaded after a split the other does not know of), and the market
+    values built from them would be wrong. Returns (compared, mismatched).
+    """
+    close = split_close.rename("close").reset_index()
+    close["ticker"] = close["ticker"].astype(str)
+    at_filing = reports[["ticker", "filed", "shares", "marketcap_filed"]].merge(
+        close, left_on=["ticker", "filed"], right_on=["ticker", "date"]
+    )
+    ours = at_filing["shares"] * at_filing["close"].astype("float64")
+    theirs = at_filing["marketcap_filed"]
+    comparable = (ours > 0) & (theirs > 0)
+    off = (ours[comparable] / theirs[comparable] - 1).abs() > MARKETCAP_TOLERANCE
+    return int(comparable.sum()), int(off.sum())
+
+
+def build_fundamentals(
+    directory: Path, prices: pd.DataFrame, split_close: pd.Series
+) -> tuple[pd.DataFrame, dict]:
+    """Build the daily financials for ``prices`` from the fundamentals file in ``directory``.
+
+    ``prices`` is the panel ``build`` returns and ``split_close`` its helper
+    column. Returns the table for ``store.save_fundamentals`` and a summary.
+    The finished table is put through ``data.fundamentals.check_point_in_time``
+    and is not returned if it fails.
+    """
+    path = find_raw(directory, FUNDAMENTALS_TABLE)
+    print("reading the company reports ...", flush=True)
+    reports, notes = read_reports(path, prices.index.unique("ticker"))
+    # Counted over the open period only, like everything else that is printed.
+    compared, mismatched = marketcap_mismatches(
+        prices, reports[reports["filed"] < TEST_START], split_close
+    )
+    print("placing each report on the days it was known ...", flush=True)
+    panel, placed = financials.build_panel(prices, reports, split_close)
+    check = financials.check_point_in_time(prices, reports, panel, split_close)
+    if not check["ok"]:
+        raise SharadarError(
+            "the financials failed the point-in-time check: rows change when later reports "
+            f"are hidden ({check['violations'][:2]}). Nothing was written. This is a bug in "
+            "the build, not in your files: please report it."
+        )
+
+    dates = prices.index.get_level_values("date")
+    before_test = dates < TEST_START
+    open_panel = panel[before_test]
+    listed = prices.loc[before_test, store.UNIVERSE_COLUMN]
+    has_report = open_panel["days_since_report"].notna()
+    open_reports = reports[reports["filed"] < TEST_START]
+    summary = {
+        "source": f"{SOURCE} fundamentals table, as first reported (ARQ and ART rows)",
+        "rule": financials.RULE,
+        "columns": list(panel.columns),
+        "stale_after_days": financials.STALE_AFTER_DAYS,
+        # Counts are for the open period only, as for the prices.
+        "reports_before_test": len(open_reports),
+        "first_filing": open_reports["filed"].min().date().isoformat()
+        if len(open_reports)
+        else None,
+        "tickers_with_reports_before_test": int(
+            open_panel.index.get_level_values("ticker")[has_report.to_numpy()].nunique()
+        ),
+        "tradable_rows_with_a_report": round(float(has_report[listed.to_numpy()].mean()), 4)
+        if listed.any()
+        else 0.0,
+        "coverage_of_tradable_rows": financials.coverage(open_panel, listed),
+        "point_in_time_check": (
+            f"passed ({check['tickers']} tickers at {len(check['cuts'])} cut dates, "
+            f"{check['n_compared']:,} values)"
+        ),
+        "marketcap_cross_check": {"compared": compared, "mismatched": mismatched},
+        "repairs": {**notes, **placed},
+    }
+    return panel, summary
+
+
+def format_fundamentals_summary(summary: dict) -> str:
+    cross = summary["marketcap_cross_check"]
+    lines = [
+        f"company financials: {summary['reports_before_test']:,} reports before the test "
+        f"period, the first filed {summary['first_filing']}, for "
+        f"{summary['tickers_with_reports_before_test']:,} tickers",
+        f"tradable rows that have a report: {summary['tradable_rows_with_a_report']:.0%}",
+        f"point-in-time check: {summary['point_in_time_check']}",
+    ]
+    thin = {
+        name: share
+        for name, share in summary["coverage_of_tradable_rows"].items()
+        if share < 0.8 * summary["tradable_rows_with_a_report"]
+    }
+    if thin:
+        lines.append(f"columns that are often empty (share of tradable rows with a value): {thin}")
+    if cross["compared"]:
+        share = cross["mismatched"] / cross["compared"]
+        lines.append(
+            f"market value cross-check: {cross['mismatched']:,} of {cross['compared']:,} reports "
+            f"differ from Sharadar's own figure by more than {MARKETCAP_TOLERANCE:.0%}"
+        )
+        if share > 0.02:
+            lines.append(
+                "  That is more than expected. The price file and the fundamentals file may "
+                "have been downloaded on different days with a stock split in between: "
+                "download both again together (`python -m data.sharadar --fundamentals`)."
+            )
+    repairs = {name: count for name, count in summary["repairs"].items() if count}
+    lines.append(f"reports read, set aside or used: {repairs}")
+    return "\n".join(lines)
+
+
+def same_prices(built: pd.DataFrame, cached: pd.DataFrame) -> bool:
+    """Whether a panel built now is the one in the cache, row for row."""
+    built, cached = store.validate_frame(built), store.validate_frame(cached)
+    if list(built.columns) != list(cached.columns) or not built.index.equals(cached.index):
+        return False
+    return all(
+        np.allclose(
+            built[name].to_numpy(dtype="float64"),
+            cached[name].to_numpy(dtype="float64"),
+            rtol=1e-9,
+            atol=0.0,
+            equal_nan=True,
+        )
+        for name in built.columns
+    )
+
+
+def _add_to_meta(directory: Path, summary: dict) -> None:
+    """Record the financials in meta.json, next to what it says about the prices."""
+    meta = store.read_meta(directory)
+    meta["fundamentals"] = {
+        "built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+        **summary,
+    }
+    (directory / store.META_FILE).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+
+def _download_fundamentals(raw: Path) -> bool:
+    """Download the fundamentals table. False, with the reason printed, if there is no key."""
+    key = read_key()
+    if not key:
+        print(_NO_KEY, file=sys.stderr)
+        return False
+    print(f"downloading the '{FUNDAMENTALS_TABLE}' table from Sharadar ...", flush=True)
+    download_table(FUNDAMENTALS_TABLE, key, raw)
+    return True
+
+
+def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
+    """Add the financials to the cache in ``directory`` without changing its prices."""
+    meta = store.read_meta(directory)
+    settings = [meta.get(name) for name in ("start", "universe_size", "watchlist_size")]
+    if (
+        not str(meta.get("source", "")).startswith(SOURCE)
+        or not (directory / store.PRICES_FILE).is_file()
+        or any(value is None for value in settings)
+    ):
+        print(
+            f"There is no Sharadar price cache in {directory} to add the financials to. Build "
+            "prices and financials together: `python -m data.sharadar --fundamentals`.",
+            file=sys.stderr,
+        )
+        return 2
+    if download and not _download_fundamentals(raw):
+        return 2
+    print("building the prices again in memory, to line the financials up with them ...")
+    prices, rebuilt = build(
+        raw,
+        start=str(meta["start"]),
+        size=int(meta["universe_size"]),
+        watchlist=int(meta["watchlist_size"]),
+        categories=tuple(meta.get("categories") or CATEGORIES),
+        split_close=True,
+    )
+    split_close = prices.pop(SPLIT_CLOSE)
+    before_test = prices.index.get_level_values("date") < TEST_START
+    # The open period is compared row by row. The sealed period is not read
+    # here; the row count and the last day recorded when the cache was built
+    # tell whether it is the same too.
+    same_shape = all(
+        meta.get(name) in (None, rebuilt[name]) for name in ("rows", "first_date", "last_date")
+    )
+    if not same_shape or not same_prices(prices[before_test], store.read_open_prices()):
+        print(
+            f"The price files in {raw} do not give the prices that are in the cache: they "
+            "were downloaded again, or changed, since the cache was built. The financials "
+            "must line up with the prices row for row, so nothing was written.\n"
+            "To build both from the files you have now: `python -m data.sharadar "
+            "--skip-download --fundamentals`. That gives a new dataset: results made on the "
+            "old cache are kept, and ranked apart from new ones.",
+            file=sys.stderr,
+        )
+        return 2
+    panel, summary = build_fundamentals(raw, prices, split_close)
+    store.save_fundamentals(panel, directory)
+    _add_to_meta(directory, summary)
+    print(format_fundamentals_summary(summary))
+    print(f"saved to {directory}. The prices were not changed.")
+    return 0
 
 
 def universe_note(size: int) -> str:
@@ -725,43 +1126,99 @@ def main(argv=None) -> int:
         action="store_true",
         help="build from the files already downloaded, without contacting Sharadar",
     )
+    parser.add_argument(
+        "--fundamentals",
+        action="store_true",
+        help="also download the fundamentals table (Fundamentals or Bundle plan) and build "
+        "the company financials with the prices",
+    )
+    parser.add_argument(
+        "--add-fundamentals",
+        action="store_true",
+        help="download only the fundamentals table and add the company financials to the "
+        "cache that is there. The prices are not downloaded again and do not change",
+    )
     args = parser.parse_args(argv)
     if args.size < 1 or (args.watchlist is not None and args.watchlist < args.size):
         parser.error("--size must be at least 1 and --watchlist at least --size")
     raw = raw_dir() if args.raw_dir is None else args.raw_dir
+    directory = store.data_dir()
+
+    if args.add_fundamentals:
+        try:
+            return add_fundamentals(raw, directory, download=not args.skip_download)
+        except SharadarError as error:
+            print(error, file=sys.stderr)
+            return 2
 
     try:
         if not args.skip_download:
             key = read_key()
             if not key:
-                print(
-                    f"No Sharadar API key found. Put {KEY_ENV_VAR}=... in .env (see "
-                    f".env.example) or set the {KEY_ENV_VAR} environment variable. The key is "
-                    "on your account page at sharadar.com.",
-                    file=sys.stderr,
-                )
+                print(_NO_KEY, file=sys.stderr)
                 return 2
             print("downloading the ticker list from Sharadar ...", flush=True)
             download_tickers(key, raw)
-            for table in WHOLE_TABLES:
+            # The fundamentals table before the large price table, so that a
+            # plan without it fails early.
+            extra = (FUNDAMENTALS_TABLE,) if args.fundamentals else ()
+            for table in (WHOLE_TABLES[0], *extra, *WHOLE_TABLES[1:]):
                 print(f"downloading the '{table}' table from Sharadar ...", flush=True)
                 download_table(table, key, raw)
-        prices, summary = build(raw, start=args.start, size=args.size, watchlist=args.watchlist)
+        # Financials are built whenever their file is there, asked for or not:
+        # prices rebuilt next to financials made for the old ones would not match.
+        with_financials = args.fundamentals or has_raw(raw, FUNDAMENTALS_TABLE)
+        prices, summary = build(
+            raw,
+            start=args.start,
+            size=args.size,
+            watchlist=args.watchlist,
+            split_close=with_financials,
+        )
+        panel, skipped = None, None
+        if with_financials:
+            split_close = prices.pop(SPLIT_CLOSE)
+            try:
+                panel, fundamentals_summary = build_fundamentals(raw, prices, split_close)
+            except SharadarError as error:
+                if args.fundamentals:
+                    raise SharadarError(
+                        f"{error}\nNothing was written. To build the prices without the "
+                        "financials, run the command again without --fundamentals."
+                    ) from error
+                # Nobody asked for financials in this run: a file that cannot be
+                # read must not stand between the user and their prices.
+                skipped = error
     except SharadarError as error:
         print(error, file=sys.stderr)
         return 2
 
-    directory = store.data_dir()
     moved = store.set_aside(directory, SOURCE, when_unknown=True)
     if moved is not None:
         print(f"the cache that was there came from another source and was moved to {moved}")
     report = check_prices(prices)
+    # Financials belong to one set of prices: the old ones go before the new prices come.
+    removed = store.remove_fundamentals(directory)
     store.save_prices(prices, directory)
     _write_meta(summary, bool(report["ok"]), directory)
 
     open_report = check_prices(prices[prices.index.get_level_values("date") < TEST_START])
     print(format_summary(summary))
     print(format_report(open_report))
+    if panel is not None:
+        store.save_fundamentals(panel, directory)
+        _add_to_meta(directory, fundamentals_summary)
+        print(format_fundamentals_summary(fundamentals_summary))
+    elif skipped is not None:
+        print(f"The company financials were NOT built: {skipped}")
+        print("The prices are complete without them.")
+        if removed:
+            print("The financials that were in the cache, built for the old prices, were removed.")
+    elif removed:
+        print(
+            "The company financials that were in the cache were built for the old prices and "
+            "were removed. To have them again: `python -m data.sharadar --add-fundamentals`."
+        )
     print(f"saved to {directory}")
     if open_report["ok"] and not report["ok"]:
         print(

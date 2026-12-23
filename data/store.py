@@ -13,6 +13,16 @@ open/high/low/close and volume. Every read of the sealed file is recorded in
 A cache whose stock list changes over time (see data/sharadar.py) has one more
 column, ``in_universe``: True on the days a ticker may be traded. A cache
 without that column has a fixed list, and every row counts as tradable.
+
+A cache may also hold company financials (see data/fundamentals.py), in two
+more files that are split at the same date and sealed the same way:
+
+    fundamentals.parquet        rows dated before TEST_START
+    fundamentals_test.parquet   rows dated from TEST_START onward (sealed)
+
+They have one row per row of the prices, with what was known of the company on
+that day. The prices do not change when they are added, and nothing reads them
+unless it asks for them.
 """
 
 from __future__ import annotations
@@ -32,6 +42,9 @@ TEST_PRICES_FILE = "prices_test.parquet"
 META_FILE = "meta.json"
 TEST_ACCESS_LOG = "test_access_log.jsonl"
 EVALUATION_LOG = "evaluation_log.jsonl"  # written by referee.evaluate
+# Company financials, present only when they were built (data/fundamentals.py).
+FUNDAMENTALS_FILE = "fundamentals.parquet"
+TEST_FUNDAMENTALS_FILE = "fundamentals_test.parquet"
 
 COLUMNS = ["open", "high", "low", "close", "volume"]
 # Present only in a cache with a changing stock list: whether the ticker is in
@@ -40,7 +53,15 @@ UNIVERSE_COLUMN = "in_universe"
 INDEX_NAMES = ["date", "ticker"]
 # Everything a cache folder holds. A cache from another source is moved aside
 # whole, with its logs, before a new one is written (see ``set_aside``).
-CACHE_FILES = (PRICES_FILE, TEST_PRICES_FILE, META_FILE, TEST_ACCESS_LOG, EVALUATION_LOG)
+CACHE_FILES = (
+    PRICES_FILE,
+    TEST_PRICES_FILE,
+    META_FILE,
+    TEST_ACCESS_LOG,
+    EVALUATION_LOG,
+    FUNDAMENTALS_FILE,
+    TEST_FUNDAMENTALS_FILE,
+)
 
 
 def data_dir() -> Path:
@@ -82,6 +103,52 @@ def save_prices(prices: pd.DataFrame, directory: Path | None = None) -> None:
     dates = prices.index.get_level_values("date")
     _write_atomic(prices[dates < TEST_START], directory / PRICES_FILE)
     _write_atomic(prices[dates >= TEST_START], directory / TEST_PRICES_FILE)
+
+
+def save_fundamentals(fundamentals: pd.DataFrame, directory: Path | None = None) -> None:
+    """Write the financials next to the prices, split at ``TEST_START`` like them.
+
+    ``fundamentals`` is indexed by (date, ticker) like the prices it was built
+    for, and every column is a number.
+    """
+    if list(fundamentals.index.names) != INDEX_NAMES:
+        raise ValueError(f"index must be {INDEX_NAMES}, got {list(fundamentals.index.names)}")
+    if fundamentals.index.has_duplicates:
+        raise ValueError("duplicate (date, ticker) rows")
+    not_numbers = [
+        str(name)
+        for name, kind in fundamentals.dtypes.items()
+        if not pd.api.types.is_float_dtype(kind)
+    ]
+    if not_numbers or not len(fundamentals.columns):
+        raise ValueError(f"every column of the financials must be a float, got {not_numbers}")
+    fundamentals = fundamentals.sort_index()
+    directory = data_dir() if directory is None else Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    dates = fundamentals.index.get_level_values("date")
+    _write_atomic(fundamentals[dates < TEST_START], directory / FUNDAMENTALS_FILE)
+    _write_atomic(fundamentals[dates >= TEST_START], directory / TEST_FUNDAMENTALS_FILE)
+
+
+def has_fundamentals(directory: Path | None = None) -> bool:
+    """Whether the cache holds company financials."""
+    directory = data_dir() if directory is None else Path(directory)
+    return (directory / FUNDAMENTALS_FILE).is_file()
+
+
+def remove_fundamentals(directory: Path | None = None) -> bool:
+    """Delete the financials of a cache, and say whether there were any.
+
+    They are built for one set of prices, row for row. When the prices are
+    rebuilt without them, the old ones must not stay behind.
+    """
+    directory = data_dir() if directory is None else Path(directory)
+    found = False
+    for name in (FUNDAMENTALS_FILE, TEST_FUNDAMENTALS_FILE):
+        if (directory / name).exists():
+            (directory / name).unlink()
+            found = True
+    return found
 
 
 def read_meta(directory: Path | None = None) -> dict:
@@ -152,3 +219,30 @@ def read_sealed_prices(purpose: str = "read test-period prices") -> pd.DataFrame
     with (data_dir() / TEST_ACCESS_LOG).open("a") as handle:
         handle.write(json.dumps(entry) + "\n")
     return prices
+
+
+def _read_fundamentals(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No company financials at {path}. They are built from Sharadar's fundamentals "
+            "table: `python -m data.sharadar --add-fundamentals`."
+        )
+    return pd.read_parquet(path)
+
+
+def read_open_fundamentals() -> pd.DataFrame:
+    """Read the financials of the train and validation periods. Never touches the sealed file."""
+    return _read_fundamentals(data_dir() / FUNDAMENTALS_FILE)
+
+
+def read_sealed_fundamentals(purpose: str = "read test-period financials") -> pd.DataFrame:
+    """Read the sealed test-period financials, under the same gate and log as the prices."""
+    require_unsealed(purpose)
+    fundamentals = _read_fundamentals(data_dir() / TEST_FUNDAMENTALS_FILE)
+    entry = {
+        "time_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+        "purpose": purpose,
+    }
+    with (data_dir() / TEST_ACCESS_LOG).open("a") as handle:
+        handle.write(json.dumps(entry) + "\n")
+    return fundamentals

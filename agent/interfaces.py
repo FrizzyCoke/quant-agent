@@ -28,6 +28,12 @@ What it relies on:
   its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
   read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
   ``universe_note`` describes the list in a sentence.
+* A cache may hold company financials. ``data.store.has_fundamentals()`` says
+  whether it does, ``data.loader.load_fundamentals`` takes the arguments of
+  ``load_prices`` and returns a float table on the same (date, ticker) rows,
+  and ``data.fundamentals`` has ``COLUMNS`` (name to meaning) and ``RULE``
+  (one sentence on when a report reaches a row). ``meta.json`` names their
+  source under ``fundamentals``.
 """
 
 from __future__ import annotations
@@ -104,6 +110,17 @@ class Backend:
     # is made. The prices then have an ``in_universe`` column. Empty for a
     # fixed list.
     changing_list: str = ""
+    # Company financials, when the data has them: the loader (same arguments
+    # and rows as ``load_fn``), where they come from, the columns with their
+    # meaning, and the rule that keeps them free of look-ahead.
+    load_fundamentals_fn: Callable[..., pd.DataFrame] | None = None
+    fundamentals_source: str = ""
+    fundamentals_columns: dict[str, str] = field(default_factory=dict)
+    fundamentals_rule: str = ""
+
+    @property
+    def has_fundamentals(self) -> bool:
+        return self.load_fundamentals_fn is not None
 
     def universe_note(self, universe: str) -> str:
         """What a session on ``universe`` ranks, for the prompt, the tools and the report."""
@@ -133,6 +150,7 @@ class Backend:
         start: str | None = None,
         end: str | None = None,
         universe: str = DEFAULT_UNIVERSE,
+        fundamentals: bool = False,
     ) -> pd.DataFrame:
         """Prices of one universe up to the end of validation. Never returns test-period rows.
 
@@ -141,6 +159,10 @@ class Backend:
         referee's long-short book) ranks stocks against stocks or ETFs
         against ETFs, never one against the other. ``tickers`` narrows the
         universe further; naming a ticker of the other kind is an error.
+
+        With ``fundamentals`` the panel has the company financials as further
+        columns, on the same rows. Without, it is exactly the price panel:
+        nothing about the financials is read.
         """
         if universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
@@ -164,7 +186,44 @@ class Backend:
             )
         if outside and len(outside) == len(member):
             raise BackendError(f"the price data holds no {universe}")
-        return prices[names.isin([ticker for ticker, inside in member.items() if inside])]
+        prices = prices[names.isin([ticker for ticker, inside in member.items() if inside])]
+        if fundamentals:
+            prices = self._with_fundamentals(prices, tickers, start, end_stamp)
+        return prices
+
+    def _with_fundamentals(
+        self,
+        prices: pd.DataFrame,
+        tickers: list[str] | None,
+        start: str | None,
+        end: pd.Timestamp,
+    ) -> pd.DataFrame:
+        """``prices`` with the company financials of the same rows as further columns."""
+        if self.load_fundamentals_fn is None:
+            raise BackendError(
+                "this session asks for company financials (--fundamentals, or fundamentals = "
+                "true in the settings file), and the price cache has none. They are built "
+                "from Sharadar's fundamentals table: python -m data.sharadar "
+                "--add-fundamentals. Or run without them."
+            )
+        table = self.load_fundamentals_fn(tickers=tickers, start=start, end=end.date().isoformat())
+        if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
+            raise BackendError("load_fundamentals must return a frame indexed by (date, ticker)")
+        dates = table.index.get_level_values("date")
+        table = table[dates <= end]  # belt and braces, as for the prices
+        clash = sorted(set(map(str, table.columns)) & set(map(str, prices.columns)))
+        if clash:
+            raise BackendError(f"the financials repeat columns of the prices: {clash}")
+        # The financials are built for one set of prices, row for row. A price
+        # row without one means they belong to other prices; joining anyway
+        # would fill the gap with missing values and hide that.
+        if not prices.index.isin(table.index).all():
+            raise BackendError(
+                "the company financials in the cache were built for other prices than the "
+                "ones in it now. Build them again: python -m data.sharadar "
+                "--add-fundamentals --skip-download."
+            )
+        return prices.join(table.reindex(prices.index))
 
     def window(self, split: str) -> tuple[pd.Timestamp, pd.Timestamp]:
         """Inclusive bounds of the two windows this backend can score."""
@@ -235,6 +294,7 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
     the real ones either way.
     """
     try:
+        import data.fundamentals as financials
         import data.loader as loader
         import data.seal as seal
         import data.store as store
@@ -277,6 +337,22 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
+    # Company financials, when the cache has them. Read only by a session
+    # that asks for them.
+    with_financials: dict[str, Any] = {}
+    if store.has_fundamentals():
+        if demo_cache is not None:
+            source = "simulated company reports (not real companies)"
+        else:
+            recorded = store.read_meta().get("fundamentals")
+            source = str((recorded if isinstance(recorded, dict) else {}).get("source") or "")
+        with_financials = {
+            "load_fundamentals_fn": loader.load_fundamentals,
+            "fundamentals_source": source or "company reports in the price cache",
+            "fundamentals_columns": dict(financials.COLUMNS),
+            "fundamentals_rule": str(financials.RULE),
+        }
+
     # Places strategy code must never read: the price cache (which holds the
     # sealed test file) and the referee's own code and logs.
     protected = [Path(store.data_dir()).resolve()]
@@ -295,4 +371,5 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         protected_dirs=protected,
         in_group_fn=universe.in_group,
         changing_list=changing_list,
+        **with_financials,
     )
