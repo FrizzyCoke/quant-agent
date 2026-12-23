@@ -393,10 +393,16 @@ def test_financials_can_be_added_to_a_cache_built_before_dollar_volume_was_store
     folder = with_reports(prices_only, tmp_path)
     assert run(folder) == 0
     # The cache as an earlier version of the build wrote it: the same rows and
-    # prices, without the column.
-    for name in (store.PRICES_FILE, store.TEST_PRICES_FILE):
-        old = pd.read_parquet(cache_dir / name).drop(columns=store.DOLLAR_VOLUME_COLUMN)
-        old.to_parquet(cache_dir / name)
+    # prices, volume adjusted for splits only, no dollar_volume column, and a
+    # meta.json that says nothing about either.
+    old, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(old.drop(columns=store.DOLLAR_VOLUME_COLUMN), cache_dir)
+    meta = store.read_meta()
+    for name in ("volume", "dollar_volume_least_traded", "dollar_volume_middle"):
+        del meta[name]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
     before = price_files(cache_dir)
     write_fundamentals(folder)
     assert add(folder) == 0
@@ -440,6 +446,8 @@ def test_financials_are_not_added_to_prices_from_other_files(
     assert add(folder) == 2
     err = capsys.readouterr().err
     assert "do not give the prices that are in the cache" in err and "nothing was written" in err
+    # The way out keeps the list the cache was built with, whatever today's default is.
+    assert f"--fundamentals --size {SIZE} --watchlist {WATCHLIST}" in err
     assert not store.has_fundamentals() and price_files(cache_dir) == before
     assert "fundamentals" not in store.read_meta()
 

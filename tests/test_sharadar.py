@@ -294,9 +294,8 @@ def test_the_panel_says_how_much_each_stock_is_traded(built):
         np.exp(np.interp(DAYS.get_loc(day), [0, len(DAYS) - 1], np.log([1e5, 1e12])))
     )
     assert grow.loc[day] < 0.5 * raw_dollars
-    # Known for every real bar of a ranked stock; not for the bar that books a failure.
-    assert np.isnan(rows_of(prices, "BUST")[store.DOLLAR_VOLUME_COLUMN].iloc[-1])
-    assert volume.notna().mean() > 0.99 and (volume.dropna() > 0).all()
+    # Known for every row here, and on every tradable row of any build.
+    assert volume.notna().all() and (volume > 0).all()
     # The four on the list are the four most traded of the day.
     one_day = prices.xs(pd.Timestamp("2021-06-01"), level="date")
     listed = one_day[one_day[store.UNIVERSE_COLUMN]]
@@ -352,7 +351,7 @@ def test_a_ticker_named_na_is_read_as_a_ticker(built):
     assert "NA" in prices.index.unique("ticker")
 
 
-def test_prices_are_adjusted_for_dividends_and_volume_is_kept(built, raw):
+def test_prices_are_adjusted_for_dividends_and_volume_the_opposite_way(built, raw):
     prices, _ = built
     source = make_stocks().set_index(["ticker", "date"]).loc["BIG0"]
     day = "2021-06-01"
@@ -362,7 +361,69 @@ def test_prices_are_adjusted_for_dividends_and_volume_is_kept(built, raw):
     assert row["close"] == pytest.approx(src["closeadj"])
     for name in ("open", "high", "low"):
         assert row[name] == pytest.approx(src[name] * factor)
-    assert row["volume"] == pytest.approx(src["volume"])
+    assert row["volume"] == pytest.approx(src["volume"] / factor)
+
+
+def test_close_times_volume_is_the_dollars_traded_whatever_was_paid_out_later(built, raw):
+    """No trace of later dividends in close x volume: it is what Sharadar's file says was traded.
+
+    Were volume adjusted for splits only, close x volume of a stock that went
+    on to pay dividends would fall short by all of them, and dividing by
+    ``dollar_volume``, which is in true dollars, would show a strategy on any
+    day how much the stock was going to pay out.
+    """
+    prices, _ = built
+    source = make_stocks().assign(date=lambda t: pd.to_datetime(t["date"]))
+    source = source[source["date"].dt.dayofweek < 5].set_index(["date", "ticker"])
+    true_dollars = (source["close"] * source["volume"]).reindex(prices.index)
+    real = prices["volume"] > 0  # every bar but the two that book a failure
+    ours = (prices["close"] * prices["volume"])[real]
+    assert real.sum() == len(prices) - 2
+    np.testing.assert_allclose(ours, true_dollars[real], rtol=1e-9)
+    # BIG0 pays dividends: its adjusted close is well below its close in the
+    # past. Today's trading against the usual says nothing of that.
+    busy = ours / prices.loc[real, store.DOLLAR_VOLUME_COLUMN]
+    day = pd.Timestamp("2021-06-01")
+    payer, other = busy.loc[(day, "BIG0")], busy.loc[(day, "BIG1")]
+    paid_later = source.loc[(day, "BIG0"), "closeadj"] / source.loc[(day, "BIG0"), "close"]
+    assert paid_later < 0.95 and abs(payer / other - 1) < 0.02
+
+
+def test_the_volume_of_earlier_versions_can_still_be_built(raw, built):
+    prices, summary = built
+    old, old_summary = sharadar.build(
+        raw, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    source = make_stocks().set_index(["ticker", "date"]).loc["BIG0"]
+    assert rows_of(old, "BIG0").loc["2021-06-01", "volume"] == pytest.approx(
+        source.loc["2021-06-01", "volume"]
+    )
+    # Nothing else differs, and each cache says which it is.
+    pd.testing.assert_frame_equal(old.drop(columns="volume"), prices.drop(columns="volume"))
+    assert summary["volume"] == sharadar.VOLUME_BASIS
+    assert old_summary["volume"] == sharadar.SPLIT_VOLUME_BASIS
+
+
+def test_the_summary_of_traded_dollars_leaves_out_the_sealed_period(built):
+    prices, summary = built
+    dates = prices.index.get_level_values("date")
+    listed = prices[store.UNIVERSE_COLUMN].to_numpy()
+
+    def middle(rows) -> float:
+        per_day = prices.loc[rows, store.DOLLAR_VOLUME_COLUMN].groupby(level="date").median()
+        return float(per_day.median())
+
+    assert summary["dollar_volume_middle"] == pytest.approx(middle(listed & (dates < TEST_START)))
+    # The fixture is such that the sealed months would move the number.
+    assert middle(listed) != pytest.approx(middle(listed & (dates < TEST_START)), rel=1e-3)
+
+
+def test_the_default_list_is_1500_stocks_with_500_more_in_view(raw, capsys):
+    assert sharadar.DEFAULT_SIZE == 1500 and sharadar.WATCHLIST_EXTRA == 500
+    _, summary = sharadar.build(raw, start=START)
+    assert summary["universe_size"] == 1500 and summary["watchlist_size"] == 2000
+    _, summary = sharadar.build(raw, start=START, size=3)
+    assert summary["universe_size"] == 3 and summary["watchlist_size"] == 503
 
 
 def test_rows_the_file_gets_wrong_are_repaired_or_dropped_and_counted(built):
@@ -405,6 +466,8 @@ def test_failures_end_with_a_bar_that_books_the_loss(built):
     assert final["open"] == final["high"] == final["low"] == final["close"]
     assert final["volume"] == 0 and not final[store.UNIVERSE_COLUMN]
     assert last[store.UNIVERSE_COLUMN]  # tradable up to its last real bar
+    # What was known of its trading on the last real bar stays with the stock.
+    assert final[store.DOLLAR_VOLUME_COLUMN] == last[store.DOLLAR_VOLUME_COLUMN] > 0
 
     kick = rows_of(prices, "KICK")
     assert kick.index[-1] == pd.Timestamp("2022-09-21")

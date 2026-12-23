@@ -113,7 +113,8 @@ def build_features(prices):
     close = prices["close"].groupby(level="ticker")
     mom = close.shift(21) / close.shift(126) - 1
     size = np.log(prices["dollar_volume"])
-    # Today's trading against the usual: both in dollars, so no price level is left.
+    # Today's trading against the usual. In a cache built by data.sharadar both are
+    # real dollars (tests/test_sharadar.py holds close x volume to that).
     busy = prices["close"] * prices["volume"] / prices["dollar_volume"]
     return pd.DataFrame({"mom": mom, "size": size, "busy": busy})
 """

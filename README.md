@@ -299,8 +299,9 @@ target weights and the weights that yesterday's portfolio drifted to. What a dol
 depends on the cache:
 
 - A cache with a fixed list (Yahoo, the demo data): 10 bps (0.10%) on every trade.
-- A cache built by `python -m data.sharadar`: a cost for each stock, because a list that reaches
-  down to smaller companies holds stocks that cost more to trade. Whoever trades at once pays
+- A cache built by `python -m data.sharadar` (this version or later; one built earlier has no
+  `dollar_volume` column and keeps the flat rate until it is rebuilt): a cost for each stock,
+  because a list that reaches down to smaller companies holds stocks that cost more to trade. Whoever trades at once pays
   half the gap between the best buying and the best selling price (the bid-ask spread), and that
   gap is wider the less a stock is traded. The rule, in `referee/costs.py`:
 
@@ -522,6 +523,13 @@ What it builds, and why:
   used: the median dollars traded per day over the year before the last month end. It is the same
   all month and known before the month begins, and unlike `close` and `volume` it is in real
   dollars of the time, so strategies may use its level. Trading costs are worked out from it.
+- **Volume that matches the prices.** Prices are adjusted backwards for dividends, so an old
+  `close` is lower than the price people paid that day. `volume` is adjusted the opposite way by
+  the same factor, so `close * volume` is the dollars really traded on the day. Earlier versions
+  adjusted volume for splits only. That left `close * volume` short by every dividend the stock
+  went on to pay, and next to a column in true dollars it would have told a strategy how much a
+  stock was going to pay out: a leak from the future. An independent review of this change found
+  it, and a test now holds `close * volume` to the dollars in Sharadar's file.
 - **Prices from 2007** (`--start`), a year before the first split, so that lookbacks of up to a
   year have history when 2008 begins. They are adjusted for splits, dividends and spinoffs.
 - **A final loss for companies that failed.** A stock that stops trading is marked at its last

@@ -34,9 +34,12 @@ DOLLAR_VOLUME_RULES = """
 `prices` also has a column `dollar_volume`: the median dollars of the stock traded per day over \
 the year before the last month end. It is the number the tradable list is ranked on. It stays \
 the same all month and uses only earlier data, so you may use it as you use the close of t, for \
-example as a measure of how large and how liquid a stock is. It is missing while a stock is too \
-new to be ranked. Unlike close and volume it is in real dollars of the day, so its level is safe \
-to use. What it means for your results:
+example as a measure of how large and how liquid a stock is. It is missing only in the rare \
+month after a stock was suspended or hardly traded. Unlike close and volume it is in real \
+dollars of the time, so its level is safe to use. `close * volume` is the dollars traded on the \
+day, in real dollars too (volume is adjusted the opposite way to the prices), so today's \
+trading against the usual, `close * volume / dollar_volume`, is safe as well. What it means for \
+your results:
 - Trading costs depend on it: {cost_note}. For the most traded stocks that is hardly more than \
 the flat part; the least traded stocks on the list pay several bps more per trade. A signal that \
 earns its return by trading the thinly traded stocks often pays the most for it.
