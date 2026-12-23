@@ -1634,7 +1634,8 @@ more than half of the time.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,050 tests in all, about thirty minutes (every training run in them is two
+About 1,780 tests in all, thirty to forty minutes on four cores with
+`pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
@@ -1648,6 +1649,11 @@ going through the same binary: rounds up to a cap, a stop from another window,
 a refused API call that is waited out, a researcher with nothing left to try,
 a search carried on by the same command, and Ctrl+C once and twice (those two
 on Linux and macOS only). `AGENT_SKIP_E2E=1` skips them too.
+One more (`test_agent_together.py`) runs a single search with every feature
+switched on at once: a buy-only book, rounds that keep going, company
+financials, events and announcement scores in one strategy file, a model of
+the researcher's own, a blend, other trade rules, the one look at validation
+and the audit. A new feature belongs in its script (`together_driver.py`).
 
 ### A stock list that changes over time
 
