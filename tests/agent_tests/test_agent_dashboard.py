@@ -258,7 +258,7 @@ def test_a_curve_is_drawn_only_from_returns_that_match_the_logged_result(tmp_pat
     assert len(study["axis"]["dev"]) == 300
     shown = {run["id"]: run for run in study["runs"]}
     assert shown["r002"]["lead"]["dev"]["t"] is not None and shown["r003"]["lead"]["dev"] is None
-    assert study["pick"] is None and "fresh data" in study["in_words"]
+    assert study["pick"] is None and "held-out data" in study["in_words"]
 
 
 def test_without_a_baseline_nothing_is_called_a_lead(tmp_path):

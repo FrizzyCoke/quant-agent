@@ -205,10 +205,10 @@ const SPLITS = ["dev", "validation"];
 const SPLIT_NAME = { dev: "Dev", validation: "Validation" };
 const SPLIT_NOTE = {
   dev: "researcher saw these scores and chose by them",
-  validation: "researcher never saw these: fresh data, scored once",
+  validation: "researcher never saw these: held-out data, scored once",
 };
 const VERDICT_MARK = { pass: "\u2713", caution: "!", reject: "\u00d7", "not audited": "\u2013" };
-const NOISE_WORDS = { clear: "more than luck", within: "could be luck", behind: "not ahead", unknown: "not measurable" };
+const NOISE_WORDS = { clear: "significant", within: "within noise", behind: "not ahead", unknown: "not measurable" };
 const NOISE_MARK = { clear: "\u2713", within: "!", behind: "\u2013", unknown: "?" };
 
 // ---- building blocks. Text from the data only ever goes in as text. ----
@@ -389,7 +389,7 @@ function renderOverview() {
       el("th", { text: "Workspace" }),
       el("th", { class: "n", text: "Ideas tried" }), el("th", { text: "Pick" }),
       el("th", { class: "n", text: "Dev Sharpe" }), el("th", { class: "n", text: "Validation Sharpe" }),
-      el("th", { class: "n", text: "Baseline on validation" }), el("th", { class: "n", text: "Luck check (p)" }),
+      el("th", { class: "n", text: "Baseline on validation" }), el("th", { class: "n", text: "p-value of the lead" }),
       el("th", { text: "Lead over baseline" }), el("th", { text: "Audit" }))),
     el("tbody", null, studies.map((study) => {
       const pick = runOf(study, study.pick), base = runOf(study, study.baseline);
@@ -408,22 +408,22 @@ function renderOverview() {
     })));
   return el("section", null,
     el("h2", { text: "All research so far" }),
-    el("p", { class: "sub", text: "Every workspace side by side. The question for each: did the idea that looked best while choosing (dev) still beat the baseline on fresh data (validation)?" }),
+    el("p", { class: "sub", text: "Every workspace side by side. The question for each: did the idea with the best model-selection score (dev) still beat the baseline on held-out data (validation)?" }),
     el("div", { class: "tiles" },
       tile("Workspaces", String(studies.length)),
       tile("Ideas tried", String(sum("tries")), "scored on dev, baselines not counted"),
-      tile("Tested on fresh data", String(tested), "scored on validation, once each"),
-      tile("Beat the baseline by more than luck", String(clear), tested ? "of the " + tested + " tested on validation" : "nothing tested yet")),
+      tile("Tested on held-out data", String(tested), "scored on validation, once each"),
+      tile("Beat the baseline significantly", String(clear), tested ? "of the " + tested + " tested on validation" : "nothing tested yet")),
     el("div", { class: "card" },
-      el("h3", { text: "While choosing, and then on fresh data" }),
-      el("p", { class: "sub", text: "Sharpe ratio after trading costs: return for the risk taken, higher is better, zero means nothing earned. A good idea keeps its filled dot to the right of the baseline's filled dot." }),
+      el("h3", { text: "Model-selection score (dev) against held-out score (validation)" }),
+      el("p", { class: "sub", text: "Sharpe ratio after trading costs: return for the risk taken, higher is better, zero means nothing earned. A large drop from the hollow dot to the filled dot is overfitting to dev. An idea that generalises keeps its filled dot to the right of the baseline's filled dot." }),
       el("div", { class: "legend" },
-        el("span", { class: "item" }, el("span", { class: "dot" }), "Dev: the score the idea was chosen by"),
-        el("span", { class: "item" }, el("span", { class: "dot val" }), "Validation: the same idea on fresh data"),
+        el("span", { class: "item" }, el("span", { class: "dot" }), "Dev: the score the idea was selected by"),
+        el("span", { class: "item" }, el("span", { class: "dot val" }), "Validation: the same idea on held-out data"),
         el("span", { class: "item" }, el("span", { class: "dot grey" }), "Baseline, in grey")),
       renderPairs(studies)),
     el("div", { class: "card scroll" }, table,
-      el("p", { class: "note", css: "margin-top:8px", text: "The pick is the idea that was best on dev among those tested on validation. Luck check: if the pick were in truth no better than the baseline, how often it would still lead by this much. 0.05 or less counts as more than luck." })));
+      el("p", { class: "note", css: "margin-top:8px", text: "The pick is the idea that was best on dev among those tested on validation. p-value of the lead: the chance of a lead at least this large from the variance of the returns alone, if the pick were in truth no better than the baseline. 0.05 or less is read as significant; above that the lead is within noise." })));
 }
 
 function dataLine(study) {
@@ -737,19 +737,19 @@ function renderStudy() {
     el("div", { class: "card" }, el("b", { text: study.in_words })),
     el("div", { class: "tiles" },
       tile("Ideas tried", String(study.tries), study.failed ? study.failed + " more failed to run" : "all scored on dev"),
-      tile("Best while choosing (dev)", best ? num(sharpe(best, "dev")) : "n/a", best ? "Sharpe of " + best.id + "; baseline " + num(sharpe(base, "dev")) : null),
-      tile("The pick on fresh data", pick ? num(sharpe(pick, "validation")) : "not tested", pick ? "validation Sharpe of " + pick.id : "nothing scored on validation"),
-      tile("Baseline on fresh data", base && base.results.validation ? num(sharpe(base, "validation")) : "n/a", "validation Sharpe of 12-1 momentum"),
-      tile("Luck check (p)", p == null ? "n/a" : num(p), p == null ? "no paired test on record"
+      tile("Best model-selection score (dev)", best ? num(sharpe(best, "dev")) : "n/a", best ? "Sharpe of " + best.id + "; baseline " + num(sharpe(base, "dev")) : null),
+      tile("The pick on held-out data", pick ? num(sharpe(pick, "validation")) : "not tested", pick ? "validation Sharpe of " + pick.id : "nothing scored on validation"),
+      tile("Baseline on held-out data", base && base.results.validation ? num(sharpe(base, "validation")) : "n/a", "validation Sharpe of 12-1 momentum"),
+      tile("p-value of the lead", p == null ? "n/a" : num(p), p == null ? "no paired test on record"
         : pick.noise && pick.noise.state === "behind" ? "the pick is not ahead of the baseline"
-        : p <= 0.05 ? "0.05 or less: more than luck" : "above 0.05: could be luck")),
+        : p <= 0.05 ? "0.05 or less: significant" : "above 0.05: within noise")),
     el("div", { class: "card" },
       el("h3", { text: "How $1 would have grown, and the falls on the way" }),
       SPLITS.some((split) => study.axis[split].length) ? renderLegend(study) : null,
       renderCharts(study),
       el("p", { class: "note", css: "margin-top:10px", text: "There is no stock index line (such as SPY). These strategies buy some stocks and bet against others in equal amounts, so they carry almost no market risk and are not like for like with an index fund. The yardsticks here are the baseline and $1 itself."
         + (error ? " A Sharpe ratio measured over a period this long is uncertain by about " + num(error) + " either way, whatever the strategy." : "")
-        + (study.search && study.search.p != null && study.search.tries > 1 ? " Luck across the whole search: if none of the " + study.search.tries + " tries had any real edge over the baseline, the best of them would still look as strong on dev as " + study.search.best + " does about " + Math.round(study.search.p * 100) + " times in 100." : "") })),
+        + (study.search && study.search.p != null && study.search.tries > 1 ? " Overfitting to dev: picking the best of " + study.search.tries + " tries by their dev score is like tuning hyperparameters on a validation set, so the winner's dev score is biased upward. If none of the tries had any real edge over the baseline, the best of them would still look as strong on dev as " + study.search.best + " does about " + Math.round(study.search.p * 100) + " times in 100." : "") })),
     renderRuns(study),
     renderDetail(study),
     study.notes.length ? el("details", { class: "card" }, el("summary", { text: "The researcher's notes (" + study.notes.length + ")" }),
@@ -782,9 +782,9 @@ function renderWords() {
     ["Growth of $1", "What $1 would have become by following the strategy through the period, after trading costs."],
     ["Worst drop (max drawdown)", "The largest fall from a high point to a later low. It says how painful holding on would have been."],
     ["Long-short", "Each strategy here buys the stocks it ranks highest and bets against the ones it ranks lowest, the same amount on each side. It earns the gap between the two, not the rise of the market. Returns of a few percent a year are normal for this, and it is why an index like the S&P 500 is not a fair comparison."],
-    ["Lead over baseline, and the luck check (p)", "The lead is the idea's Sharpe ratio minus the baseline's. p answers: if the idea were in truth no better than the baseline, how often would it still lead by this much? 0.05 or less (1 time in 20) is read as more than luck. 0.40 means it would happen 4 times in 10 with no real edge."],
-    ["The pick", "The idea that was best on dev among those tested on validation. Its validation score is a fair estimate because it was chosen before validation was looked at. Choosing the best by its validation score would not be fair."],
-    ["Audit", "A second model reviews each tested idea for leaks of future data, for overfitting to dev, and for bugs. Together with the luck check that gives pass, caution or reject. Caution is the normal outcome for a weak result."],
+    ["Lead over baseline, and its p-value", "The lead is the idea's Sharpe ratio minus the baseline's. Daily returns are noisy, so a Sharpe ratio measured on a few years has a large variance. The p-value answers: if the idea were in truth no better than the baseline, how often would that variance alone give a lead at least this large? 0.05 or less (1 time in 20) is read as significant. 0.40 means it would happen 4 times in 10 with no real edge, so the lead is within noise."],
+    ["The pick", "The idea that was best on dev among those tested on validation. Its validation score is an unbiased estimate because it was selected before validation was looked at. Selecting the best by its validation score would overfit validation, the same way tuning on a test set does."],
+    ["Audit", "A second model reviews each tested idea for leaks of future data, for overfitting to dev, and for bugs. Together with the p-value of the lead that gives pass, caution or reject. Caution is the normal outcome for a weak result."],
     ["Traded a year (turnover)", "How much is bought and sold in a year, as a multiple of the money invested. 12 means the whole portfolio is replaced about once a month. More trading means more costs."],
   ];
   return el("section", null, el("details", { class: "card", open: true }, el("summary", { text: "Words used on this page" }),

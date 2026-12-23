@@ -384,13 +384,13 @@ def _in_words(pick: dict[str, Any] | None, base: dict[str, Any] | None, tries: i
         return "No idea has been scored here yet."
     if pick is None:
         return (
-            "Nothing here has been tested on fresh data (validation). That happens when a "
+            "Nothing here has been tested on held-out data (validation). That happens when a "
             "session ends, for the ideas that beat the baseline on dev."
         )
     result = pick["results"]["validation"] or {}
     if not result.get("valid"):
         return (
-            f"{pick['id']} was tested on fresh data, but the referee flagged the result. "
+            f"{pick['id']} was tested on held-out data, but the referee flagged the result. "
             "Do not use it."
         )
     sharpe = result.get("sharpe")
@@ -400,21 +400,21 @@ def _in_words(pick: dict[str, Any] | None, base: dict[str, Any] | None, tries: i
         # No baseline was trained here, so the result is held against earning nothing.
         against = ". There is no baseline here to compare it with"
         verdict = {
-            "clear": "That is more than luck usually gives.",
-            "within": "That is small enough to be luck.",
+            "clear": "That is statistically significant.",
+            "within": "That is within noise.",
             "behind": "It earned nothing there.",
-        }.get(state, "Whether that is more than luck cannot be measured from what is stored.")
+        }.get(state, "Whether that is above noise cannot be measured from what is stored.")
     else:
         base_sharpe = (base["results"]["validation"] or {}).get("sharpe")
         against = f", against {base_sharpe:.2f} for the baseline" if base_sharpe is not None else ""
         p = (pick["lead"]["validation"] or {}).get("p")
         chance = f" (p {p:.2f})" if p is not None else ""
         verdict = {
-            "clear": f"That lead is larger than luck usually gives{chance}.",
-            "within": f"That lead is small enough to be luck{chance}.",
+            "clear": f"That lead is statistically significant{chance}.",
+            "within": f"That lead is within noise{chance}: not evidence of a real edge.",
             "behind": "It did not beat the baseline there.",
-        }.get(state, "Whether that is more than luck cannot be measured from what is stored.")
-    text = f"The pick, {pick['id']}, got {scored} on fresh data (validation){against}. {verdict}"
+        }.get(state, "Whether that is above noise cannot be measured from what is stored.")
+    text = f"The pick, {pick['id']}, got {scored} on held-out data (validation){against}. {verdict}"
     if pick["verdict"] == "reject":
         text += " The audit rejected it."
     return text
