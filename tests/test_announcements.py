@@ -57,6 +57,8 @@ def test_whole_numbers_written_as_decimals_are_accepted_and_fractions_are_not():
         answer(risk="high"),
         answer(tone=True),
         answer(tone=None),
+        '{"usable": true, "tone": NaN, "surprise": 0, "outlook": 0, "hype": 0, "risk": 0}',
+        '{"usable": true, "tone": 1e400, "surprise": 0, "outlook": 0, "hype": 0, "risk": 0}',
         json.dumps({"usable": True, "tone": 1}),  # fields missing
         json.dumps({**ZERO, "usable": "yes"}),
         json.dumps([1, 2, 3]),
@@ -136,6 +138,60 @@ def test_a_name_made_only_of_legal_words_hides_nothing():
     out = prepare("The trust company grew.", names=["THE TRUST CO"], tickers=["TTC"])
     assert out == "The trust company grew."
     assert A.name_patterns(["Holdings Group Inc"]) == []
+    # One everyday word of a name hides nothing alone; the name itself is still hidden.
+    out = prepare(
+        "Southern Company serves Southern California. The Southern Co. grew.",
+        names=["SOUTHERN CO"],
+        tickers=["SO"],
+    )
+    assert out == f"{A.COMPANY} serves Southern California. {A.COMPANY} grew."
+
+
+REAL_NAMES = [
+    # (names as the SEC and Sharadar have them, tickers, text, what must be gone)
+    (["WALT DISNEY CO"], ["DIS"], "Disney's parks grew. The Walt Disney Company said", "Disney"),
+    (["VERIZON COMMUNICATIONS INC"], ["VZ"], "Verizon added customers.", "Verizon"),
+    (["HONEYWELL INTERNATIONAL INC"], ["HON"], "Honeywell said orders rose.", "Honeywell"),
+    (["GENERAL ELECTRIC CO"], ["GE"], "GE said GE's orders rose. General Electric", "GE"),
+    (["GENERAL MOTORS CO"], ["GM"], "General Motors Company (NYSE:GM) and GM's", "General Motors"),
+    (["HP INC"], ["HPQ"], "HP shipped more PCs.", "HP"),
+    (["3M CO"], ["MMM"], "3M Company (NYSE: MMM) said 3M's sales", "3M"),
+    (["JOHNSON & JOHNSON"], ["JNJ"], "Johnson & Johnson said; J&J; Johnson and Johnson", "J"),
+    (["PROCTER & GAMBLE Co"], ["PG"], "Procter & Gamble (NYSE:PG) P&G said", "P&G"),
+    (["INTERNATIONAL BUSINESS MACHINES CORP"], ["IBM"], "IBM said IBM's cloud grew.", "IBM"),
+    (["MCDONALDS CORP"], ["MCD"], "McDonald's Corporation; McDonald\u2019s said", "McDonald"),
+    (["LOWES COMPANIES INC"], ["LOW"], "Lowe's Companies, Inc. Lowe\u2019s said", "Lowe"),
+    (["US BANCORP \\DE\\"], ["USB"], "U.S. Bancorp said. US Bancorp", "Bancorp"),
+    (["E TRADE FINANCIAL CORP"], ["ETFC"], "E*TRADE Financial Corporation. E*TRADE said", "TRADE"),
+    (["YUM BRANDS INC"], ["YUM"], "Yum! Brands, Inc. said Yum! grew.", "Yum"),
+    (["Mondelez International, Inc."], ["MDLZ"], "Mondel\u0113z International said", "Mondel"),
+    (["lululemon athletica inc."], ["LULU"], "lululemon athletica inc. said lululemon's", "lulu"),
+    (["AMAZON COM INC"], ["AMZN"], "Amazon.com, Inc. today. Amazon announced", "Amazon"),
+    (["COCA COLA CO"], ["KO"], "The Coca-Cola Company; Coca\u2011Cola said", "Coca"),
+    (["WAL MART STORES INC"], ["WMT"], "Wal-Mart Stores, Inc. said Wal-Mart's", "Wal"),
+    (["EXXON MOBIL CORP"], ["XOM"], "Exxon Mobil Corporation. ExxonMobil said. Exxon", "Exxon"),
+    (["BERKSHIRE HATHAWAY INC"], ["BRK.B"], "BRK.B and BRK-B shares; Berkshire said", "BRK"),
+    (["ACME HOLDINGS INC"], ["ACME"], "AcmeCare launched. See acme.com/ir", "cme"),
+    (["TEXAS INSTRUMENTS INC"], ["TXN"], "Texas Instruments Incorporated said", "Instruments"),
+]
+
+
+@pytest.mark.parametrize(("names", "tickers", "text", "gone"), REAL_NAMES)
+def test_names_as_they_are_really_written_are_hidden(names, tickers, text, gone):
+    out = prepare(text, names=names, tickers=tickers)
+    assert gone not in out
+    assert A.COMPANY in out or A.LINK in out
+
+
+def test_hiding_a_name_leaves_the_words_around_it_readable():
+    out = prepare("Texas Instruments said in Dallas, Texas.", names=["TEXAS INSTRUMENTS INC"])
+    assert out == f"{A.COMPANY} said in Dallas, Texas."
+    out = prepare("News Corp News Release: the news was good.", names=["NEWS CORP"])
+    assert out == f"{A.COMPANY} News Release: the news was good."
+    out = prepare("GE said at 5:00 PM ET in Boston, MA.", names=["GENERAL ELECTRIC CO"])
+    assert out == f"{A.COMPANY} said at 5:00 PM ET in Boston, MA."
+    out = prepare("Acme co-founder Jane Doe of Acme Company spoke.")
+    assert out == f"{A.COMPANY} co-founder Jane Doe of {A.COMPANY} spoke."
 
 
 def test_stock_symbols_are_hidden_with_and_without_their_exchange():
@@ -177,15 +233,70 @@ def test_years_become_distances_from_the_year_of_the_announcement():
         "2016-2017 we expect growth. FY2017, FY17, Q3'17 and Q4 18 are fiscal periods."
     )
     out = prepare(text)
-    assert "201" not in out
+    assert "201" not in out.replace("Q4 18", "")
     assert "September 30, year T, against year T-1." in out
-    assert "For year T+1 and year T-1-year T we expect" in out
-    assert "FY year T, FY year T, Q3 year T and Q4 year T+1" in out
+    assert "For year T+1 and year T-1 to year T we expect" in out
+    # "Q4 18" with a space could be "18 stores in the fourth quarter": left alone.
+    assert "FY year T, FY year T, Q3 year T and Q4 18 are" in out
 
 
 def test_numbers_that_are_not_years_are_kept():
     text = "Revenue was $2,017 million, or 2017.5 units, up 2015% on 12017 orders at $2018 each."
     assert prepare(text) == text
+    text = "About 2000 employees at 2000 Purchase Street; the Russell 2000; Q4 15% and Q1 20 new."
+    assert prepare(text) == text
+
+
+def test_a_year_far_from_the_announcement_gives_no_distance_away():
+    # "The Reform Act of year T-22" would tell the model the year at once.
+    out = prepare(
+        "the Private Securities Litigation Reform Act of 1995 and the Securities Act of 1933. "
+        "Founded in 1923. The Sarbanes-Oxley Act of 2016. Notes due 2027 and 2055."
+    )
+    assert out == (
+        f"the Private Securities Litigation Reform Act of {A.OTHER_YEAR} and the Securities "
+        f"Act of {A.OTHER_YEAR}. Founded in {A.OTHER_YEAR}. The Sarbanes-Oxley Act of "
+        f"{A.OTHER_YEAR}. Notes due year T+10 and {A.OTHER_YEAR}."
+    )
+    assert A.OTHER_YEAR in A.PROMPT
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("October 26,2017", "October 26, year T"),
+        ("Sept.2017", "Sept. year T"),
+        ("As of 12/31/2017 and 12/31/17.", "As of 12/31 of year T and 12/31 of year T."),
+        ("on 10-26-17.", "on 10/26 of year T."),
+        ("dated 2017-10-26", "dated 10/26 of year T"),
+        ("09.30.2016", "09/30 of year T-1"),
+        ("December 31, '17", "December 31, year T"),
+        ("fiscal year '18", "fiscal year year T+1"),
+        ("fiscal 2017-18", "fiscal year T to year T+1"),
+        ("the 2017/18 season", "the year T to year T+1 season"),
+        ("FY17-18", "FY year T to year T+1"),
+        (
+            "CY17, 2H17, 3Q17, Q3-17, FQ3'17",
+            "CY year T, 2H year T, 3Q year T, Q3 year T, FQ3 year T",
+        ),
+        ("FY2017E and 2018E", "FY year T E and year T+1 E"),
+        ("2017-10 notes", "year T -10 notes"),
+    ],
+)
+def test_the_ways_a_year_is_written_are_all_hidden(text, expected):
+    assert prepare(text) == expected
+
+
+def test_bullet_points_of_highlights_are_not_taken_for_a_table():
+    text = (
+        "Third quarter highlights:\n"
+        "- GAAP EPS $1.20 vs $1.05, +14%\n"
+        "- Revenue $1,204 vs $1,075, +12%\n"
+        "- Margin 31.0% vs 29.5%\n"
+        "- Orders 2,400 vs 2,100\n"
+        "\u2022 Cash 900 vs 700"
+    )
+    assert A.drop_number_tables(text) == text
 
 
 def test_a_two_digit_number_far_from_the_year_is_not_a_year():
@@ -437,15 +548,96 @@ def test_a_kind_without_any_announcement_still_gives_its_columns():
     assert at(panel, "2021-03-11", "AAA", "news_text_count") == 1
 
 
-def test_announcements_of_companies_outside_the_prices_and_rows_without_scores_are_ignored():
+def test_announcements_of_companies_outside_the_prices_are_ignored():
     table = scored(
         ("ZZZ", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
         ("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
     )
-    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-06-10"), A.EARNINGS, None, 0, 0, 0, 0]
+    panel, notes = A.build_panel(make_prices(), table)
+    assert notes["earnings_used"] == 2  # counted before the prices are looked at
+    assert at(panel, "2021-03-11", "AAA", "earn_text_tone") == 2
+    assert panel.xs("BBB", level="ticker")["earn_text_tone"].isna().all()
+
+
+def test_a_results_announcement_without_scores_blanks_the_scores_and_keeps_the_age():
+    # The second quarter's announcement had no press release that could be
+    # scored. The first quarter's scores must not stand in for it.
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 1, 1, 0, 0),
+        ("AAA", "2021-09-08", A.EARNINGS, -1, 0, 0, 0, 0),
+    )
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-06-09"), A.EARNINGS, *[np.nan] * 5]
     panel, notes = A.build_panel(make_prices(), table)
     assert notes["earnings_used"] == 2
-    assert at(panel, "2021-06-11", "AAA", "earn_text_tone") == 2  # the unscored one is not there
+    assert notes["earnings_without_score"] == 1
+    assert at(panel, "2021-06-09", "AAA", "earn_text_tone") == 2
+    assert np.isnan(at(panel, "2021-06-10", "AAA", "earn_text_tone"))
+    assert np.isnan(at(panel, "2021-06-10", "AAA", "earn_text_hype"))
+    assert at(panel, "2021-06-10", "AAA", "earn_text_age") == 1
+    # ... and the third quarter has no change in tone: the one before has no tone.
+    assert at(panel, "2021-09-09", "AAA", "earn_text_tone") == -1
+    assert np.isnan(at(panel, "2021-09-09", "AAA", "earn_text_tone_change"))
+    check = A.check_point_in_time(make_prices(), table, panel)
+    assert check["ok"]
+
+
+def test_a_scored_release_beside_an_unscored_one_on_the_same_day_is_used():
+    table = scored(("AAA", "2021-03-10", A.EARNINGS, 2, 1, 1, 0, 0))
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-03-10"), A.EARNINGS, *[np.nan] * 5]
+    panel, notes = A.build_panel(make_prices(), table)
+    assert at(panel, "2021-03-11", "AAA", "earn_text_tone") == 2
+    assert notes["earnings_without_score"] == 0
+
+
+def test_another_announcement_without_scores_is_not_counted():
+    table = scored(("AAA", "2021-03-10", A.OTHER, 2, 0, 1, 0, 0))
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-03-11"), A.OTHER, *[np.nan] * 5]
+    panel, _ = A.build_panel(make_prices(), table)
+    assert at(panel, "2021-03-15", "AAA", "news_text_count") == 1
+
+
+def test_the_change_in_tone_is_never_against_two_quarters_back():
+    # Quarters are about 91 days apart: the limit lies between one and two.
+    assert 91 + 40 <= A.PREVIOUS_WITHIN_DAYS < 182 - 40
+
+
+def test_news_values_do_not_depend_on_the_other_stocks_in_the_table():
+    # Three announcements on one day give means in thirds. A running total over
+    # all stocks would give AAA another last digit when BBB's rows are removed,
+    # and the look-ahead check, which builds the table again from fewer rows,
+    # would call that a leak.
+    rows = []
+    for ticker in ("AAA", "BBB", "CCC", "DDD"):
+        for day, tones in (
+            ("2021-03-10", (1, 2, 2)),
+            ("2021-03-24", (-1, 0, 2)),
+            ("2021-06-02", (1, 1, 2)),
+        ):
+            rows.extend((ticker, day, A.OTHER, tone, 0, tone, 0, 1) for tone in tones)
+    table = scored(*rows)
+    prices = make_prices(tickers=("AAA", "BBB", "CCC", "DDD"))
+    panel, _ = A.build_panel(prices, table)
+    alone, _ = A.build_panel(make_prices(tickers=("DDD",)), table[table["ticker"] == "DDD"])
+    both = panel.xs("DDD", level="ticker", drop_level=False)
+    pd.testing.assert_frame_equal(both, alone, check_exact=True)
+    assert A.check_point_in_time(prices, table, panel)["ok"]
+    assert at(panel, "2021-03-11", "AAA", "news_text_tone") == pytest.approx(5 / 3, abs=1e-6)
+
+
+def test_what_is_left_showing_is_found_for_a_person_to_read():
+    names, tickers = ["COCA COLA CO"], ["KO"]
+    shown = prepare(
+        "Coca-Cola grew in 2017. Coke and Sprite sold well.", names=names, tickers=tickers
+    )
+    assert A.left_showing(shown, names, tickers) == {"names": [], "years": []}
+    left = A.left_showing("Shares of Coca Cola rose in 2017, said ACME.", names, ["ACME"])
+    assert len(left["names"]) == 3 and "Coca" in left["names"][0]  # Coca, Cola, ACME
+    assert len(left["years"]) == 1 and "2017" in left["years"][0]
+    # An everyday word of a name is not reported, nor a number with a currency sign.
+    assert A.left_showing("Our target is $2,017.", ["TARGET CORP"], ["TGT"]) == {
+        "names": [],
+        "years": [],
+    }
 
 
 def test_a_scored_table_that_is_not_one_is_explained():

@@ -1305,6 +1305,7 @@ def main(argv=None) -> int:
     # Financials belong to one set of prices: the old ones go before the new prices come.
     removed = store.remove_fundamentals(directory)
     removed_events = store.remove_events(directory)
+    removed_announcements = store.remove_announcements(directory)
     store.save_prices(prices, directory)
     _write_meta(summary, bool(report["ok"]), directory)
 
@@ -1340,6 +1341,12 @@ def main(argv=None) -> int:
         print(
             "The company events that were in the cache were built for the old prices and "
             "were removed. To have them again: `python -m data.sharadar --add-events`."
+        )
+    if removed_announcements:
+        print(
+            "The announcement scores that were in the cache were built for the old prices and "
+            "were removed. The downloaded texts and their scores are kept: `python -m "
+            "data.edgar` fetches what the new prices need, then `python -m data.edgar --build`."
         )
     print(f"saved to {directory}")
     if open_report["ok"] and not report["ok"]:

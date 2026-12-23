@@ -57,6 +57,7 @@ Which announcements
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -91,6 +92,9 @@ ARCHIVE_FILE = "announcements.sqlite"
 REQUESTS_PER_SECOND = 8.0
 TIMEOUT_S = 60
 RETRIES = 4
+# After this many downloads in a row have failed the network is down, or the
+# SEC is: stop and say so, do not go through a hundred thousand more.
+FAILURES_IN_A_ROW = 20
 # Stop reading a filing after this much if no press release has turned up.
 MAX_FILING_BYTES = 6 * 1024 * 1024
 _CHUNK = 64 * 1024
@@ -106,11 +110,14 @@ LEAD_DAYS = rules.EARNINGS_STALE_DAYS + rules.PREVIOUS_WITHIN_DAYS + 10
 MIN_RELEASE_CHARS = 300
 # The body of an 8-K is used in place of a missing press release only when it
 # is long enough to hold the news itself and not just "see exhibit 99.1".
-MIN_BODY_CHARS = 3000
+MIN_BODY_CHARS = 1500
 # The most characters of a text that are kept. The scoring step reads less.
 STORE_CHARS = 40_000
 
 OK, NO_RELEASE, MISSING = "ok", "no_release", "missing"
+# In the scores' ``usable`` column: 1 scored, 0 the model found no news in the
+# text, and this for an answer that could not be read.
+UNREADABLE = -1
 
 _NO_USER_AGENT = (
     f"The SEC asks every program that reads its site to say who runs it. Add a line to .env "
@@ -125,6 +132,10 @@ class EdgarError(RuntimeError):
 
 class NotFound(EdgarError):
     """The SEC has no such document."""
+
+
+class Stopped(EdgarError):
+    """The download was told to stop while this request was waiting."""
 
 
 class Blocked(EdgarError):
@@ -178,10 +189,13 @@ class Sec:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.user_agent = user_agent
+        # A header can only carry Latin-1: "José" is sent as "Jose".
+        self.user_agent = rules._plain_letters(user_agent).encode("ascii", "ignore").decode()
         self._gap = 1.0 / per_second
         self._opener = opener or urllib.request.urlopen
-        self._sleep = sleep
+        self._halted = threading.Event()
+        # The real wait ends at once when the download is told to stop.
+        self._sleep = self._halted.wait if sleep is time.sleep else sleep
         self._clock = clock
         self._lock = threading.Lock()
         self._next = 0.0
@@ -196,7 +210,17 @@ class Sec:
         if start > now:
             self._sleep(start - now)
 
-    def _read(self, url: str, stop: Callable[[bytes], bool] | None, max_bytes: int | None) -> bytes:
+    def halt(self) -> None:
+        """Make every request that is waiting, and every later one, give up at once."""
+        self._halted.set()
+
+    def _read(
+        self,
+        url: str,
+        stop: Callable[[bytes], bool] | None,
+        max_bytes: int | None,
+        whole: Callable[[bytes], bool] | None,
+    ) -> bytes:
         request = urllib.request.Request(
             url,
             headers={"User-Agent": self.user_agent, "Accept-Encoding": "gzip"},
@@ -205,15 +229,29 @@ class Sec:
             encoding = str(response.headers.get("Content-Encoding", "")).lower()
             inflate = zlib.decompressobj(16 + zlib.MAX_WBITS) if "gzip" in encoding else None
             body = bytearray()
+            received = 0
             while True:
                 chunk = response.read(_CHUNK)
                 if not chunk:
                     break
+                received += len(chunk)
                 body += inflate.decompress(chunk) if inflate else chunk
+                # Ending the read on purpose: what is left is not wanted.
                 if max_bytes is not None and len(body) >= max_bytes:
-                    break
+                    return bytes(body)
                 if stop is not None and stop(bytes(body)):
-                    break
+                    return bytes(body)
+            # The connection closed. That is also what a broken connection looks
+            # like, and half a filing must not be taken for a whole one.
+            length = str(response.headers.get("Content-Length", "")).strip()
+            if inflate is not None:
+                if not inflate.eof:
+                    raise EOFError("the compressed answer was cut off")
+            elif length.isdigit():
+                if received < int(length):
+                    raise EOFError(f"only {received:,} of {int(length):,} bytes arrived")
+            elif whole is not None and not whole(bytes(body)):
+                raise EOFError("the answer was cut off before its end")
             return bytes(body)
 
     def fetch(
@@ -222,15 +260,23 @@ class Sec:
         *,
         stop: Callable[[bytes], bool] | None = None,
         max_bytes: int | None = None,
+        whole: Callable[[bytes], bool] | None = None,
     ) -> bytes:
-        """The body of ``url``. ``stop`` may end the read early; so does ``max_bytes``."""
+        """The body of ``url``. ``stop`` may end the read early; so does ``max_bytes``.
+
+        An answer that ends before its time counts as a failure and is asked
+        for again. Where the connection gives no way to tell (no compression,
+        no length), ``whole`` is asked whether the body is complete.
+        """
         problem: Exception | None = None
         for attempt in range(RETRIES):
             if attempt:
-                self._sleep(min(60.0, 2.0 * 3**attempt))
+                self._sleep(2.0 * 3 ** (attempt - 1))  # 2, 6 and 18 seconds
+            if self._halted.is_set():
+                raise Stopped("the download was stopped")
             self._pace()
             try:
-                return self._read(url, stop, max_bytes)
+                return self._read(url, stop, max_bytes, whole)
             except urllib.error.HTTPError as error:
                 if error.code == 404:
                     raise NotFound(f"the SEC has no document at {url}") from None
@@ -244,8 +290,8 @@ class Sec:
                 problem = error  # 429 and 5xx: wait and try again
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
                 problem = error
-            except (zlib.error, EOFError) as error:
-                problem = error
+            except (zlib.error, EOFError, http.client.HTTPException) as error:
+                problem = error  # cut off on the way: IncompleteRead is one of these
         raise EdgarError(f"could not read {url} after {RETRIES} tries: {problem}")
 
 
@@ -315,9 +361,16 @@ def parse_submissions(payload: dict) -> tuple[list[dict], list[dict], list[str]]
     return rows, older, names
 
 
+def _json(body: bytes):
+    try:
+        return json.loads(body)
+    except ValueError as error:  # an error page, or a list cut off on the way
+        raise EdgarError(f"the SEC's list of filings could not be read: {error}") from None
+
+
 def list_filings(sec: Sec, cik: int, since: str) -> tuple[list[dict], list[str]]:
     """Every 8-K of one company filed on or after ``since``, and the company's names."""
-    payload = json.loads(sec.fetch(SUBMISSIONS_URL.format(cik=cik)))
+    payload = _json(sec.fetch(SUBMISSIONS_URL.format(cik=cik)))
     rows, older, names = parse_submissions(payload)
     for entry in older:
         # A file whose newest filing is before ``since`` has nothing we need.
@@ -325,7 +378,7 @@ def list_filings(sec: Sec, cik: int, since: str) -> tuple[list[dict], list[str]]
             continue
         if not re.fullmatch(r"[A-Za-z0-9._-]+\.json", entry["name"]):
             continue
-        more = json.loads(sec.fetch(OLDER_SUBMISSIONS_URL.format(name=entry["name"])))
+        more = _json(sec.fetch(OLDER_SUBMISSIONS_URL.format(name=entry["name"])))
         rows.extend(parse_submissions(more)[0])
     seen: dict[str, dict] = {}
     for row in rows:
@@ -387,29 +440,53 @@ class _Reader(HTMLParser):
         "section article header footer".split()
     )
     _CELLS = frozenset(("td", "th"))
+    _ROWS = frozenset(("tr", "table"))
     _SKIPPED = frozenset(("script", "style", "head", "ix:header"))
+    # A cell with less text than this is a cell of a table of figures: the
+    # paragraphs filing software puts inside it ("<td><p>1,204</p></td>") must
+    # not break its row into lines. A longer one is a page laid out with a
+    # table, and its paragraphs are paragraphs.
+    _SHORT_CELL = 120
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._skip = 0
         self._pre = 0
+        self._cells: list[int] = []  # where in ``parts`` each open cell began
+
+    def _close_cells(self, keep: int = 0) -> None:
+        while len(self._cells) > keep:
+            start = self._cells.pop()
+            inside = "".join(self.parts[start:])
+            if len(inside.strip()) < self._SHORT_CELL and not self._pre:
+                self.parts[start:] = [_WHITESPACE.sub(" ", inside)]
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag in self._SKIPPED:
+        if tag == "body":
+            self._skip = 0  # a <head> that was never closed must not hide the page
+        elif tag in self._SKIPPED:
             self._skip += 1
         elif tag in self._BLOCKS:
+            if tag in self._ROWS:
+                self._close_cells()
             self.parts.append("\n")
             self._pre += tag == "pre"
         elif tag in self._CELLS:
+            self._close_cells()  # a cell that was never closed ends at the next one
             self.parts.append("  ")
+            self._cells.append(len(self.parts))
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._SKIPPED:
             self._skip = max(0, self._skip - 1)
         elif tag in self._BLOCKS:
+            if tag in self._ROWS:
+                self._close_cells()
             self.parts.append("\n")
             self._pre = max(0, self._pre - (tag == "pre"))
+        elif tag in self._CELLS:
+            self._close_cells(max(0, len(self._cells) - 1))
 
     def handle_data(self, data: str) -> None:
         if self._skip:
@@ -462,10 +539,32 @@ def pick_release(documents: list[dict], kind: str) -> tuple[str, str] | None:
     if kind == rules.EARNINGS:
         for document in documents:
             if document["type"] == FORM and _readable(document):
-                text = to_text(document["body"])
+                text = results_section(to_text(document["body"]))
                 if len(text) >= MIN_BODY_CHARS:
                     return document["type"], text
     return None
+
+
+_RESULTS_ITEM = re.compile(r"^[ \t]*Item\s+2\.02\b", re.IGNORECASE | re.MULTILINE)
+_NEXT_PART = re.compile(
+    r"^[ \t]*(?:Item\s+\d\.\d\d\b|SIGNATURES?\s*$|EXHIBIT\s+INDEX\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def results_section(form_text: str) -> str:
+    """What a form 8-K itself says under "Item 2.02", the results; "" if it has no such part.
+
+    The form's cover page, its other items and its signatures are not an
+    announcement: a form that only says "see the attached press release" is
+    long enough to look like one, and must not be scored as one.
+    """
+    start = _RESULTS_ITEM.search(form_text)
+    if start is None:
+        return ""
+    rest = form_text[start.end() :]
+    end = _NEXT_PART.search(rest)
+    return (rest[: end.start()] if end else rest).strip()
 
 
 def _decode(raw: bytes) -> str:
@@ -495,7 +594,12 @@ def fetch_release(sec: Sec, cik: int, accession: str, kind: str) -> tuple[str, s
         found["release"] = pick_release(exhibits, rules.OTHER)
         return found["release"] is not None
 
-    body = sec.fetch(url, stop=stop, max_bytes=MAX_FILING_BYTES)
+    def whole(body: bytes) -> bool:
+        # Every filing ends with this line (the oldest with the second one).
+        tail = body[-400:]
+        return b"</SEC-DOCUMENT>" in tail or b"END PRIVACY-ENHANCED MESSAGE" in tail
+
+    body = sec.fetch(url, stop=stop, max_bytes=MAX_FILING_BYTES, whole=whole)
     if found["release"] is not None:
         return found["release"]
     return pick_release(split_documents(_decode(body)), kind)
@@ -599,7 +703,8 @@ class Archive:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
+        # One run at a time writes here; a second one waits this long for its turn.
+        self.db = sqlite3.connect(self.path, timeout=30)
         self.db.executescript(_SCHEMA)
         self.db.commit()
 
@@ -636,17 +741,32 @@ class Archive:
         """``(cik, first day needed)`` of the companies whose filings must be listed.
 
         A company is listed once. It is listed again when an earlier day is
-        needed than last time, or when ``refresh`` asks for the newest filings.
+        needed than last time, when days are needed that came after the list
+        was made (the price cache was extended), or when ``refresh`` asks.
         """
         rows = self.db.execute(
-            "SELECT t.cik, MIN(t.first), c.listed_since FROM tickers t "
-            "LEFT JOIN companies c ON c.cik = t.cik GROUP BY t.cik ORDER BY t.cik"
+            "SELECT t.cik, MIN(t.first), MAX(t.last), c.listed_since, c.listed_at "
+            "FROM tickers t LEFT JOIN companies c ON c.cik = t.cik "
+            "GROUP BY t.cik ORDER BY t.cik"
         ).fetchall()
         return [
             (int(cik), str(first))
-            for cik, first, listed_since in rows
-            if refresh or listed_since is None or str(first) < str(listed_since)
+            for cik, first, last, listed_since, listed_at in rows
+            if refresh
+            or listed_since is None
+            or str(first) < str(listed_since)
+            or str(last) > str(listed_at)[:10]
         ]
+
+    def mark_not_found(self, cik: int, since: str) -> None:
+        """The SEC has no list for this company: remember that, keep what was known."""
+        with self.db:
+            self.db.execute(
+                "INSERT INTO companies VALUES (?, '[]', ?, ?, 0) ON CONFLICT (cik) DO UPDATE "
+                "SET listed_at = excluded.listed_at, "
+                "listed_since = MIN(listed_since, excluded.listed_since)",
+                (cik, _now(), since),
+            )
 
     def add_filings(self, cik: int, since: str, filings: list[dict], names: list[str]) -> None:
         with self.db:
@@ -710,27 +830,35 @@ class Archive:
     def texts_without_score(
         self,
         kinds: Iterable[str],
-        scorer: str,
+        scorer: str | None,
         *,
         since: str | None = None,
         until: str | None = None,
+        retry_unreadable: bool = False,
     ) -> pd.DataFrame:
         """The downloaded texts ``scorer`` has not scored yet, the newest first.
 
         Columns: ``accession``, ``cik``, ``filed``, ``kind``, ``narrative_chars``.
         Newest first, so that a job that is stopped early has covered whole
-        recent years and not a slice of every company's past.
+        recent years and not a slice of every company's past. A text whose
+        answer could not be read counts as done unless ``retry_unreadable``.
+        With ``scorer`` None: every downloaded text, scored or not.
         """
         where, args = self._wanted(kinds)
         query = (
             f"SELECT f.accession, f.cik, f.filed, f.kind, x.narrative_chars {where} "
-            "AND x.status = ? AND NOT EXISTS (SELECT 1 FROM scores s WHERE "
-            "s.accession = f.accession AND s.scorer = ?)"
+            "AND x.status = ?"
         )
         query = query.replace(
             "FROM filings f WHERE", "FROM filings f JOIN texts x ON x.accession = f.accession WHERE"
         )
-        args = [*args, OK, scorer]
+        args = [*args, OK]
+        if scorer is not None:
+            query += (
+                " AND NOT EXISTS (SELECT 1 FROM scores s WHERE s.accession = f.accession "
+                f"AND s.scorer = ?{' AND s.usable >= 0' if retry_unreadable else ''})"
+            )
+            args.append(scorer)
         if since:
             query += " AND f.filed >= ?"
             args.append(_day(since))
@@ -771,6 +899,30 @@ class Archive:
                 ),
             )
 
+    def add_unreadable(
+        self, accession: str, scorer: str, input_tokens: int, output_tokens: int
+    ) -> None:
+        """Record that the model's answer for this text could not be read, twice.
+
+        Kept apart from "the model found no news in it" (``usable`` 0): the
+        text is out of the daily table either way, but this one can be asked
+        for again (``texts_without_score(retry_unreadable=True)``).
+        """
+        blank = dict.fromkeys(rules.FIELDS, 0)
+        self.add_score(accession, scorer, blank, input_tokens, output_tokens)
+        with self.db:
+            self.db.execute(
+                "UPDATE scores SET usable = ? WHERE accession = ? AND scorer = ?",
+                (UNREADABLE, accession, scorer),
+            )
+
+    def unreadable(self, scorer: str) -> int:
+        return int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM scores WHERE scorer = ? AND usable = ?", (scorer, UNREADABLE)
+            ).fetchone()[0]
+        )
+
     def scorers(self) -> dict[str, int]:
         """How many texts each scorer has scored."""
         return dict(
@@ -778,22 +930,31 @@ class Archive:
         )
 
     def scored(self, scorer: str) -> pd.DataFrame:
-        """The usable scores of one scorer, one row per ticker and filing.
+        """What ``scorer`` made of the wanted announcements, one row per ticker and filing.
 
         Columns: ``ticker``, ``filed``, ``kind`` and the fields. A filing of a
         company with two classes of share gives a row for each ticker. Only
         filings inside the span a ticker is wanted for are returned.
+
+        Every results announcement is there, with blank fields when it has no
+        usable score (nothing to read in the filing, a text the model could
+        not use, or not scored yet): the daily table has to know that the
+        company reported. Other announcements are there only with a score.
         """
         fields = ", ".join(f"s.{name}" for name in rules.FIELDS)
         table = pd.read_sql_query(
-            f"SELECT t.ticker, f.filed, f.kind, {fields} FROM scores s "
-            "JOIN filings f ON f.accession = s.accession JOIN tickers t ON t.cik = f.cik "
-            "WHERE s.scorer = ? AND s.usable = 1 AND f.filed >= t.first AND f.filed <= t.last "
+            f"SELECT t.ticker, f.filed, f.kind, {fields} FROM filings f "
+            "JOIN tickers t ON t.cik = f.cik LEFT JOIN scores s "
+            "ON s.accession = f.accession AND s.scorer = ? AND s.usable = 1 "
+            "WHERE f.filed >= t.first AND f.filed <= t.last "
+            "AND (s.accession IS NOT NULL OR f.kind = ?) "
             "ORDER BY t.ticker, f.filed, f.accession",
             self.db,
-            params=[scorer],
+            params=[scorer, rules.EARNINGS],
         )
         table["filed"] = pd.to_datetime(table["filed"])
+        for name in rules.FIELDS:
+            table[name] = pd.to_numeric(table[name], errors="coerce").astype("float64")
         return table
 
     # -- counts ----------------------------------------------------------------
@@ -861,64 +1022,100 @@ def download(
     done = {
         "companies_listed": 0,
         "companies_missing": 0,
+        "companies_failed": 0,
         "texts": 0,
         "no_release": 0,
         "missing": 0,
         "failed": 0,
+        "stopped": "",
     }
+    in_a_row = 0
+
+    def give_up(what: str) -> None:
+        sec.halt()
+        done["stopped"] = (
+            f"the last {FAILURES_IN_A_ROW} {what} all failed, so the download stopped: the "
+            "network or the SEC's site seems to be down. What was downloaded is kept; run "
+            "the command again later."
+        )
+
     todo = archive.companies_to_list(refresh)
     if todo:
         say(f"listing the filings of {len(todo):,} companies ...")
 
-    def listing(job: tuple[int, str]) -> tuple[int, str, list[dict] | None, list[str]]:
+    def listing(job: tuple[int, str]) -> tuple[int, str, str, list[dict], list[str]]:
         cik, since = job
         try:
             filings, names = list_filings(sec, cik, since)
         except NotFound:
-            return cik, since, None, []
-        return cik, since, filings, names
-
-    for number, (cik, since, filings, names) in enumerate(_parallel(listing, todo, workers), 1):
-        if filings is None:
-            archive.add_filings(cik, since, [], [])
-            done["companies_missing"] += 1
-        else:
-            archive.add_filings(cik, since, filings, names)
-            done["companies_listed"] += 1
-        if number % 250 == 0:
-            say(f"  {number:,} of {len(todo):,} companies listed")
-
-    wanted = archive.filings_without_text(kinds)
-    if limit is not None:
-        wanted = wanted[: max(0, limit)]
-    if wanted:
-        say(f"downloading {len(wanted):,} announcements ...")
-
-    def release(job: tuple[str, int, str]) -> tuple[str, str, tuple[str, str] | None]:
-        accession, cik, kind = job
-        try:
-            return accession, OK, fetch_release(sec, cik, accession, kind)
-        except NotFound:
-            return accession, MISSING, None
+            return cik, since, MISSING, [], []
         except Blocked:
             raise
         except EdgarError:
-            return accession, "failed", None
+            return cik, since, "failed", [], []  # this company only: go on with the rest
+        return cik, since, OK, filings, names
 
-    for number, (accession, status, found) in enumerate(_parallel(release, wanted, workers), 1):
-        if status == "failed":
-            done["failed"] += 1  # not recorded: the next run tries it again
-        elif status == MISSING:
-            archive.add_text(accession, MISSING)
-            done["missing"] += 1
-        elif found is None:
-            archive.add_text(accession, NO_RELEASE)
-            done["no_release"] += 1
-        else:
-            archive.add_text(accession, OK, found[0], found[1])
-            done["texts"] += 1
-        if number % 500 == 0:
-            say(f"  {number:,} of {len(wanted):,} announcements read")
+    try:
+        results = _parallel(listing, todo, workers)
+        for number, (cik, since, status, filings, names) in enumerate(results, 1):
+            if status == "failed":
+                done["companies_failed"] += 1  # not recorded: the next run lists it again
+                in_a_row += 1
+                if in_a_row >= FAILURES_IN_A_ROW:
+                    give_up("lists of filings")
+                    return done
+                continue
+            in_a_row = 0
+            if status == MISSING:
+                archive.mark_not_found(cik, since)
+                done["companies_missing"] += 1
+            else:
+                archive.add_filings(cik, since, filings, names)
+                done["companies_listed"] += 1
+            if number % 100 == 0:
+                say(f"  {number:,} of {len(todo):,} companies listed")
+
+        wanted = archive.filings_without_text(kinds)
+        if limit is not None:
+            wanted = wanted[: max(0, limit)]
+        if wanted:
+            say(f"downloading {len(wanted):,} announcements ...")
+
+        def release(job: tuple[str, int, str]) -> tuple[str, str, tuple[str, str] | None]:
+            accession, cik, kind = job
+            try:
+                return accession, OK, fetch_release(sec, cik, accession, kind)
+            except NotFound:
+                return accession, MISSING, None
+            except Blocked:
+                raise
+            except EdgarError:
+                return accession, "failed", None
+
+        results = _parallel(release, wanted, workers)
+        for number, (accession, status, found) in enumerate(results, 1):
+            if status == "failed":
+                done["failed"] += 1  # not recorded: the next run tries it again
+                in_a_row += 1
+                if in_a_row >= FAILURES_IN_A_ROW:
+                    give_up("downloads")
+                    return done
+                continue
+            in_a_row = 0
+            if status == MISSING:
+                archive.add_text(accession, MISSING)
+                done["missing"] += 1
+            elif found is None:
+                archive.add_text(accession, NO_RELEASE)
+                done["no_release"] += 1
+            else:
+                archive.add_text(accession, OK, found[0], found[1])
+                done["texts"] += 1
+            if number % 200 == 0:
+                say(f"  {number:,} of {len(wanted):,} announcements read")
+    except BaseException:
+        sec.halt()  # Ctrl-C or a refusal: the requests still waiting give up at once
+        raise
     return done
 
 
@@ -968,9 +1165,16 @@ def build_table(
     ``data.announcements.check_point_in_time``; a failure raises ``EdgarError``.
     """
     scored = archive.scored(scorer)
-    kinds = tuple(kind for kind in rules.KINDS if (scored["kind"] == kind).any())
+    with_score = scored.dropna(subset=list(rules.FIELDS))
+    kinds = tuple(kind for kind in rules.KINDS if (with_score["kind"] == kind).any())
     if not kinds:
         known = ", ".join(f"{name} ({n:,})" for name, n in archive.scorers().items()) or "none"
+        if scorer in archive.scorers():
+            raise EdgarError(
+                f"{scorer} has looked at {archive.scorers()[scorer]:,} announcements in "
+                f"{archive.path} and found none of them usable, so there is nothing to build "
+                "a table from. Look at what it was sent: `python -m agent.text_scoring --show 3`."
+            )
         raise EdgarError(
             f"there are no scores by {scorer} in {archive.path}. Scores there: {known}. Score "
             "the announcements first: `python -m agent.text_scoring`."
@@ -978,8 +1182,10 @@ def build_table(
     counts = archive.counts(kinds, scorer)
     waiting = counts["texts"] - counts["scored"]
     not_fetched = counts["filings"] - counts["fetched"]
-    if (waiting or not_fetched) and not partial:
+    not_listed = len(archive.companies_to_list(refresh=False))
+    if (waiting or not_fetched or not_listed) and not partial:
         raise EdgarError(
+            f"{not_listed:,} companies of the price cache have not had their filings listed, "
             f"{not_fetched:,} announcements are not downloaded yet and {waiting:,} are not "
             "scored yet. A table built now would have holes that look like days without "
             "news. Finish the download (`python -m data.edgar`) and the scoring (`python -m "
@@ -1013,6 +1219,7 @@ def build_table(
         for year, row in by_year.iterrows()
     }
     filled = panel[listed].notna().mean() if listed.any() else panel.notna().mean() * 0.0
+    open_scores = with_score[with_score["kind"].isin(kinds) & (with_score["filed"] < TEST_START)]
     summary = {
         "source": SOURCE,
         "scorer": scorer,
@@ -1020,9 +1227,10 @@ def build_table(
         "prompt_version": rules.PROMPT_VERSION,
         "kinds": list(kinds),
         "columns": list(panel.columns),
-        "announcements": len(scored),
-        "last_filed": scored["filed"].max().date().isoformat(),
-        "partial": bool(waiting or not_fetched),
+        "announcements": len(open_scores),
+        "last_filed": open_scores["filed"].max().date().isoformat() if len(open_scores) else "",
+        "partial": bool(waiting or not_fetched or not_listed),
+        "companies_not_listed": int(not_listed),
         "not_downloaded": int(not_fetched),
         "not_scored": int(waiting),
         "coverage": {str(name): round(float(share), 4) for name, share in filled.items()},
@@ -1037,8 +1245,8 @@ def build_table(
 def format_build_summary(summary: dict) -> str:
     lines = [
         f"daily table of announcement scores: {len(summary['columns'])} columns from "
-        f"{summary['announcements']:,} scored announcements ({', '.join(summary['kinds'])}), "
-        f"the last filed {summary['last_filed']}",
+        f"{summary['announcements']:,} scored announcements ({', '.join(summary['kinds'])}) "
+        f"of the open period, the last filed {summary['last_filed'] or 'never'}",
         f"  scored by {summary['model']} with instruction version {summary['prompt_version']}",
         f"  share of tradable rows with a value in {summary['coverage_column']}, by year "
         "(the sealed test period is not counted):",
@@ -1050,7 +1258,8 @@ def format_build_summary(summary: dict) -> str:
         )
     if summary["partial"]:
         lines.append(
-            f"  PARTIAL: {summary['not_downloaded']:,} announcements were not downloaded and "
+            f"  PARTIAL: {summary.get('companies_not_listed', 0):,} companies were not "
+            f"listed, {summary['not_downloaded']:,} announcements not downloaded and "
             f"{summary['not_scored']:,} not scored when this was built."
         )
     check = summary["point_in_time_check"]
@@ -1182,12 +1391,18 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
+    plain_output()
     raw = args.raw or sharadar.raw_dir()
     directory = store.data_dir()
     path = args.archive or raw_dir() / ARCHIVE_FILE
     try:
         with Archive(path) as archive:
-            scorer = scorer_name(model_in_use(archive, args.model))
+            try:
+                scorer = scorer_name(model_in_use(archive, args.model))
+            except EdgarError:
+                if args.build:
+                    raise
+                scorer = None  # several models' scores: no matter for a download
             if args.status:
                 kinds = _status_kinds(archive, args.kinds)
                 print(format_status(archive.counts(kinds, scorer), kinds, scorer))
@@ -1195,6 +1410,10 @@ def main(argv=None) -> int:
             panel = cached_panel(raw, directory)
             if panel is None:
                 return 2
+            # Which stocks and which days are wanted is read from the cache as
+            # it is now: it may have been rebuilt since the download.
+            companies = read_companies(sharadar.find_raw(raw, "tickers"))
+            n = archive.set_tickers(companies, scope(panel))
             if args.build:
                 table, summary = build_table(archive, panel, scorer, partial=args.partial)
                 store.save_announcements(table, directory)
@@ -1209,8 +1428,6 @@ def main(argv=None) -> int:
             if not user_agent:
                 print(_NO_USER_AGENT, file=sys.stderr)
                 return 2
-            companies = read_companies(sharadar.find_raw(raw, "tickers"))
-            n = archive.set_tickers(companies, scope(panel))
             print(f"{n:,} stocks of the cache were matched to an SEC company number")
             done = download(
                 archive,
@@ -1222,13 +1439,21 @@ def main(argv=None) -> int:
             )
             counts = archive.counts(args.kinds, scorer)
             print(format_status(counts, args.kinds, scorer))
+            if done["companies_failed"]:
+                print(
+                    f"The filings of {done['companies_failed']:,} companies could not be "
+                    "listed; the next run of this command tries them again."
+                )
             if done["failed"]:
                 print(
                     f"{done['failed']:,} downloads failed and will be tried again by the "
                     "next run of this command."
                 )
+            if done["stopped"]:
+                print(done["stopped"], file=sys.stderr)
+                return 3
             left = counts["filings"] - counts["fetched"]
-            if left:
+            if left or done["companies_failed"]:
                 print(f"{left:,} announcements are still to download: run the command again.")
             else:
                 print(
@@ -1242,9 +1467,34 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return 130
+    except sqlite3.Error as error:
+        print(f"error: {archive_problem(path, error)}", file=sys.stderr)
+        return 2
     except (EdgarError, sharadar.SharadarError, rules.AnnouncementsError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+
+
+def plain_output() -> None:
+    """Let a character the terminal cannot show print as "?" and not stop the program.
+
+    A Windows terminal often cannot print the accents and dashes of a press
+    release, and by default that is an error in the middle of the output.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def archive_problem(path: Path, error: Exception) -> str:
+    if "locked" in str(error).lower():
+        return (
+            f"the archive {path} is in use by another run of these commands. One at a time: "
+            "wait for the other to finish, or stop it, and run this again."
+        )
+    return f"the archive {path} could not be read or written: {error}"
 
 
 def _status_kinds(archive: Archive, asked: tuple[str, ...]) -> tuple[str, ...]:

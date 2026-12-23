@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -61,8 +62,11 @@ EFFORT = "medium"
 CHARS_PER_TOKEN = 3.5
 # Tokens around each text that are not the text: Claude Code's own few lines.
 OVERHEAD_TOKENS = 250
-# Tokens of an answer, with the model's short thinking before it.
-ANSWER_TOKENS = 250
+# Tokens of an answer, with the model's thinking before it. A guess until
+# the job has run: after the first texts it prints what they really took.
+ANSWER_TOKENS = 400
+# After this many texts the job says what they took and what the rest will.
+MEASURE_AFTER = 50
 # Claude Code marks each request for caching, and a text that is new to the
 # cache is billed at 1.25 times the input price.
 CACHE_WRITE = 1.25
@@ -167,6 +171,18 @@ async def ask_claude(model: str, message: str) -> Reply:
         reply.error = str(error) or type(error).__name__
         reply.stop = _is_stop(None, reply.error)
     reply.text = "".join(parts)
+    return reply
+
+
+# Claude Code sometimes hands a failed request back as the text of the answer.
+_ERROR_AS_TEXT = re.compile(r"\s*(?:API Error|Error:|Invalid API key|Please run /login)")
+
+
+def _checked(reply: Reply) -> Reply:
+    """``reply``, with an error message that came as the answer's text made an error."""
+    if not reply.error and _ERROR_AS_TEXT.match(reply.text):
+        reply.error = " ".join(reply.text.split())[:300]
+        reply.stop = _is_stop(None, reply.error)
     return reply
 
 
@@ -279,12 +295,62 @@ def prepared(archive: edgar.Archive, accession: str, cik: int, filed: str) -> st
     return rules.prepare_text(text, names=names, tickers=tickers, year=int(str(filed)[:4]))
 
 
+def check_hiding(archive: edgar.Archive, texts: pd.DataFrame, n: int) -> dict:
+    """Prepare ``n`` texts spread evenly over ``texts`` and look for what should be hidden.
+
+    Nothing is sent anywhere. Returns how many texts were looked at, how many
+    still show a word of the company's name and how many a calendar year,
+    with up to twelve examples of each.
+    """
+    found = {"texts": 0, "with_name": 0, "with_year": 0, "names": [], "years": []}
+    if not len(texts) or n <= 0:
+        return found
+    step = max(1, len(texts) // n)
+    for job in texts.iloc[::step].head(n).itertuples(index=False):
+        text = archive.text(job.accession)
+        if text is None:
+            continue
+        names, tickers = archive.names_of(int(job.cik))
+        shown = rules.prepare_text(text, names=names, tickers=tickers, year=int(job.filed[:4]))
+        left = rules.left_showing(shown, names, tickers)
+        found["texts"] += 1
+        for key, counter, bucket in (
+            ("names", "with_name", "names"),
+            ("years", "with_year", "years"),
+        ):
+            if left[key]:
+                found[counter] += 1
+                if len(found[bucket]) < 12:
+                    found[bucket].append(
+                        f"{job.filed} {names[0] if names else job.cik}: " + left[key][0]
+                    )
+    return found
+
+
+def format_hiding(found: dict) -> str:
+    if not found["texts"]:
+        return "There are no downloaded announcements to check: `python -m data.edgar`."
+    n = found["texts"]
+    lines = [
+        f"checked {n:,} announcements as the model would be shown them; nothing was sent",
+        f"  a word of the company's name still shows in {found['with_name']:,} "
+        f"({found['with_name'] / n:.0%})",
+        *(f"    {example}" for example in found["names"]),
+        f"  a calendar year still shows in {found['with_year']:,} ({found['with_year'] / n:.0%})",
+        *(f"    {example}" for example in found["years"]),
+        "  A name can show because the company goes by a brand that is in neither the SEC's "
+        "nor Sharadar's records (they are hidden from those), or because a word of its name "
+        "is an everyday word. A few percent is expected. If it is many, tell me the examples.",
+    ]
+    return "\n".join(lines)
+
+
 # --- the job ------------------------------------------------------------------
 @dataclass
 class Outcome:
     scored: int = 0
     unusable: int = 0  # the model said the text was not news
-    unreadable: int = 0  # the answer was not the five numbers, twice
+    unreadable: int = 0  # the answer was not the five numbers, twice; --retry-unreadable
     failed: int = 0  # no answer; the next run tries again
     input_tokens: int = 0
     output_tokens: int = 0
@@ -335,7 +401,7 @@ async def score(
         scores = None
         reply = Reply()
         for _attempt in range(2):  # an answer that cannot be read is asked for once more
-            reply = await ask(model, message)
+            reply = _checked(await ask(model, message))
             outcome.input_tokens += reply.input_tokens
             outcome.output_tokens += reply.output_tokens
             outcome.cost_usd += reply.cost_usd
@@ -356,13 +422,25 @@ async def score(
                         f"{reply.error}"
                     )
                 return
-            failures_in_a_row = 0
             if scores is None:
-                # Twice not the five numbers. Recorded as unusable, so that the
-                # job can finish; it does not enter the daily table.
-                scores = {"usable": False, **dict.fromkeys(rules.FIELDS, 0)}
+                # Twice not the five numbers. Recorded as such, so that the job
+                # can finish; it does not enter the daily table. One of these
+                # now and then is a model's slip. Many in a row mean that
+                # something is wrong, and the job stops as it does for errors.
                 outcome.unreadable += 1
-            elif not scores["usable"]:
+                failures_in_a_row += 1
+                archive.add_unreadable(
+                    job.accession, scorer, reply.input_tokens, reply.output_tokens
+                )
+                if failures_in_a_row >= MAX_FAILURES_IN_A_ROW and not outcome.stopped:
+                    outcome.stopped = (
+                        f"{failures_in_a_row} texts in a row got no usable answer, the last "
+                        f"one beginning: {reply.text.strip()[:120]!r}. Find the cause, then "
+                        "run again with --retry-unreadable"
+                    )
+                return
+            failures_in_a_row = 0
+            if not scores["usable"]:
                 outcome.unusable += 1
             else:
                 outcome.scored += 1
@@ -380,7 +458,7 @@ async def score(
     # A few workers take the texts in order, each starting its next one as soon
     # as it has an answer, so that one slow request does not hold the others up.
     queue = iter(jobs)
-    said = {"at": 0}
+    said = {"at": 0, "rate": total < MEASURE_AFTER}
 
     async def worker() -> None:
         for job in queue:
@@ -390,6 +468,9 @@ async def score(
                 outcome.stopped = f"the limit of ${max_usd:,.2f} for this run is spent"
                 return
             await one(job)
+            if not said["rate"] and outcome.done >= min(MEASURE_AFTER, total):
+                said["rate"] = True
+                say(measured(outcome, total, model))
             if outcome.done - said["at"] >= 200:
                 said["at"] = outcome.done
                 say(progress())
@@ -400,12 +481,31 @@ async def score(
     return outcome
 
 
+def measured(outcome: Outcome, total: int, model: str) -> str:
+    """What the texts scored so far took each, and what the whole job will at that rate."""
+    done = max(1, outcome.done)
+    read, written = outcome.input_tokens / done, outcome.output_tokens / done
+    line = (
+        f"  the first {outcome.done:,} texts took {read:,.0f} tokens read and {written:,.0f} "
+        f"written each; at that rate all {total:,} take about "
+        f"{_tokens((read + written) * total)} tokens"
+    )
+    price = price_for(model)
+    if outcome.cost_usd:
+        line += f", about {_dollars(outcome.cost_usd / done * total)} at list prices"
+    elif price is not None:
+        usd = (read * CACHE_WRITE * price[0] + written * price[1]) / 1e6 * total
+        line += f", about {_dollars(usd)} at list prices"
+    return line + ". Ctrl-C stops the job; what is scored is kept."
+
+
 def format_outcome(outcome: Outcome, remaining: int) -> str:
     lines = [
         f"scored {outcome.done:,} announcements: {outcome.scored:,} with scores, "
         f"{outcome.unusable:,} the model found to hold no news"
         + (
-            f", {outcome.unreadable:,} whose answer could not be read twice (kept out of the table)"
+            f", {outcome.unreadable:,} whose answer could not be read twice (kept out of the "
+            "table; --retry-unreadable asks for them again)"
             if outcome.unreadable
             else ""
         ),
@@ -502,6 +602,19 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--yes", action="store_true", help="start without asking")
     parser.add_argument(
+        "--retry-unreadable",
+        action="store_true",
+        help="also score again the texts whose answer could not be read in an earlier run",
+    )
+    parser.add_argument(
+        "--check-hiding",
+        type=int,
+        default=0,
+        metavar="N",
+        help="prepare N texts spread over the years, without sending anything, and report "
+        "how many still show a word of the company's name or a calendar year",
+    )
+    parser.add_argument(
         "--show",
         type=int,
         default=0,
@@ -517,6 +630,7 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
+    edgar.plain_output()
     path = args.archive or edgar.raw_dir() / edgar.ARCHIVE_FILE
     if not path.is_file():
         print(
@@ -538,13 +652,22 @@ def main(argv=None) -> int:
             scorer = edgar.scorer_name(model)
             if model != (args.model or edgar.DEFAULT_MODEL):
                 print(f"going on with {model}, the model that scored the texts so far")
+            window = {"since": args.since, "until": args.until}
             pending = archive.texts_without_score(
-                args.kinds, scorer, since=args.since, until=args.until
+                args.kinds, scorer, retry_unreadable=args.retry_unreadable, **window
             )
             if args.limit is not None:
                 pending = pending.head(max(0, args.limit))
-            if args.show:
-                for job in pending.head(args.show).itertuples(index=False):
+            if args.show or args.check_hiding:
+                # Texts that are scored already can be looked at just as well.
+                every = archive.texts_without_score(args.kinds, None, **window)
+                if args.check_hiding:
+                    print(format_hiding(check_hiding(archive, every, args.check_hiding)))
+                    return 0
+                shown = pending if len(pending) else every
+                if not len(shown):
+                    print("There are no downloaded announcements to show: `python -m data.edgar`.")
+                for job in shown.head(args.show).itertuples(index=False):
                     print(f"===== {job.kind} announcement filed {job.filed} =====")
                     text = prepared(archive, job.accession, int(job.cik), job.filed) or ""
                     print(rules.message_for(job.kind, text))
@@ -572,7 +695,7 @@ def main(argv=None) -> int:
                     )
                 )
             finally:
-                remaining = len(archive.texts_without_score(args.kinds, scorer))
+                remaining = len(archive.texts_without_score(args.kinds, scorer, **window))
                 print(format_outcome(outcome, remaining))
             return 3 if outcome.stopped else 0
     except KeyboardInterrupt:
@@ -581,6 +704,9 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return 130
+    except sqlite3.Error as error:
+        print(f"error: {edgar.archive_problem(path, error)}", file=sys.stderr)
+        return 2
     except edgar.EdgarError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

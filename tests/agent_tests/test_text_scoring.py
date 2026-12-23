@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -110,7 +111,7 @@ def test_the_estimate_counts_texts_tokens_and_dollars(archive):
     assert found["output_tokens"] == N * T.ANSWER_TOKENS
     price_in, price_out, _ = PRICES_PER_MTOK[MODEL]
     assert found["usd"] == pytest.approx(
-        (found["input_tokens"] * price_in + found["output_tokens"] * price_out) / 1e6
+        (found["input_tokens"] * price_in + found["output_tokens"] * price_out) / 1e6, rel=1e-3
     )
     # The same job with a larger model is shown beside it, and costs more.
     assert set(found["other_models_usd"]) == {"claude-sonnet-5-6", "claude-opus-5-6"}
@@ -220,16 +221,54 @@ def test_twice_unreadable_is_recorded_and_kept_out_of_the_table(archive):
     outcome = run(archive, model, parallel=1)
     assert outcome.unreadable == N // 2 and outcome.scored == N // 2
     assert len(model.messages) == N + N // 2
-    assert len(archive.scored(SCORER)) == N // 2  # only the ones with numbers
+    assert archive.scored(SCORER)["tone"].notna().sum() == N // 2  # only the ones with numbers
     assert len(archive.texts_without_score((A.EARNINGS,), SCORER)) == 0  # the job is finished
-    assert "could not be read twice" in T.format_outcome(outcome, remaining=0)
+    printed = T.format_outcome(outcome, remaining=0)
+    assert "could not be read twice" in printed and "--retry-unreadable" in printed
+    # They are told apart from "no news", and can be asked for again.
+    assert archive.unreadable(SCORER) == N // 2
+    again = archive.texts_without_score((A.EARNINGS,), SCORER, retry_unreadable=True)
+    outcome = run(archive, Model(), again, parallel=1)
+    assert outcome.scored == N // 2 and archive.unreadable(SCORER) == 0
+    assert archive.scored(SCORER)["tone"].notna().sum() == N
+
+
+def test_answers_that_cannot_be_read_many_times_in_a_row_stop_the_job(tmp_path):
+    # One slip is a slip. A dozen in a row means the model, or the way it is
+    # asked, is broken: do not mark a hundred thousand texts as unreadable.
+    path = tmp_path / "many.sqlite"
+    make_archive(path, n=T.MAX_FAILURES_IN_A_ROW + 6)
+    with edgar.Archive(path) as archive:
+        model = Model(lambda n, message: "I cannot help with that.")
+        outcome = run(archive, model, parallel=1)
+        assert outcome.unreadable == T.MAX_FAILURES_IN_A_ROW
+        assert "texts in a row got no usable answer" in outcome.stopped
+        assert "I cannot help with that." in outcome.stopped
+        assert "--retry-unreadable" in outcome.stopped
+        assert len(model.messages) == 2 * T.MAX_FAILURES_IN_A_ROW
+
+
+def test_an_error_that_comes_as_the_text_of_an_answer_is_an_error(archive):
+    def reply(n, message):
+        if n == 2:
+            return 'API Error: 500 {"type":"error","error":{"type":"api_error"}}'
+        if n == 4:
+            return "API Error: 429 rate limit reached for this account"
+        return answer(tone=1)
+
+    model = Model(reply)
+    outcome = run(archive, model, parallel=1)
+    assert outcome.failed == 2 and outcome.unreadable == 0 and outcome.scored == 2
+    assert outcome.stopped.startswith("Claude refused further requests: API Error: 429")
+    assert archive.scorers() == {SCORER: 2}  # nothing was saved for the two errors
 
 
 def test_a_text_the_model_calls_no_news_is_recorded_as_such(archive):
     model = Model(lambda n, message: answer(usable=False) if n == 1 else answer(tone=1))
     outcome = run(archive, model, parallel=1)
     assert outcome.unusable == 1 and outcome.scored == N - 1
-    assert len(archive.scored(SCORER)) == N - 1
+    assert archive.scored(SCORER)["tone"].notna().sum() == N - 1
+    assert len(archive.scored(SCORER)) == N  # the eighth is there, without scores
     assert "1 the model found to hold no news" in T.format_outcome(outcome, remaining=0)
 
 
@@ -289,7 +328,25 @@ def test_progress_is_reported_and_the_caller_keeps_the_counts(tmp_path):
         many = pd.concat([pending] * 10, ignore_index=True)  # 240 jobs
         outcome = run(archive, Model(), many, parallel=4, say=said.append, outcome=mine)
     assert outcome is mine and mine.done == 240
-    assert len(said) == 1 and "of 240 scored" in said[0] and "left" in said[0]
+    assert len(said) == 2
+    # After the first texts: what they took, and what all of them will. Roughly:
+    # an answer or two that arrived while this was printed is counted in.
+    assert re.search(
+        rf"the first {T.MEASURE_AFTER} texts took 3,[01]\d\d tokens read and 4\d written each; "
+        r"at that rate all 240 take about 7\d\d,\d\d\d tokens, about \$0\.2\d at list prices",
+        said[0],
+    )
+    assert "of 240 scored" in said[1] and "left" in said[1]
+
+
+def test_what_the_first_texts_took_is_priced_from_the_tokens_when_no_cost_is_reported():
+    outcome = T.Outcome(scored=50, input_tokens=50 * 4000, output_tokens=50 * 600)
+    line = T.measured(outcome, 100_000, MODEL)
+    assert "4,000 tokens read and 600 written each" in line and "460.0 million tokens" in line
+    haiku = PRICES_PER_MTOK[MODEL]
+    usd = (4000 * T.CACHE_WRITE * haiku[0] + 600 * haiku[1]) / 1e6 * 100_000
+    assert f"about ${usd:,.0f} at list prices" in line
+    assert "at list prices" not in T.measured(outcome, 100_000, "a-model-without-a-price")
 
 
 @pytest.mark.parametrize(
@@ -385,6 +442,61 @@ def test_show_prints_what_would_be_sent_and_sends_nothing(command, capsys):
     assert out.count("===== earnings announcement filed") == 2
     assert out.count("<announcement>") == 2 and A.COMPANY in out and "Acme" not in out
     assert model.messages == []
+
+
+def test_show_still_works_when_every_text_is_scored(command, capsys):
+    args, model, _ = command
+    assert T.main([*args, "--yes"]) == 0
+    capsys.readouterr()
+    assert T.main([*args, "--show", "1"]) == 0
+    assert capsys.readouterr().out.count("<announcement>") == 1
+    assert len(model.messages) == N
+
+
+def test_the_hiding_check_reads_texts_and_sends_nothing(command, capsys):
+    args, model, path = command
+    assert T.main([*args, "--check-hiding", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "checked 5 announcements" in out and "nothing was sent" in out
+    assert "a word of the company's name still shows in 0 (0%)" in out
+    assert "a calendar year still shows in 0 (0%)" in out
+    assert model.messages == []
+    # A name written in a way the hiding does not know, and a year it leaves: both are shown.
+    with edgar.Archive(path) as archive:
+        texts = archive.texts_without_score((A.EARNINGS,), None)
+        row = texts.iloc[0]
+        archive.add_text(
+            row.accession, edgar.OK, "EX-99.1", "Acmecare grew. About 2017 people came. " * 20
+        )
+        found = T.check_hiding(archive, texts, N)
+        nothing = T.check_hiding(archive, texts[:0], 5)
+    assert found["texts"] == N and found["with_name"] == 1 and found["with_year"] == 1
+    assert "Acmecare" in found["names"][0] and row.filed in found["names"][0]
+    assert "2017 people" in found["years"][0]
+    assert "tell me the examples" in T.format_hiding(found)
+    assert "no downloaded announcements" in T.format_hiding(nothing)
+
+
+def test_the_closing_count_is_of_the_days_that_were_asked_for(command, capsys):
+    args, _, _ = command
+    assert T.main([*args, "--yes", "--since", "2018-01-01", "--until", "2018-12-31"]) == 0
+    out = capsys.readouterr().out
+    assert "Every downloaded announcement is scored" in out
+
+
+def test_texts_that_could_not_be_read_are_asked_for_again_on_request(command, capsys, monkeypatch):
+    args, model, path = command
+    slipping = Model(lambda n, message: "?" if "exceeded" in message else answer())
+    monkeypatch.setattr(T, "ask_claude", slipping)
+    assert T.main([*args, "--yes"]) == 0
+    assert f"{N // 2} whose answer could not be read twice" in capsys.readouterr().out
+    monkeypatch.setattr(T, "ask_claude", model)
+    assert T.main([*args, "--yes"]) == 0
+    assert "There is nothing to score" in capsys.readouterr().out
+    assert T.main([*args, "--yes", "--retry-unreadable"]) == 0
+    assert f"to score: {N // 2} announcements" in capsys.readouterr().out
+    with edgar.Archive(path) as archive:
+        assert archive.unreadable(SCORER) == 0
 
 
 def test_without_an_archive_the_command_says_what_comes_first(tmp_path, capsys):
