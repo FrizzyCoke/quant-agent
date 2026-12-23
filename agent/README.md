@@ -941,7 +941,7 @@ labelled as its words. It is put into the page as data, never as markup.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 930 tests in all, about twenty minutes (every training run in them is two
+About 960 tests in all, about twenty-five minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
