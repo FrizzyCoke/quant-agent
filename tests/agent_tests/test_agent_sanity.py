@@ -21,7 +21,17 @@ import referee.engine
 import referee.evaluate
 from agent import sanity
 from agent.demo_data import make_demo_prices
-from agent.sanity import EARLY, LAG, LOUD, MODEST, PLANTED_COLUMNS, Check, Grid
+from agent.sanity import (
+    EARLY,
+    LAG,
+    LOUD,
+    MODEST,
+    MOMENTUM_NAME,
+    OTHER_RULES_NAME,
+    PLANTED_COLUMNS,
+    Check,
+    Grid,
+)
 from agent_tests.helpers import make_config
 from data import store
 
@@ -193,6 +203,10 @@ def scored(expect: str, **values) -> Check:
     return Check("planted", "a check", expect, happened="scored", **base)
 
 
+def rules_check(**values) -> Check:
+    return Check("shuffled", "other trade rules", "market", **values)
+
+
 @pytest.mark.parametrize(
     ("check", "verdict"),
     [
@@ -227,6 +241,29 @@ def scored(expect: str, **values) -> Check:
         (Check("cheats", "a cheat", "refused", happened="error"), "error"),
         (Check("shuffled", "honest", "zero", happened="refused"), "error"),
         (Check("shuffled", "honest", "zero", happened="error"), "error"),
+        # The same scores as a buy-only book. Where there is nothing to find
+        # it has to earn what the market earns, to either side.
+        (scored("zero", buy_only_tstat=3.4), "pass"),
+        (scored("zero", buy_only_tstat=-3.4), "pass"),
+        (scored("zero", buy_only_tstat=3.6), "fail"),
+        (scored("zero", buy_only_tstat=-3.6), "fail"),
+        (scored("zero", ic_tstat=3.6, buy_only_tstat=0.0), "fail"),
+        # A book that could not be built is half a check, not a pass.
+        (scored("zero", buy_only_error="ValueError: no book"), "error"),
+        (scored("found", ic=0.01, planted_ic=0.01, buy_only_error="ValueError: no"), "error"),
+        # A cheat that was refused was never scored, so it has no book.
+        (Check("cheats", "a cheat", "refused", happened="refused", buy_only_error="x"), "pass"),
+        # What is planted loudly has to be earned by the buy-only book too.
+        (scored("alarm", ic=0.2, planted_ic=0.2, flagged=True, buy_only_tstat=30.0), "pass"),
+        (scored("alarm", ic=0.2, planted_ic=0.2, flagged=True, buy_only_tstat=5.9), "fail"),
+        (scored("alarm", ic=0.2, planted_ic=0.2, flagged=True, buy_only_tstat=-30.0), "fail"),
+        (scored("alarm", ic=0.2, planted_ic=0.2, flagged=False, buy_only_tstat=30.0), "fail"),
+        # Stored scores traded by other rules: only the lead over the market counts.
+        (rules_check(buy_only_tstat=1.0, happened="scored"), "pass"),
+        (rules_check(buy_only_tstat=-3.6, happened="scored"), "fail"),
+        (rules_check(happened="scored"), "error"),
+        (rules_check(buy_only_error="KeyError: no scores", happened="scored"), "error"),
+        (rules_check(), "error"),
     ],
 )
 def test_what_counts_as_a_pass(check, verdict):
@@ -272,11 +309,17 @@ def test_the_report_says_plainly_whether_it_passed():
 
 def test_the_models_can_be_left_out_and_the_rest_still_runs():
     every = sanity.tasks(sanity.MODEL_CHOICES)
-    assert len(every) == 14
+    assert len(every) == 15
     assert [task.expect for task in every if task.group == "cheats"] == ["refused"] * 3
     # Momentum without fitting and the tree that memorises run whatever is left out.
     without = sanity.tasks(())
-    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 8
+    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 9
+    # One check trains nothing: it trades the scores of the momentum run by other rules.
+    (again,) = [task for task in every if task.scores_of]
+    assert again.name == OTHER_RULES_NAME and again.scores_of == MOMENTUM_NAME
+    assert again.expect == "market" and again.rules["side"] == "long_only"
+    assert every.index(again) > [task.name for task in every].index(MOMENTUM_NAME)
+    assert sanity.BOOK == "long_short"  # the book the runs themselves are scored as
     assert "tree" not in sanity.MODEL_CHOICES
     assert all(task.horizon == sanity.LEARN_HORIZON for task in every if task.expect == "learned")
 
@@ -292,9 +335,9 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     code = sanity.main(["--demo", "--workdir", str(workdir), *small])
     out = capsys.readouterr().out
     assert code == 0, out
-    assert "Sanity check PASSED: all 14 checks" in out
+    assert "Sanity check PASSED: all 15 checks" in out
     result = json.loads((workdir / sanity.RESULT_FILE).read_text())
-    assert result["passed"] is True and len(result["checks"]) == 14
+    assert result["passed"] is True and len(result["checks"]) == 15
     assert {check["verdict"] for check in result["checks"]} == {"pass"}
     by_name = {check["name"]: check for check in result["checks"]}
     # A model that memorises its rows scores them well and dev not at all.
@@ -308,8 +351,20 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
             assert 0.7 < check["share_found"] < 1.05, check
     assert by_name["modest signal, read directly"]["flagged"] is False
     assert by_name["loud signal, read directly"]["flagged"] is True
+    # Every run that was scored was also traded as a buy-only book against
+    # the market: no lead where there is nothing, a large one where the loud
+    # column was planted.
+    for check in result["checks"]:
+        if check["happened"] == "scored":
+            assert check["buy_only_tstat"] is not None and not check["buy_only_error"], check
+        if check["expect"] in ("zero", "market"):
+            assert abs(check["buy_only_tstat"]) <= sanity.ZERO_BAND, check
+    assert by_name["loud signal, read directly"]["buy_only_tstat"] > 2 * sanity.BUY_ONLY_FOUND
+    other = by_name[OTHER_RULES_NAME]
+    assert other["run_id"] == by_name[MOMENTUM_NAME]["run_id"] and other["ic"] is None
     report = (workdir / sanity.REPORT_FILE).read_text()
-    assert "PASSED: all 14 checks" in report
+    assert "PASSED: all 15 checks" in report
+    assert "buy-only" in report and OTHER_RULES_NAME in report
     # The copies of the prices are gone; the code and the scores are kept.
     assert not (workdir / "shuffled" / "cache").exists()
     assert not (workdir / "planted" / "workspace" / "state" / "data").exists()
@@ -458,21 +513,28 @@ def run_only(tmp_path, *names: str, models=("ridge",)) -> dict[str, Check]:
     return {check.name: check for check in result.checks}
 
 
-def break_the_runner(monkeypatch, patch: str) -> None:
-    """Run every training process with ``patch`` applied to ``agent.runner`` first."""
-    real_run = subprocess.run
+def break_the_runner(monkeypatch, patch: str) -> list[str]:
+    """Run every training process with ``patch`` applied to ``agent.runner`` first.
+
+    Returns a list that gets an entry for every training process started that
+    way: a test that breaks the runner has to see that the break was in force.
+    """
+    real_popen = subprocess.Popen
     code = (
         "import sys\nimport agent.runner as runner\n"
         + patch
         + "\nsys.exit(runner.main(['agent.runner', sys.argv[1]]))\n"
     )
+    broken: list[str] = []
 
-    def run(command, **kwargs):
+    def popen(command, *args, **kwargs):
         if list(command[1:3]) == ["-m", "agent.runner"]:
+            broken.append(str(command[3]))
             command = [command[0], "-c", code, command[3]]
-        return real_run(command, **kwargs)
+        return real_popen(command, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return broken
 
 
 NO_REPLAY_CHECK = """
@@ -505,7 +567,7 @@ def test_a_referee_that_trades_a_day_early_fails_the_planted_checks(tmp_path, mo
 
 
 def test_a_model_fitted_on_the_days_it_is_scored_on_fails_the_shuffled_check(tmp_path, monkeypatch):
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         """
 real_periods = runner.read_periods
@@ -519,12 +581,13 @@ runner.read_periods = read_periods
     checks = run_only(tmp_path, "memorises", models=())
     tree = checks["a tree that memorises (custom model)"]
     assert tree.verdict == "fail" and tree.ic_tstat > 10
+    assert broken  # the training processes ran with the break
 
 
 def test_a_model_that_learned_more_than_was_planted_fails_the_learning_check(tmp_path, monkeypatch):
     # The same break seen from the planted side: fitted on the days it is
     # scored on, a model picks up the planted column and the noise as well.
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         """
 real_periods = runner.read_periods
@@ -537,6 +600,7 @@ runner.read_periods = read_periods
     lightgbm = checks["loud signal, to be learned by lightgbm"]
     assert lightgbm.verdict == "fail" and lightgbm.share_found > sanity.LEARNED_BY_A_MODEL[1]
     assert "More than all of it" in lightgbm.detail
+    assert broken  # the training processes ran with the break
 
 
 def test_a_walk_forward_that_scores_a_period_with_the_next_periods_model_fails(
@@ -544,7 +608,7 @@ def test_a_walk_forward_that_scores_a_period_with_the_next_periods_model_fails(
 ):
     # Several dev periods, and each one is scored by the model that was
     # fitted for the period after it, on data up to this period's end.
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         """
 real_periods = runner.read_periods
@@ -563,6 +627,7 @@ runner.read_periods = read_periods
     assert result.dev_start < "2016"  # more than the last dev period alone
     (tree,) = result.checks
     assert tree.verdict == "fail" and tree.ic_tstat > 10
+    assert broken  # the training processes ran with the break
 
 
 @pytest.mark.parametrize("break_", ["the list of two days later", "drops what is about to end"])
@@ -598,7 +663,7 @@ def test_a_referee_that_counts_other_tickers_than_its_rules_say_fails_the_plante
 def test_scores_made_from_the_next_days_features_fail_the_too_early_check(tmp_path, monkeypatch):
     # After the feature checks, and with the replay check off, so that the
     # sanity check is the only thing left to notice.
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         NO_REPLAY_CHECK
         + """
@@ -611,11 +676,12 @@ runner.only_on_the_list = only_on_the_list
     checks = run_only(tmp_path, "too early")
     early = checks["one day too early, read directly"]
     assert early.verdict == "fail" and early.ic_tstat > 3.5
+    assert broken  # the training processes ran with the break
 
 
 def test_labels_that_start_a_day_early_fail_the_learning_check(tmp_path, monkeypatch):
     # The label includes the return of day t+1, which is the early column's.
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         """
 def forward_returns(prices, horizon):
@@ -627,10 +693,11 @@ runner.forward_returns = forward_returns
     checks = run_only(tmp_path, "learned by ridge")
     ridge = checks["loud signal, to be learned by ridge"]
     assert ridge.verdict == "fail" and ridge.share_found < sanity.LEARNED_BY_A_MODEL[0]
+    assert broken  # the training processes ran with the break
 
 
 def test_cheats_that_get_past_the_guards_fail_the_cheat_checks(tmp_path, monkeypatch):
-    break_the_runner(
+    broken = break_the_runner(
         monkeypatch,
         NO_REPLAY_CHECK
         + """
@@ -643,3 +710,126 @@ runner.check_price_level = lambda *a, **k: None
     for check in checks.values():
         assert check.verdict == "fail" and check.happened == "scored"
         assert "the guards let it through" in check.detail
+    assert broken  # the training processes ran with the break
+
+
+# --- the buy-only book, which a research session trades by default --------------------------
+def test_a_cache_with_a_cost_per_stock_is_checked_too(tmp_path, monkeypatch):
+    # The Sharadar cache has a `dollar_volume` column, and the data layer
+    # refuses such a cache unless it states what its volume is. The copies
+    # have the column, so they have to carry the statement as well.
+    prices = changing_panel()
+    tickers = prices.index.get_level_values("ticker")
+    order = {ticker: k for k, ticker in enumerate(sorted(tickers.unique()))}
+    prices[store.DOLLAR_VOLUME_COLUMN] = 300e6 / 1.5 ** tickers.map(order).to_numpy()
+    directory = tmp_path / "real_cache"
+    store.save_prices(prices, directory)
+    meta = {
+        "source": "Sharadar bulk files",
+        "kind": "point_in_time",
+        "universe_note": "Top 16.",
+        "volume": store.VOLUME_BASIS,
+    }
+    (directory / store.META_FILE).write_text(json.dumps(meta))
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(directory))
+
+    base = make_config(tmp_path, demo=False, tickers=None, start=None)
+    only = ("12-1 momentum", "modest signal", "loud signal, read")
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=only, keep_data=True)
+    assert result.passed, [(c.name, c.verdict, c.detail) for c in result.checks]
+    assert len(result.checks) == 4
+    for name in ("shuffled", "planted"):
+        cache = tmp_path / "sanity" / name / "cache"
+        assert store.has_dollar_volume(cache) and store.volume_matches_prices(cache)
+    # With a cost per stock in force the referee still reports what was planted.
+    for check in result.checks:
+        if check.expect in ("found", "alarm"):
+            assert check.share_found == pytest.approx(1.0, abs=sanity.SAME_AS_PLANTED / 100)
+
+
+def test_a_check_of_other_rules_without_the_run_it_trades_is_an_error(tmp_path):
+    base = make_config(tmp_path)
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=("other trade rules",))
+    (check,) = result.checks
+    assert check.verdict == "error" and MOMENTUM_NAME in check.detail
+    assert not result.passed
+
+
+def break_the_rule_code(monkeypatch, change) -> None:
+    """Hand ``change(scores, outcome, rules)`` to the rule code in place of the scores.
+
+    Only a book that buys the best of a ranking is touched: the market (every
+    stock held) and the long-short book the runs are scored as stay as they are,
+    so nothing but the buy-only part of the check can notice.
+    """
+    real = referee.engine.build_book
+
+    def build_book(scores, outcome, rules, volatility=None):
+        if rules["side"] == "long_only" and rules["hold"] < 1.0:
+            scores = change(scores, outcome, rules)
+        return real(scores, outcome, rules, volatility)
+
+    monkeypatch.setattr(referee.engine, "build_book", build_book)
+
+
+def test_trade_rules_that_look_at_the_return_they_will_earn_fail_the_shuffled_checks(
+    tmp_path, monkeypatch
+):
+    # The rule code is handed the return each position goes on to earn, to
+    # let a book drift between two trades. Rules that let it choose what to
+    # hold beat the market on prices in which nothing can be known.
+    def peek(scores, outcome, rules):
+        return scores + 50.0 * outcome.where(scores.notna())
+
+    break_the_rule_code(monkeypatch, peek)
+    base = make_config(tmp_path)
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=("12-1 momentum",))
+    assert not result.errors, [(c.name, c.detail) for c in result.errors]
+    momentum, other = result.checks
+    assert (momentum.name, other.name) == (MOMENTUM_NAME, OTHER_RULES_NAME)
+    # The run itself is sound, as a long-short book: IC and return about zero.
+    assert abs(momentum.ic_tstat) <= sanity.ZERO_BAND
+    assert abs(momentum.gross_tstat) <= sanity.ZERO_BAND
+    # As a buy-only book it is far ahead of the market, by the standard rules
+    # (a look every day) and by the others (a look a week, so less of it).
+    assert momentum.buy_only_tstat > 10 and other.buy_only_tstat > sanity.ZERO_BAND
+    for check in (momentum, other):
+        assert check.verdict == "fail" and "as a buy-only book" in check.detail, check
+    assert not result.passed
+
+
+def test_a_buy_only_book_that_holds_the_wrong_end_of_the_ranking_fails_the_planted_check(
+    tmp_path, monkeypatch
+):
+    def upside_down(scores, outcome, rules):
+        return -scores
+
+    break_the_rule_code(monkeypatch, upside_down)
+    checks = run_only(tmp_path, "loud signal, read")
+    loud = checks["loud signal, read directly"]
+    # The referee's own figures are as planted and its alarm rang...
+    assert loud.share_found == pytest.approx(1.0, abs=sanity.SAME_AS_PLANTED) and loud.flagged
+    # ...and the book that should have earned it lost to the market instead.
+    assert loud.verdict == "fail" and loud.buy_only_tstat < -sanity.BUY_ONLY_FOUND
+    assert "as a buy-only book it led the market by only" in loud.detail
+
+
+def test_the_market_the_books_are_measured_against_is_the_sessions_baseline(tmp_path, real_cache):
+    # What the check calls the market is what a buy-only research session
+    # trains as its baseline: the same book, to the last digit.
+    from agent.book import MARKET_RULES
+    from agent.paired import returns_path
+    from agent.session import Session
+    from agent.training import ensure_baseline
+    from referee.evaluate import read_daily_returns
+
+    config = make_config(
+        tmp_path, demo=False, tickers=None, start=None, book="long_only", baseline=True
+    )
+    session = Session.create(config)
+    baseline = ensure_baseline(session)
+    assert baseline.metrics and baseline.trade_rules == MARKET_RULES
+    theirs = read_daily_returns(returns_path(config, baseline.run_id, "dev"))["gross"]
+    ours = sanity.market_returns(session)
+    assert len(ours) > 200
+    pd.testing.assert_series_equal(ours, theirs, check_names=False, rtol=1e-12)

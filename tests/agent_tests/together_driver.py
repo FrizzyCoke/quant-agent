@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parent)]
 
-from agent.keepgoing import so_far  # noqa: E402
+from agent.keepgoing import render_tried, so_far  # noqa: E402
 from agent.run import run_research  # noqa: E402
 from agent_tests.helpers import LOOKBACKS, make_config  # noqa: E402
 from agent_tests.mock_anthropic import AUDIT_TOOL, MockAnthropic, last_tool_results  # noqa: E402
@@ -232,6 +232,12 @@ def main() -> None:
     if real:
         overrides.update(demo=False, tickers=None, start=None)
     cfg = make_config(workdir, **overrides)
+    # Tickers are relabelled for strategy code by a secret drawn at random,
+    # which decides the order of the rows a model is fitted on and so, a
+    # little, every result. Fixed here, so that the same runs come out ahead
+    # of the market every time and there is a shortlist to score and audit.
+    cfg.ticker_salt_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.ticker_salt_path.write_text("every feature together", encoding="utf-8")
 
     researcher = Researcher(cfg)
     mock = MockAnthropic([researcher] * 500, audit_steps=audit_script())
@@ -292,6 +298,8 @@ def main() -> None:
         "tried": (history / "tried.md").read_text(encoding="utf-8")
         if (history / "tried.md").is_file()
         else "",
+        # The same page as the next round would be given it: every run of the search.
+        "tried_now": render_tried(session),
         "every_run": (history / "every_run.md").read_text(encoding="utf-8")
         if (history / "every_run.md").is_file()
         else "",
