@@ -8,6 +8,7 @@ industry are reshuffled for every strategy file.
 """
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -75,6 +76,12 @@ def build_features(prices):
 """
 
 # One sector picked out by its number.
+# The age of the last trouble as it comes, blank for most tickers.
+RAW_AGE = """
+def build_features(prices):
+    return prices["days_since_trouble"].rename("age").to_frame()
+"""
+
 ONE_SECTOR = """
 def build_features(prices):
     return (prices["sector"] == 3.0).astype(float).rename("chosen").to_frame()
@@ -160,6 +167,9 @@ def test_a_dataset_described_before_events_existed_had_none(plain, rich):
     before = {key: value for key, value in now.items() if key != "events"}
     assert same_prices(before, now)
     assert not same_prices(before, {**describe_dataset(rich), "exact": True})
+    # The same for a description from before the financials were recorded.
+    older = {key: value for key, value in before.items() if key != "fundamentals"}
+    assert same_prices(older, now)
 
 
 def test_an_older_demo_cache_gets_events_added_without_touching_its_prices(tmp_path):
@@ -217,11 +227,36 @@ def test_a_panel_without_labels_is_hidden_as_before(plain):
     pd.testing.assert_frame_equal(hidden.rename(index=back, level="ticker").sort_index(), panel)
 
 
-def test_the_events_stop_at_the_end_of_validation(rich):
-    last = rich.prices().index.get_level_values("date").max()
-    assert last <= pd.Timestamp(rich.splits.validation_end)
-    newest = last - pd.to_timedelta(rich.prices()["days_since_earnings"].min(), unit="D")
-    assert newest < pd.Timestamp(rich.splits.test_start)
+def test_the_events_come_from_the_open_file_and_stop_at_the_end_of_validation(rich, monkeypatch):
+    def sealed(*args, **kwargs):
+        raise AssertionError("a session must not open the sealed events")
+
+    monkeypatch.setattr(store, "read_sealed_events", sealed)
+    panel = rich.prices()
+    assert panel.index.get_level_values("date").max() <= pd.Timestamp(rich.splits.validation_end)
+    # The values are those of the open file, row for row.
+    file = rich.config.state_dir / "demo_cache" / store.EVENTS_FILE
+    stored = pd.read_parquet(file).reindex(panel.index)
+    pd.testing.assert_frame_equal(panel[list(E.COLUMNS)], stored[list(E.COLUMNS)])
+
+
+def test_a_loader_that_returns_later_rows_is_cut_at_the_end_of_validation(rich):
+    """Belt and braces: the backend does not rely on the loader to stop in time."""
+    end = pd.Timestamp(rich.splits.validation_end)
+    group = rich.backend.groups["events"]
+    seen = {}
+
+    def generous(tickers=None, start=None, end=None):
+        table = group.load_fn(tickers=tickers, start=start, end=end)
+        days = table.index.get_level_values("date")
+        late = table.loc[days == days.max()]
+        late = late.rename(index=lambda day: day + pd.Timedelta(days=400), level="date")
+        seen["late"] = late.index
+        return pd.concat([table, late])
+
+    rich.backend.groups["events"] = replace(group, load_fn=generous)
+    panel = rich.prices()
+    assert len(seen["late"]) and panel.index.get_level_values("date").max() <= end
 
 
 def test_the_researcher_is_told_the_columns_and_the_rule(rich):
@@ -229,7 +264,10 @@ def test_the_researcher_is_told_the_columns_and_the_rule(rich):
     for name, meaning in E.COLUMNS.items():
         assert f"- {name}: {meaning}" in prompt
     assert "filings made before t" in prompt and "simulated filings and insider trades" in prompt
-    assert 'A blank means "no event"' in prompt and "reshuffled for every strategy file" in prompt
+    assert 'read a blank as "no event"' in prompt and "reshuffled for every strategy file" in prompt
+    # What is not strictly point-in-time is said, to the researcher and to the auditor.
+    assert "the labels companies carry today" in prompt
+    assert "the labels are those companies carry today" in auditor.system_prompt(rich)
     assert "hindsight" in prompt.lower() and "marketcap: market value" not in prompt
 
     described = text_of(ResearchTools(rich)._describe_data({}))
@@ -316,6 +354,10 @@ def test_reading_a_later_filing_is_rejected_as_look_ahead(rich, source):
 
 def test_a_sector_picked_out_by_number_is_another_sector_in_the_next_file(rich):
     """The code cannot be known in advance: the same number names other companies."""
+    # The shuffle depends on a secret of the workspace. A fixed one here, so that the test
+    # does not fail on the one draw in a hundred in which four files agree.
+    rich.config.ticker_salt_path.parent.mkdir(parents=True, exist_ok=True)
+    rich.config.ticker_salt_path.write_text("a fixed secret for this test", encoding="utf-8")
     chosen = []
     for name in ("one.py", "two.py", "three.py", "four.py"):
         source = ONE_SECTOR + f"\n# {name}\n"  # an edited file: a new shuffle
@@ -325,6 +367,28 @@ def test_a_sector_picked_out_by_number_is_another_sector_in_the_next_file(rich):
         last = scores[scores.index.get_level_values("date") == scores.index.levels[0][-1]]
         chosen.append(frozenset(last[last > last.min()].index.get_level_values("ticker")))
     assert len(set(chosen)) > 1
+
+
+def test_a_signal_on_a_raw_age_ranks_only_the_tickers_with_an_event(rich):
+    """What the researcher and the auditor are told of blanks in a signal is what happens."""
+    outcome = train(rich, request(write_strategy(rich, "raw.py", RAW_AGE)))
+    assert outcome.ok, outcome.message
+    column = rich.prices()["days_since_trouble"]
+    assert outcome.record.train["pred_coverage"] < 0.6
+    assert outcome.record.train["pred_coverage"] == pytest.approx(column.notna().mean(), abs=0.1)
+    for text in (system_prompt(rich), auditor.system_prompt(rich)):
+        assert "a ticker whose features are all blank" in text and "lightgbm gets the blank" in text
+
+
+def test_a_session_describes_only_the_columns_its_panel_holds(rich):
+    """A group may describe more columns than a cache was built with."""
+    group = rich.backend.groups["events"]
+    more = {**group.columns, "not_built_here": "a column this cache does not have"}
+    rich.backend.groups["events"] = replace(group, columns=more)
+    (described,) = rich.column_groups()
+    assert list(described.columns) == list(E.COLUMNS)
+    assert "not_built_here" not in system_prompt(rich)
+    assert "not_built_here" not in text_of(ResearchTools(rich)._describe_data({}))
 
 
 def test_a_price_only_strategy_scores_the_same_with_and_without_events(plain, rich):

@@ -227,7 +227,9 @@ lists the columns and how the table is built. What matters for the agent:
   the day after it was made, and the day of the event or the trade is never
   used. The harness places the filings, so the look-ahead checks cover these
   columns as they cover prices: with history cut at a date, later filings are
-  gone and a feature that changes is rejected.
+  gone and a feature that changes is rejected. Sector and industry are the
+  exception: they are the labels companies carry today, set back only where a
+  change is on record. The researcher and the auditor are told.
 - **Sector and industry are code numbers that change with every strategy
   file**, like the ticker ids. The same companies share a code within one run,
   so a strategy can subtract an industry's average or rank inside an industry.
@@ -241,11 +243,13 @@ lists the columns and how the table is built. What matters for the agent:
   price, say); the auditor is asked to look for that.
 - **The researcher is told** what each column means and what it does not (a
   code without text: "an officer changed", not who or why), that a blank
-  `days_since_` column means "nothing in the last year" and has to be handled
-  rather than filled with zero, that insider sales are far more common than
-  purchases and mostly routine, and that choosing an event because it is known
-  to have worked in these years is hindsight. The auditor is told the same and
-  has checks for it.
+  `days_since_` column means "nothing in the last year" and what each kind of
+  model does with a blank left in a feature (the day's median for the linear
+  models and the MLP, the blank itself for LightGBM, no score from a `signal`
+  for a ticker whose features are all blank), that insider sales are far more
+  common than purchases and mostly routine, and that choosing an event because
+  it is known to have worked in these years is hindsight. The auditor is told
+  the same and has checks for it.
 - **A session with events is another dataset** than one without, as with the
   financials: its runs are ranked among themselves, the baseline is trained
   again there, and `--report-only` and the other offline commands pick the
@@ -630,7 +634,7 @@ score dated t trades at the close of t+1.
 | Using what the LLM remembers (hindsight) | Strategy code sees tickers as shuffled ids, so a table of "stocks that did well" has nothing to attach to. The shuffle depends on a secret kept outside the sandbox and on the strategy file's text, so an id learned in one run does not carry to an edited file. The static check rejects date-like text (`"2020-02-20"`, `"2020"`), any number from 1900 up or text with digits passed to a date function (`pd.Timestamp`, `to_datetime`, ...), and attributes that read the year or the absolute date (`.year`, `.strftime`, `.to_period`, `.asi8`, ...). Month, quarter and weekday stay available. |
 | Look-ahead | Two replay checks in every training process, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the first window a model is fitted on, the middle of the days that are scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, the model of each period, smoothing) on prices cut at two dates inside the scored days and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
 | Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
-| Events and insider trades used before they were public, or a sector picked by name | With `--events`, the harness builds the columns: a row counts only filings made before that day, never by the day of the event or the trade, and the build tests this on the finished table by hiding later filings and comparing. The replay checks above cover the columns in a training run. Sector and industry reach strategy code as numbers reshuffled for every strategy file, so the model's knowledge of which sectors rose has nothing to attach to. |
+| Events and insider trades used before they were public, or a sector picked by name | With `--events`, the harness builds the columns: a row counts only filings made before that day, never by the day of the event or the trade, and the build tests this on the finished table by hiding later filings and comparing. The replay checks above cover the columns in a training run. Sector and industry reach strategy code as numbers reshuffled for every strategy file, so a sector cannot be picked by its number. Telling sectors apart by their data is not prevented by code: the researcher's rules forbid it and the auditor looks for it. |
 | A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
 | The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. One thing it lets through knowingly: a dividend scales earlier prices and not volume, so `close * volume` of adjusted prices understates the dollars traded a little for stocks that paid dividends later. That is small next to the spread of trading volume across stocks, and refusing it would leave no measure of liquidity. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |

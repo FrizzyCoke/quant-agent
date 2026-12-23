@@ -60,7 +60,7 @@ fundamentals = false
 # Give the researcher the company events next to the prices: days since the
 # company last announced results or reported another material event, how the
 # price reacted to the results, how many directors and officers bought or sold
-# its shares, and its sector and industry, as they were known on each day.
+# its shares, as they were known on each day, and its sector and industry.
 # The cache must have them (`python -m data.sharadar --add-events`). Like the
 # financials, a session with them counts as another dataset than one without.
 events = false

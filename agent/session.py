@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +75,22 @@ class Session:
         return self._prices
 
     def column_groups(self) -> list[ColumnGroup]:
-        """The groups of columns this session's panel has besides the prices."""
-        return self.backend.active_groups(self.config.column_groups())
+        """The groups of columns this session's panel has besides the prices.
+
+        Each with the columns the panel really holds: a group may describe
+        more columns than a cache was built with.
+        """
+        groups = self.backend.active_groups(self.config.column_groups())
+        if not groups:
+            return groups
+        held = set(map(str, self.prices().columns))
+        return [
+            replace(
+                group,
+                columns={name: text for name, text in group.columns.items() if name in held},
+            )
+            for group in groups
+        ]
 
     def dev_periods(self) -> tuple[Period, ...]:
         """The dev periods this session's prices are long enough for, in order.

@@ -204,7 +204,7 @@ class AgentConfig:
     # is the same panel as before the financials existed.
     fundamentals: bool = False
     # The same for company events, insider trades and industries (see
-    # data/events.py).
+    # data/events.py). The two combine.
     events: bool = False
     baseline: bool = True
     demo: bool = False

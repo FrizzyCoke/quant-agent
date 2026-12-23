@@ -68,16 +68,22 @@ EVENTS_RULES = """
 {columns}
 {rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
 you use the close of t. Source: {source}. What this means for your code:
-- The days_since_ columns count up by the calendar and drop back to a low number (1 after a \
-filing on a weekday) on the trading day after a new filing. They are blank when the company \
-reported no such event in the last year, which is the usual case for most kinds. A blank \
-means "no event", not "unknown". Turn it into a feature on purpose, such as an indicator \
-(`days_since_trouble <= 60`) or a decay \
-(`np.exp(-days / 30)` with blanks as 0). Left blank, the harness fills in the median of the \
-day, which says "an event some typical time ago".
+- The days_since_ columns count up by the calendar and drop back to a low number (the \
+calendar days since the filing: 1, or 3 after a weekend) on the trading day after a new \
+filing. They are blank when the company reported no such event in the last year, which is \
+the usual case for most kinds: read a blank as "no event". (A column is also blank where \
+the source knows nothing: in its first year, for a company it does not cover, and after its \
+last record.) Turn the column into a feature on purpose, such as an indicator \
+(`days_since_trouble <= 60`) or a decay (`np.exp(-days / 30)` with blanks as 0). What \
+becomes of a blank you leave in a feature depends on the model. linear, ridge, lasso, \
+elasticnet, mlp and custom models get the median of the day in its place, which says "an \
+event some typical time ago". lightgbm gets the blank as it is and may split on it. A signal \
+leaves the feature out of that ticker's average, and a ticker whose features are all blank \
+gets no score: a signal on a raw days_since_ column ranks only the few tickers with an event.
 - Events are rare. On most days most tickers have none of a kind, so a feature built on one \
 kind says something about few tickers, and a model can use it only next to features that cover \
-everyone. The counts (filings_90d and the insider_ columns) are zeros when nothing was filed.
+everyone. The counts (filings_90d and the insider_ columns) are zeros when nothing was \
+filed, and blank only where the source does not cover the company or the day.
 - earnings_reaction is a return. It is known from the trading day after the announcement and \
 repeats unchanged until the next one, about a quarter later. Whatever it says should fade over \
 weeks: use it together with days_since_earnings, and do not treat a reaction of three months \
@@ -94,7 +100,10 @@ Rows without a label drop out of such a group and need a fallback (the whole day
 cross-section), and so do groups of only a few tickers; industry is fine-grained, so prefer \
 sector unless the list is large. The codes are reshuffled for every strategy file and mean \
 nothing: never use one as a feature, compare it with a number, or treat one group differently \
-from another.
+from another, whether you pick it by its code or by what its data looks like. These two \
+columns are the exception to the rule above: they are the labels companies carry today, set \
+back only where a change of industry is on record, so they are not strictly what was known on \
+the day. That is one more reason to use them for grouping and nothing else.
 - The records carry no text and no detail. One kind of event lumps different things together \
 (officer_change does not say who left or joined, agreement not what was agreed), so expect \
 weak and noisy signals.

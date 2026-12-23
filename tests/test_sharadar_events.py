@@ -253,7 +253,7 @@ def value(panel: pd.DataFrame, day: str, ticker: str, column: str) -> float:
 
 # --- reading the events table -----------------------------------------------------------
 def test_event_codes_become_kinds_of_event(raw):
-    filings, notes = SE.read_filings(raw / "events.csv.zip", list(CAST))
+    filings, notes, cover = SE.read_filings(raw / "events.csv.zip", list(CAST))
 
     def kinds(ticker: str, day: str) -> set[str]:
         rows = filings[(filings["ticker"] == ticker) & (filings["filed"] == day)]
@@ -276,11 +276,16 @@ def test_event_codes_become_kinds_of_event(raw):
     assert kinds("BIG0", "2024-02-07") == {E.EARNINGS, E.FILING}
     # FUND was asked for here, so its filing is among them.
     assert notes == {"reports_of_events": 9, "results_announcements": 4, "codes_not_read": 1}
+    # What the file covers: every ticker with a row of any kind, up to its last day.
+    assert cover.tickers == {"BIG0", "BIG1", "BIG2", "BIG3", "BUST", "FUND"}
+    assert cover.until == pd.Timestamp("2024-02-07")
 
 
 def test_filings_of_companies_outside_the_cache_are_not_read(raw):
-    filings, _ = SE.read_filings(raw / "events.csv.zip", ["BIG0", "BIG1"])
+    filings, _, cover = SE.read_filings(raw / "events.csv.zip", ["BIG0", "BIG1"])
     assert set(filings["ticker"]) == {"BIG0", "BIG1"}
+    assert cover.tickers == {"BIG0", "BIG1"}
+    assert cover.until == pd.Timestamp("2024-02-07")  # of the file, whoever was asked for
     with pytest.raises(sharadar.SharadarError, match="no rows for the stocks"):
         SE.read_filings(raw / "events.csv.zip", ["NOPE"])
 
@@ -293,14 +298,14 @@ def test_every_kind_a_code_is_read_as_exists():
 def test_a_single_code_is_read_as_text_not_as_a_number(raw, tmp_path):
     """A file whose rows all hold one code must not be read as a column of numbers."""
     write_events(tmp_path, [("BIG0", "2021-05-05", "22"), ("BIG0", "2021-06-10", "52")])
-    filings, _ = SE.read_filings(tmp_path / "events.csv.zip", ["BIG0"])
+    filings, _, _ = SE.read_filings(tmp_path / "events.csv.zip", ["BIG0"])
     assert set(filings["kind"]) == {E.EARNINGS, "officer_change", E.FILING}
 
 
 # --- reading the insiders table -----------------------------------------------------------
 def test_only_open_market_trades_of_directors_and_officers_are_read(raw):
     in_cache = [ticker for ticker in CAST if ticker != "FUND"]
-    trades, notes = SE.read_trades(raw / "insiders.csv.zip", in_cache)
+    trades, notes, cover = SE.read_trades(raw / "insiders.csv.zip", in_cache)
     open_trades = trades[trades["filed"] < TEST_START]
     got = sorted(
         (row.ticker, row.filed.date().isoformat(), row.person, int(row.side), float(row.usd))
@@ -324,6 +329,64 @@ def test_only_open_market_trades_of_directors_and_officers_are_read(raw):
     # The trade in the sealed period is in the table, and in no count.
     assert len(trades) == len(open_trades) + 1
     assert list(trades.columns) == ["ticker", "filed", "person", "side", "usd"]
+    # Covered: the companies with a row of any kind. The others are not known to have none.
+    assert cover.tickers == {"BIG0", "BIG1"}
+    assert cover.until == pd.Timestamp("2024-02-12")
+
+
+def test_a_company_with_only_grants_on_file_is_covered(raw, tmp_path):
+    """No open-market trade is not the same as not being in the table."""
+    rows = [
+        INSIDER_ROWS[2],  # a sale at BIG0
+        insider("BIG2", "2021-05-11", "IDA I", "O", "2021-05-10", "NA", "A", 300, None, None),
+    ]
+    write_insiders(tmp_path, rows)
+    trades, _, cover = SE.read_trades(tmp_path / "insiders.csv.zip", list(CAST))
+    assert set(trades["ticker"]) == {"BIG0"}
+    assert cover.tickers == {"BIG0", "BIG2"}
+
+
+def test_a_corrected_form_does_not_count_the_trade_again(raw, tmp_path):
+    """The first filing is what was known. Its correction, weeks later, is not a new trade."""
+    rows = [
+        # Two lines of one form: both stand.
+        insider("BIG0", "2021-05-10", "ANN A", "D", "2021-05-07", "NA", "P", 1000, 50.0, 50000),
+        insider("BIG0", "2021-05-10", "ANN A", "D", "2021-05-07", "NA", "P", 10, 51.0, 510),
+        # The correction: 100 shares, not 1,000.
+        insider("BIG0", "2021-06-01", "ANN A", "D", "2021-05-07", "NA", "P", 100, 50.0, 5000),
+        # The same person on another day, and on the other side, are other trades.
+        insider("BIG0", "2021-06-01", "ANN A", "D", "2021-05-28", "NA", "P", 20, 50.0, 1000),
+        insider("BIG0", "2021-06-01", "ANN A", "D", "2021-05-07", "ND", "S", -5, 50.0, 250),
+        # Without a day of the trade nothing can be matched: each filing stands.
+        insider("BIG1", "2021-05-10", "EVE E", "D", "", "NA", "P", 10, 20.0, 200),
+        insider("BIG1", "2021-06-01", "EVE E", "D", "", "NA", "P", 10, 20.0, 200),
+    ]
+    write_insiders(tmp_path, rows)
+    trades, notes, _ = SE.read_trades(tmp_path / "insiders.csv.zip", list(CAST))
+    got = sorted(
+        (row.ticker, row.filed.date().isoformat(), int(row.side), float(row.usd))
+        for row in trades.itertuples()
+    )
+    assert got == [
+        ("BIG0", "2021-05-10", 1, 510.0),
+        ("BIG0", "2021-05-10", 1, 50000.0),
+        ("BIG0", "2021-06-01", -1, 250.0),
+        ("BIG0", "2021-06-01", 1, 1000.0),
+        ("BIG1", "2021-05-10", 1, 200.0),
+        ("BIG1", "2021-06-01", 1, 200.0),
+    ]
+    assert notes["filed_again_later"] == 1
+
+
+def test_dollars_are_shares_times_price_whatever_the_stated_value_says(raw, tmp_path):
+    """The description gives the stated value in millions and the data in dollars."""
+    rows = [
+        insider("BIG0", "2021-05-10", "ANN A", "D", "2021-05-07", "NA", "P", 100, 50.0, 0.005),
+        insider("BIG0", "2021-05-11", "BOB B", "O", "2021-05-10", "ND", "S", -200, None, 10200),
+    ]
+    write_insiders(tmp_path, rows)
+    trades, _, _ = SE.read_trades(tmp_path / "insiders.csv.zip", list(CAST))
+    assert sorted(trades["usd"]) == [5000.0, 10200.0]
 
 
 def test_an_insiders_file_without_usable_trades_is_explained(raw, tmp_path):
@@ -414,6 +477,65 @@ def test_insider_trades_show_from_the_day_after_their_first_filing(built):
     assert value(panel, "2021-05-14", "BIG0", "insider_sell_usd_90d") == 10200
     assert value(panel, "2021-06-11", "BIG1", "insider_buyers_90d") == 2
     assert value(panel, "2021-06-11", "BIG1", "insider_buy_usd_90d") == 340
+
+
+def test_a_company_a_table_never_mentions_has_blanks_not_zeros(built, prices):
+    """ "Nobody bought" is known only of a company the table has on record at all."""
+    panel, summary = built
+    # BIG2 has no row of any kind in the insiders file.
+    assert np.isnan(value(panel, "2021-06-11", "BIG2", "insider_buyers_90d"))
+    assert np.isnan(value(panel, "2021-06-11", "BIG2", "insider_sell_usd_90d"))
+    assert np.isnan(value(panel, "2021-06-11", "BIG2", "insider_sellers_365d"))
+    # It is in the events table, where its zero is a real zero.
+    assert value(panel, "2021-06-11", "BIG2", "filings_90d") == 0
+    # BIG4 is in neither.
+    assert np.isnan(value(panel, "2021-06-11", "BIG4", "filings_90d"))
+    in_prices = set(prices.index.unique("ticker"))
+    assert summary["tickers_not_in_the_events_table"] == len(
+        in_prices - {"BIG0", "BIG1", "BIG2", "BIG3", "BUST"}
+    )
+    assert summary["tickers_not_in_the_insiders_table"] == len(in_prices - {"BIG0", "BIG1"})
+    assert "Their columns are blank" in SE.format_events_summary(summary)
+
+
+def test_a_file_that_ends_before_the_prices_leaves_blanks_and_says_so(built):
+    """Files downloaded earlier than the prices: no record is not "nothing was filed"."""
+    panel, summary = built
+    # The events file ends on 2024-02-07, the insiders file on 2024-02-12.
+    assert value(panel, "2024-02-08", "BIG0", "filings_90d") == 1
+    assert value(panel, "2024-02-08", "BIG0", "days_since_earnings") == 1
+    assert value(panel, "2024-02-13", "BIG0", "insider_buyers_90d") == 1
+    for column in ("filings_90d", "days_since_earnings", "earnings_reaction"):
+        assert np.isnan(value(panel, "2024-02-09", "BIG0", column)), column
+    for column in ("insider_buyers_90d", "insider_buy_usd_90d", "insider_sellers_365d"):
+        assert np.isnan(value(panel, "2024-02-14", "BIG0", column)), column
+    # The sector does not come from these files.
+    assert np.isfinite(value(panel, "2024-02-14", "BIG0", "sector"))
+    assert set(summary["out_of_date"]) == {"events", "insiders"}
+    printed = SE.format_events_summary(summary)
+    assert printed.count("WARNING") == 2 and "Download the table again" in printed
+
+
+def test_files_as_fresh_as_the_prices_raise_no_warning(tmp_path, prices):
+    price_tables(tmp_path)
+    last = prices.index.get_level_values("date").max()
+    recent = last.date().isoformat()
+    write_events(tmp_path, [*EVENT_ROWS, ("BIG1", recent, "81")])
+    write_insiders(
+        tmp_path,
+        [*INSIDER_ROWS, insider("BIG1", recent, "EVE E", "D", recent, "NA", "A", 5, None, None)],
+    )
+    panel, summary = SE.build_events(tmp_path, prices)
+    assert summary["out_of_date"] == {}
+    assert "WARNING" not in SE.format_events_summary(summary)
+    assert np.isfinite(value(panel, last.date().isoformat(), "BIG0", "filings_90d"))
+    assert np.isfinite(value(panel, last.date().isoformat(), "BIG0", "insider_buyers_90d"))
+
+
+def test_the_check_cuts_history_on_days_with_filings(built):
+    """Only a filing on the day of the cut can show that a filing was used a day early."""
+    _, summary = built
+    assert "0 filings on or just before them" not in summary["point_in_time_check"]
 
 
 def test_the_industry_of_a_day_is_the_one_on_record_for_it(built):
