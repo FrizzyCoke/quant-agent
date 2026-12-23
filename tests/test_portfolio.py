@@ -182,7 +182,9 @@ def test_buy_only_holds_the_top_of_the_ranking_in_equal_amounts():
 
 
 def test_long_short_holds_both_ends():
-    scores = table({name: [value] for name, value in zip("ABCDEFGHIJ", range(10, 0, -1))})
+    scores = table(
+        {name: [value] for name, value in zip("ABCDEFGHIJ", range(10, 0, -1), strict=True)}
+    )
     weights = book(scores, {"hold": 0.2, "weighting": "equal"})
     row = weights.iloc[0]
     assert row[["A", "B"]].tolist() == [0.25, 0.25]

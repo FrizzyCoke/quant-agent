@@ -29,6 +29,9 @@ from referee.portfolio import build_book, check_rules, trailing_volatility
 EXECUTION_LAG = 1  # trading days between the signal's close and the trade's close
 TRADING_DAYS_PER_YEAR = 252
 DEFAULT_COST_BPS = 10.0  # cost per dollar traded, in basis points (1 bp = 0.01%)
+# How a result says its costs were charged: one rate for every trade, or a
+# rate for each stock and day (see referee/costs.py).
+FLAT_COSTS, PER_STOCK_COSTS = "flat", "per_stock"
 MODES = ("long_short", "weights")
 MAX_GROSS = 1.0  # no leverage: sum of |weights| may not exceed this
 MIN_IC_NAMES = 5  # a day needs this many scored tickers to get an IC
@@ -269,7 +272,7 @@ def score_predictions(
     end=None,
     *,
     mode: str = "long_short",
-    cost_bps: float = DEFAULT_COST_BPS,
+    cost_bps: float | pd.DataFrame = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
     periods=None,
     rules: dict | None = None,
@@ -299,7 +302,7 @@ def score_with_daily_returns(
     end=None,
     *,
     mode: str = "long_short",
-    cost_bps: float = DEFAULT_COST_BPS,
+    cost_bps: float | pd.DataFrame = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
     periods=None,
     rules: dict | None = None,
@@ -335,9 +338,18 @@ def score_with_daily_returns(
     of the one backtest (see ``period_results``).
 
     The portfolio is rebalanced to its target every day, unless ``rules`` say
-    otherwise. A day in the window with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
-    traded, where the traded amount is the distance between the target weights
-    and the weights the previous day's portfolio drifted to.
+    otherwise. A day in the window with no predictions is a day in cash. Costs
+    are ``cost_bps`` per dollar traded, where the traded amount is the distance
+    between the target weights and the weights the previous day's portfolio
+    drifted to.
+
+    ``cost_bps`` is one rate for every trade, or a date x ticker table with a
+    rate for each stock and day (``referee.costs.cost_table`` makes one). With
+    a table, the trade in a ticker for a prediction dated t pays the rate of
+    (t, ticker); a trade the table has no rate for pays the highest rate in
+    the table, and a warning says how many did. The result's ``cost_bps`` is
+    then the average rate paid over the window (dollars of cost per dollar
+    traded), and ``cost_model`` says which of the two it was.
 
     Returns the dict of metrics and the daily returns they were computed
     from: one row per scored day with the columns ``DAILY_COLUMNS``. A row is
@@ -352,9 +364,19 @@ def score_with_daily_returns(
         if mode != "long_short":
             raise ValueError("trade rules turn scores into weights; mode 'weights' takes none")
         rules = check_rules(rules)
-    cost_bps = float(cost_bps)
-    if not (math.isfinite(cost_bps) and cost_bps >= 0):
-        raise ValueError(f"cost_bps must be a non-negative number, got {cost_bps}")
+    per_stock = isinstance(cost_bps, pd.DataFrame)
+    if per_stock:
+        if not cost_bps.index.is_unique or not cost_bps.columns.is_unique:
+            raise ValueError("the cost_bps table has duplicate dates or tickers")
+        rates = cost_bps.to_numpy(dtype="float64", na_value=np.nan)
+        if cost_bps.empty or not np.isfinite(rates).any():
+            raise ValueError("the cost_bps table holds no rate")
+        if (np.isinf(rates) | (rates < 0)).any():
+            raise ValueError("the cost_bps table must hold non-negative numbers")
+    else:
+        cost_bps = float(cost_bps)
+        if not (math.isfinite(cost_bps) and cost_bps >= 0):
+            raise ValueError(f"cost_bps must be a non-negative number, got {cost_bps}")
     if not close.index.is_unique or not close.columns.is_unique:
         raise ValueError("close prices have duplicate dates or tickers")
 
@@ -469,8 +491,25 @@ def score_with_daily_returns(
     growth = 1.0 + gross_return
     drifted = (weights * (1.0 + outcome)).div(growth.where(growth > 0), axis=0).fillna(0.0)
     before_trade = drifted.shift(1, fill_value=0.0)
-    traded = (weights - before_trade).abs().sum(axis=1)
-    net_return = gross_return - traded * (cost_bps / 1e4)
+    trades = (weights - before_trade).abs()
+    traded = trades.sum(axis=1)
+    if per_stock:
+        rate = cost_bps.set_axis(pd.DatetimeIndex(cost_bps.index).as_unit("ns"), axis=0)
+        rate = rate.reindex(index=dates, columns=close.columns).astype("float64")
+        unpriced = int(((trades > 0) & rate.isna()).to_numpy().sum())
+        if unpriced:
+            warnings.append(
+                f"{unpriced} trades had no rate in the cost table and paid its highest rate"
+            )
+        rate = rate.fillna(float(np.nanmax(rates)))
+        cost = (trades * rate).sum(axis=1) / 1e4
+        total_traded = float(traded.sum())
+        # The average rate paid: what a flat rate would have had to be to cost the same.
+        cost_paid_bps = float(cost.sum()) / total_traded * 1e4 if total_traded > 0 else math.nan
+    else:
+        cost = traded * (cost_bps / 1e4)
+        cost_paid_bps = cost_bps
+    net_return = gross_return - cost
 
     net = performance(net_return)
     gross_perf = performance(gross_return)
@@ -527,7 +566,8 @@ def score_with_daily_returns(
         "sharpe_gross": sharpe_gross,
         "cagr_gross": gross_perf["cagr"],
         "coverage": coverage,
-        "cost_bps": cost_bps,
+        "cost_bps": cost_paid_bps,
+        "cost_model": PER_STOCK_COSTS if per_stock else FLAT_COSTS,
     }
     if rules is not None:
         result["rules"] = rules
