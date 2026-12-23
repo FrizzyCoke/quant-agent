@@ -1,0 +1,908 @@
+"""The library: one record of all research, shared by every workspace.
+
+    python -m agent.library add runs/real1 --note "40 of today's large stocks"
+    python -m agent.library show
+    python -m agent.library remove real1
+
+A research log belongs to one workspace, and inside it results are only ever
+matched with runs on the same data. So when the data changes (a new download,
+a larger stock list) or a new workspace is started, the search so far drops
+out of sight: the next report counts its own tries and nothing else. But a
+configuration that was the best of fourteen tries on one stock list, tried
+again on another list over the same years, is still the best of fourteen. The
+library keeps that count honest. Every session and every rerun is filed here
+when it starts and when it ends, and the report and the auditor are told how
+many configurations were scored on dev over the same years before.
+
+Showing the library to the researcher is a separate matter and is off unless
+asked for (``--recall``). Left off, the researcher starts from scratch and
+sees only its own workspace's log. Switched on, the harness writes what
+earlier research tried into ``memory/`` in the sandbox, and the researcher is
+told that those tries count as its own.
+
+What is kept, and what is not
+-----------------------------
+
+The library holds what a researcher is allowed to see, and nothing else:
+each run's code and settings, its hypothesis, its result on **dev**, why it
+failed if it did, and the notes the researcher wrote. It never holds a
+validation result, the shortlist, the auditor's review, or anything from a
+report: all of those were written with validation in view. The one thing it
+keeps about validation is a number per dataset, how many configurations were
+scored there, and that number goes to the human's report only.
+
+So a run that was picked, scored on validation and found wanting looks, in
+the library, exactly like one that was picked and held up. That is on
+purpose. "It failed on validation" is a validation result, and a researcher
+that knew it would be tuning on validation one session at a time.
+
+Results are matched by what was ranked (stocks or ETFs), by real or simulated
+prices, and by the period boundaries. A run made with other boundaries is
+kept but never shown or counted: its dev period could be another's validation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from . import config as config_module
+from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig
+from .interfaces import BackendError, read_splits
+from .noise import luck_allowance
+from .paired import lead_test
+from .rerun import reruns_by_run
+from .research_log import ResearchLog, RunRecord, fingerprint, latest_baseline, on_data, ranked
+from .session import Session
+from .settings import SettingsError, find_settings, load_settings
+from .training import UNFITTED_HORIZON, UNFITTED_TARGET
+
+SCHEMA = 1
+# What is kept of a dev result. Chosen by name, so that nothing the referee
+# may add to its results later finds its way in unread.
+DEV_FIELDS = (
+    "sharpe",
+    "sharpe_gross",
+    "ic",
+    "ic_tstat",
+    "cagr",
+    "max_drawdown",
+    "turnover",
+    "n_days",
+    "valid",
+    "flags",
+)
+MAX_CODE_CHARS = 40_000
+MAX_ERROR_CHARS = 300
+MAX_NOTE_CHARS = 2000
+MAX_FEATURES = 40
+
+
+class LibraryError(ValueError):
+    """The workspace cannot be filed, or the library cannot be read."""
+
+
+# --- one workspace, as the library keeps it -------------------------------------
+def workspace_id(events: list[dict[str, Any]]) -> str | None:
+    """A name for a workspace that survives moving or renaming its folder.
+
+    It is made from the first event of the research log, which never changes
+    because the log is only ever added to. Nothing is written into the
+    workspace, so filing one leaves it exactly as it was. A copy of a
+    workspace has the same first event and is taken for the same workspace:
+    whichever of the two is filed last is the one the library holds.
+    """
+    if not events:
+        return None
+    first = json.dumps(events[0], sort_keys=True, default=str)
+    return hashlib.sha256(first.encode("utf-8")).hexdigest()[:12]
+
+
+def _plain_numbers(value: Any) -> Any:
+    """``value`` with every number as a float, so that 1 and 1.0 are the same setting.
+
+    A setting passes through JSON on its way from the model, and which of the
+    two comes out depends on who wrote it.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return {str(key): _plain_numbers(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_numbers(item) for item in value]
+    return value
+
+
+def idea_key(record: RunRecord, code: str) -> str:
+    """Identity of a configuration whatever data it ran on: its code and its settings.
+
+    The same key on two datasets is one idea tried twice, and counts once.
+    """
+    fitted = record.model != "signal"
+    return fingerprint(
+        code,
+        record.model,
+        _plain_numbers(record.params),
+        record.target if fitted else UNFITTED_TARGET,
+        int(record.horizon) if fitted else UNFITTED_HORIZON,
+        float(record.smooth_halflife),
+        "",
+    )
+
+
+def run_code(config: AgentConfig, run_id: str) -> str | None:
+    """The code of a run as it was executed, or None when it was not kept."""
+    try:
+        text = (config.runs_dir / run_id / "strategy.py").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    return text[:MAX_CODE_CHARS]
+
+
+def describe_dataset(session: Session) -> dict[str, Any]:
+    """What a later reader needs to know about the data a session ran on.
+
+    Recorded when a session starts, and again by the library when it files a
+    workspace. Nothing here says anything about how prices moved.
+    """
+    prices = session.prices()
+    dates = prices.index.get_level_values("date")
+    return {
+        "tag": session.data_tag(),
+        "universe": session.config.universe,
+        "demo": bool(session.backend.synthetic),
+        "splits": session.splits.describe(),
+        "tickers": int(prices.index.get_level_values("ticker").nunique()),
+        "first": dates.min().date().isoformat(),
+        "last": dates.max().date().isoformat(),
+        # One sentence on how the tradable list is made; empty for a fixed list.
+        "list": str(session.backend.changing_list or ""),
+        "source": str(session.backend.name),
+    }
+
+
+# What the library keeps of that. Not the source: it is a path on someone's disk.
+_DATASET_FIELDS = ("tag", "universe", "demo", "splits", "tickers", "first", "last", "list")
+
+
+def finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _datasets(
+    runs: dict[str, RunRecord],
+    starts: dict[str, dict[str, Any]],
+    session: Session | None,
+    splits_now: str,
+) -> dict[str, dict[str, Any]]:
+    """Describe each dataset the workspace's runs were made on, by data tag.
+
+    Best source first: the session that is filing (it has the data in hand),
+    then what a session recorded about its data when it started. Logs written
+    before sessions recorded that say only which universe they ranked; for
+    those the period boundaries are taken to be the ones in force now, which
+    holds for every log that has dev results at all (the boundaries have not
+    moved since the dev period was introduced). A run whose session recorded
+    nothing cannot be placed and is left out.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    described = [start.get("dataset") for start in starts.values()]
+    if session is not None:
+        described.insert(0, describe_dataset(session))
+    for recorded in described:
+        if not isinstance(recorded, dict) or not recorded.get("tag"):
+            continue
+        tag = str(recorded["tag"])
+        if tag not in found and recorded.get("universe") in UNIVERSE_CHOICES:
+            kept = {name: recorded.get(name) for name in _DATASET_FIELDS}
+            found[tag] = {**kept, "tag": tag, "demo": bool(recorded.get("demo")), "exact": True}
+    for record in runs.values():
+        if not record.data_tag or record.data_tag in found:
+            continue
+        data = (starts.get(record.session) or {}).get("data")
+        if isinstance(data, dict) and data.get("universe") in UNIVERSE_CHOICES:
+            found[record.data_tag] = {
+                "tag": record.data_tag,
+                "universe": data["universe"],
+                "demo": bool(data.get("demo")),
+                "splits": splits_now,
+                "exact": False,
+            }
+    # A rough size for datasets nobody described: rows per day of the fits.
+    for tag, dataset in found.items():
+        if dataset.get("tickers"):
+            continue
+        sizes = []
+        for record in runs.values():
+            rows, days = record.train.get("n_train_rows"), record.train.get("n_train_days")
+            if record.data_tag == tag and finite(rows) and finite(days):
+                sizes.append(float(rows) / float(days))
+        if sizes:
+            dataset["about_per_day"] = round(sorted(sizes)[len(sizes) // 2])
+    return found
+
+
+def _dev_test(config: AgentConfig, record: RunRecord, baseline: RunRecord | None) -> dict | None:
+    """Paired test of a run against its baseline on dev, from the returns the referee saved."""
+    if baseline is None or record.baseline or not record.valid:
+        return None
+    try:
+        # The test only needs to know where the workspace keeps its files.
+        test = lead_test(SimpleNamespace(config=config), record, baseline, "dev")  # type: ignore[arg-type]
+    except Exception:
+        return None
+    if not test:
+        return None
+    kept = {name: finite(test.get(name)) for name in ("lead", "se", "tstat")}
+    return kept if kept["tstat"] is not None else None
+
+
+def _run_entry(
+    config: AgentConfig, record: RunRecord, baseline: RunRecord | None
+) -> dict[str, Any]:
+    """One run as the library keeps it. Dev only: see the top of this file."""
+    code = run_code(config, record.run_id)
+    metrics = record.metrics or {}
+    error = None
+    if record.status == "failed" and record.error:
+        error = (record.error.strip().splitlines() or [""])[0][:MAX_ERROR_CHARS]
+    return {
+        "run_id": record.run_id,
+        "session": record.session,
+        "ts": record.ts,
+        "status": record.status,
+        "baseline": bool(record.baseline),
+        "data_tag": record.data_tag,
+        "strategy_file": record.strategy_file,
+        "model": record.model,
+        "params": record.params,
+        "target": record.target,
+        "horizon": record.horizon,
+        "smooth_halflife": record.smooth_halflife,
+        "hypothesis": record.hypothesis,
+        "features": [str(name) for name in (record.train.get("features") or [])[:MAX_FEATURES]],
+        "train_ic": finite(record.train.get("train_ic")),
+        "error": error,
+        "dev": {name: metrics[name] for name in DEV_FIELDS if name in metrics} or None,
+        "dev_test": _dev_test(config, record, baseline),
+        "code": code,
+        # Without the code a run cannot be recognised elsewhere: it counts as itself.
+        "idea": idea_key(record, code) if code is not None else None,
+    }
+
+
+def build_snapshot(config: AgentConfig, session: Session | None = None) -> dict[str, Any] | None:
+    """Everything the library keeps of one workspace, or None for an empty one.
+
+    Read from the research log and the run folders. ``session``, when the
+    workspace is being filed by a session of its own, supplies the exact
+    description of the data it is working on.
+    """
+    log = ResearchLog(config.log_path)
+    events = log.events()
+    ident = workspace_id(events)
+    if ident is None:
+        return None
+    runs = log.runs()
+    starts = {
+        str(e.get("session")): e
+        for e in events
+        if e["kind"] == "session" and e.get("event") == "start"
+    }
+    splits_now = (session.splits if session is not None else read_splits()).describe()
+    datasets = _datasets(runs, starts, session, splits_now)
+
+    entries, unplaced = [], 0
+    looks: Counter[str] = Counter()
+    for record in runs.values():
+        if record.data_tag not in datasets:
+            unplaced += 1
+            continue
+        baseline = latest_baseline(on_data(runs, record.data_tag))
+        entries.append(_run_entry(config, record, baseline))
+        if record.validated and not record.baseline:
+            looks[record.data_tag] += 1  # a count, never a result
+
+    tag_of_run = {record.run_id: record.data_tag for record in runs.values()}
+    tag_of_session: dict[str, str] = {}
+    for record in runs.values():
+        tag_of_session.setdefault(record.session, record.data_tag)
+    for key, start in starts.items():
+        recorded = start.get("dataset")
+        if isinstance(recorded, dict) and recorded.get("tag"):
+            tag_of_session[key] = str(recorded["tag"])
+    if session is not None:
+        tag_of_session[session.session_id] = session.data_tag()
+
+    notes = []
+    for event in events:
+        if event["kind"] != "note":
+            continue
+        run_id = str(event["run_id"]) if event.get("run_id") else None
+        tag = tag_of_run.get(run_id or "") or tag_of_session.get(str(event.get("session")))
+        if tag not in datasets:
+            continue
+        notes.append(
+            {
+                "ts": str(event.get("ts", "")),
+                "session": str(event.get("session", "")),
+                "run_id": run_id,
+                "verdict": event.get("verdict"),
+                "text": str(event.get("text", ""))[:MAX_NOTE_CHARS],
+                "data_tag": tag,
+            }
+        )
+
+    return {
+        "schema": SCHEMA,
+        "id": ident,
+        "label": config.workdir.name,
+        "path": str(config.workdir),
+        "filed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "datasets": datasets,
+        "runs": entries,
+        "notes": notes,
+        "validation_looks": dict(looks),
+        "unplaced": unplaced,
+    }
+
+
+# --- the folder ------------------------------------------------------------------
+class Library:
+    """A folder with one file per workspace that has been filed."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.unreadable: list[str] = []
+
+    @property
+    def folder(self) -> Path:
+        return self.path / "workspaces"
+
+    def read(self) -> list[dict[str, Any]]:
+        """Every workspace on file, oldest filing first. Files it cannot use are skipped."""
+        self.unreadable = []
+        found = []
+        if not self.folder.is_dir():
+            return found
+        for path in sorted(self.folder.glob("*.json")):
+            try:
+                snapshot = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                self.unreadable.append(path.name)
+                continue
+            if (
+                not isinstance(snapshot, dict)
+                or snapshot.get("schema") != SCHEMA
+                or not isinstance(snapshot.get("runs"), list)
+                or not isinstance(snapshot.get("datasets"), dict)
+                or not snapshot.get("id")
+            ):
+                self.unreadable.append(path.name)
+                continue
+            found.append(snapshot)
+        return sorted(found, key=lambda s: (str(s.get("filed", "")), str(s["id"])))
+
+    def write(self, snapshot: dict[str, Any]) -> Path:
+        """File a workspace, in place of what was held of it before."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        ignore = self.path / ".gitignore"
+        if not ignore.exists():
+            # Generated code and results: kept out of git, like a workspace.
+            ignore.write_text("*\n", encoding="utf-8")
+        target = self.folder / f"{snapshot['id']}.json"
+        try:
+            before = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            before = {}
+        # What a person said about a dataset stays when the workspace is filed again.
+        told = before.get("datasets") if isinstance(before, dict) else None
+        for tag, dataset in snapshot["datasets"].items():
+            said = (told or {}).get(tag) if isinstance(told, dict) else None
+            if isinstance(said, dict) and said.get("note") and not dataset.get("note"):
+                dataset["note"] = said["note"]
+        scratch = target.with_suffix(".tmp")
+        scratch.write_text(json.dumps(snapshot, indent=1, default=str), encoding="utf-8")
+        os.replace(scratch, target)  # all of it or none of it
+        return target
+
+    def remove(self, name: str) -> list[str]:
+        """Take out the workspaces called ``name``, a folder name or an id. Returns their labels."""
+        gone = []
+        for snapshot in self.read():
+            if name in (snapshot["id"], snapshot.get("label")):
+                (self.folder / f"{snapshot['id']}.json").unlink(missing_ok=True)
+                gone.append(str(snapshot.get("label") or snapshot["id"]))
+        return gone
+
+
+def file_workspace(
+    config: AgentConfig, session: Session | None = None, note: str | None = None
+) -> dict[str, Any] | None:
+    """File a workspace in the library of ``config``. Returns what was filed, or None.
+
+    ``note`` is a person's description of the data, for datasets nobody
+    described when they were used. The workspace itself is only read.
+    """
+    snapshot = build_snapshot(config, session)
+    if snapshot is None:
+        return None
+    if note:
+        for dataset in snapshot["datasets"].values():
+            if not dataset.get("exact"):
+                dataset["note"] = note.strip()[:300]
+    Library(config.memory_dir).write(snapshot)
+    return snapshot
+
+
+# --- what bears on one session ----------------------------------------------------
+@dataclass
+class Past:
+    """One run of earlier research."""
+
+    label: str  # the workspace it was made in, as shown
+    workspace: str  # that workspace's id
+    run: dict[str, Any]
+    dataset: dict[str, Any]
+    same_data: bool  # made on the very data of the session that is asking
+    own: bool  # made in the asking workspace (on other data)
+
+    @property
+    def run_id(self) -> str:
+        return str(self.run.get("run_id"))
+
+    @property
+    def baseline(self) -> bool:
+        return bool(self.run.get("baseline"))
+
+    def metric(self, name: str) -> float | None:
+        dev = self.run.get("dev")
+        if not isinstance(dev, dict) or dev.get("valid") is False:
+            return None
+        return finite(dev.get(name))
+
+    @property
+    def idea(self) -> str:
+        return str(self.run.get("idea") or f"{self.workspace}:{self.run_id}")
+
+
+@dataclass
+class Memory:
+    """What the library holds of earlier research that bears on one session.
+
+    That is every run on file that ranked the same kind of asset, on real or
+    on simulated prices as the session does, with the same period boundaries,
+    other than the session's own workspace's runs on its current data (those
+    are in its research log).
+    """
+
+    metric: str
+    past: list[Past] = field(default_factory=list)
+    notes: list[dict[str, Any]] = field(default_factory=list)
+    # (workspace label, made on this session's data, configurations scored on validation)
+    looks: list[tuple[str, bool, int]] = field(default_factory=list)
+    withheld: int = 0  # runs on file that do not bear on this session
+    _ideas: dict[str, str | None] = field(default_factory=dict, repr=False)
+
+    def scored(self) -> list[Past]:
+        """Earlier configurations with a valid dev result, baselines aside."""
+        return [p for p in self.past if not p.baseline and p.metric(self.metric) is not None]
+
+    def own_run_ids(self) -> set[str]:
+        return {p.run_id for p in self.past if p.own}
+
+    def baseline_of(self, past: Past) -> Past | None:
+        """The baseline a run was compared with: the latest in its workspace on its data."""
+        found = None
+        for other in self.past:
+            if (
+                other.baseline
+                and other.workspace == past.workspace
+                and other.run.get("data_tag") == past.run.get("data_tag")
+                and other.metric(self.metric) is not None
+            ):
+                found = other
+        return found
+
+    def verdicts(self) -> dict[tuple[str, str], str]:
+        """What the researcher concluded about a run's hypothesis, where it said."""
+        found = {}
+        for note in self.notes:
+            if note.get("run_id") and note.get("verdict"):
+                found[(str(note["workspace"]), str(note["run_id"]))] = str(note["verdict"])
+        return found
+
+
+def _labels(snapshots: list[dict[str, Any]]) -> dict[str, str]:
+    """How each workspace is shown: its folder name, told apart when two share one."""
+    names = Counter(str(s.get("label") or s["id"]) for s in snapshots)
+    return {
+        str(s["id"]): (
+            str(s.get("label") or s["id"])
+            if names[str(s.get("label") or s["id"])] == 1
+            else f"{s.get('label')} ({str(s['id'])[:4]})"
+        )
+        for s in snapshots
+    }
+
+
+def _all_datasets(snapshots: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Each dataset by tag, with the best description any workspace has of it."""
+    found: dict[str, dict[str, Any]] = {}
+    for snapshot in snapshots:
+        for tag, dataset in snapshot["datasets"].items():
+            if not isinstance(dataset, dict):
+                continue
+            known = found.get(tag)
+            if known is None or (dataset.get("exact") and not known.get("exact")):
+                merged = dict(dataset)
+                if known and known.get("note") and not merged.get("note"):
+                    merged["note"] = known["note"]
+                found[tag] = merged
+            elif dataset.get("note") and not known.get("note"):
+                known["note"] = dataset["note"]
+    return found
+
+
+def read_memory(session: Session) -> Memory:
+    """Read the library and keep what bears on ``session``."""
+    cfg = session.config
+    own = workspace_id(session.log.events())
+    tag = session.data_tag()
+    splits = session.splits.describe()
+    snapshots = Library(cfg.memory_dir).read()
+    labels = _labels(snapshots)
+    datasets = _all_datasets(snapshots)
+    memory = Memory(metric=cfg.rank_by)
+
+    def bears(data_tag: Any) -> dict[str, Any] | None:
+        dataset = datasets.get(str(data_tag))
+        if (
+            dataset is None
+            or dataset.get("universe") != cfg.universe
+            or bool(dataset.get("demo")) != bool(session.backend.synthetic)
+            or dataset.get("splits") != splits
+        ):
+            return None
+        return dataset
+
+    for snapshot in snapshots:
+        ident, label = str(snapshot["id"]), labels[str(snapshot["id"])]
+        mine = ident == own
+        memory.withheld += int(snapshot.get("unplaced") or 0)
+        for run in snapshot["runs"]:
+            if not isinstance(run, dict):
+                continue
+            dataset = bears(run.get("data_tag"))
+            if dataset is None:
+                memory.withheld += 1
+                continue
+            same = run.get("data_tag") == tag
+            if mine and same:
+                continue  # in this workspace's own log, and counted there
+            memory.past.append(Past(label, ident, run, dataset, same, mine))
+        for note in snapshot.get("notes") or []:
+            if not isinstance(note, dict) or bears(note.get("data_tag")) is None:
+                continue
+            if mine and note.get("data_tag") == tag:
+                continue
+            memory.notes.append({**note, "workspace": ident, "label": label})
+        for data_tag, count in (snapshot.get("validation_looks") or {}).items():
+            same = data_tag == tag
+            if bears(data_tag) is None or (mine and same) or not finite(count):
+                continue
+            memory.looks.append((label, same, int(count)))
+    memory.past.sort(key=lambda p: (str(p.run.get("ts", "")), p.label, p.run_id))
+    memory.notes.sort(key=lambda n: str(n.get("ts", "")))
+    return memory
+
+
+def attach(session: Session) -> Memory:
+    """File this workspace as it stands, then read what the library holds for the session.
+
+    Filing first means the workspace's own runs on earlier data are on record
+    before they are counted. A workspace with an empty log has nothing to file.
+    """
+    file_workspace(session.config, session)
+    session.memory = read_memory(session)
+    return session.memory
+
+
+# --- how long the search has been --------------------------------------------------
+@dataclass
+class EarlierSearch:
+    """The tries on dev over these years, in this workspace and before it."""
+
+    here: int  # configurations scored on dev on this data in this workspace
+    earlier: int  # other configurations scored on dev in earlier research
+    # Runs here that are a configuration on file again, whether on purpose or
+    # by coincidence. Each is one idea and is counted once, with the runs here.
+    repeated: list[str]
+    # Runs here that the harness repeated from an earlier workspace (--rerun):
+    # they were chosen there, with that workspace's results in view.
+    reruns: list[str]
+    shown: bool  # whether a researcher in this workspace was shown the earlier research
+    allowance: float | None  # Sharpe the best of all of them gets from luck alone
+
+    @property
+    def total(self) -> int:
+        return self.here + self.earlier
+
+    @property
+    def builds_on_it(self) -> bool:
+        """Whether results here were chosen with the earlier ones in view."""
+        return self.shown or bool(self.reruns)
+
+
+def was_shown(session: Session) -> bool:
+    """Whether a researcher working on this data in this workspace was shown the library.
+
+    True for a session started with ``--recall``, and for every later command
+    in the same workspace: the runs in its log were made with the earlier
+    research in view, whatever the command at hand was started with.
+    """
+    if session.config.recall:
+        return True
+    tag = session.data_tag()
+    return any(
+        event["kind"] == "session"
+        and event.get("event") == "start"
+        and event.get("recall") is True
+        and (event.get("dataset") or {}).get("tag") == tag
+        for event in session.log.events()
+    )
+
+
+def _current_ideas(session: Session, runs: list[RunRecord]) -> dict[str, str | None]:
+    memory: Memory = session.memory
+    for record in runs:
+        if record.run_id not in memory._ideas:
+            code = run_code(session.config, record.run_id)
+            memory._ideas[record.run_id] = idea_key(record, code) if code is not None else None
+    return {record.run_id: memory._ideas[record.run_id] for record in runs}
+
+
+def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch | None:
+    """Count the tries on dev, here and in earlier research. None without a library.
+
+    A configuration that was tried before and is tried again here (a rerun,
+    a researcher that was shown the library and took an idea up again, or one
+    that arrived at the same code and settings by itself) is one idea, and is
+    counted once, with this workspace's runs.
+    """
+    memory: Memory | None = session.memory
+    if memory is None:
+        return None
+    runs = on_data(session.log.runs(), session.data_tag())
+    here = [r for r in ranked(runs, session.config.rank_by) if not r.baseline]
+    ideas = _current_ideas(session, here)
+    before = {p.idea for p in memory.scored()}
+    mine = {idea for idea in ideas.values() if idea}
+    if n_days is None:
+        days = [r.metric("n_days") for r in here] + [p.metric("n_days") for p in memory.scored()]
+        n_days = int(max((d for d in days if d), default=0))
+    earlier = len(before - mine)
+    rerun = reruns_by_run(session.log)
+    return EarlierSearch(
+        here=len(here),
+        earlier=earlier,
+        repeated=[r.run_id for r in here if ideas[r.run_id] in before],
+        reruns=[r.run_id for r in here if r.run_id in rerun],
+        shown=was_shown(session),
+        allowance=luck_allowance(len(here) + earlier, n_days),
+    )
+
+
+# --- showing it ----------------------------------------------------------------------
+def fmt(value: float | None, digits: int = 3, signed: bool = False) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+.{digits}f}" if signed else f"{value:.{digits}f}"
+
+
+def flat(text: Any, limit: int) -> str:
+    flat = " ".join(str(text or "").split()).replace("|", "/")
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def dataset_line(dataset: dict[str, Any]) -> str:
+    """One line on a dataset, from whatever is known of it."""
+    kind = "simulated demo prices, " if dataset.get("demo") else ""
+    parts = [f"{kind}{dataset.get('universe', 'unknown universe')}"]
+    if dataset.get("list"):
+        parts.append(str(dataset["list"]).rstrip("."))
+    elif dataset.get("tickers"):
+        parts.append(f"a fixed list of {dataset['tickers']} tickers")
+    elif dataset.get("about_per_day"):
+        parts.append(f"about {dataset['about_per_day']} tickers a day")
+    if dataset.get("first") and dataset.get("last"):
+        parts.append(f"prices from {dataset['first']}")
+    if dataset.get("note"):
+        parts.append(str(dataset["note"]).rstrip("."))
+    if not dataset.get("exact") and not dataset.get("note"):
+        parts.append("not described when it was used")
+    return "; ".join(parts)
+
+
+def settings_line(run: dict[str, Any]) -> str:
+    text = str(run.get("model", ""))
+    if run.get("model") != "signal":
+        text += f", {run.get('target')}, horizon {run.get('horizon')}"
+    if finite(run.get("smooth_halflife")):
+        text += f", smooth {float(run['smooth_halflife']):g}"
+    if run.get("params"):
+        text += f", {flat(json.dumps(run['params'], sort_keys=True, default=str), 120)}"
+    return text
+
+
+def sources(memory: Memory) -> str:
+    """ "real1: 13 on other data; sharadar1: 1 on this data": where the earlier runs are."""
+    counts: Counter[tuple[str, bool]] = Counter((p.label, p.same_data) for p in memory.scored())
+    return "; ".join(
+        f"{label}: {count} on {'this' if same else 'other'} data"
+        for (label, same), count in counts.items()
+    )
+
+
+def render_library(snapshots: list[dict[str, Any]], metric: str = "sharpe") -> str:
+    """Everything on file, for a person: ``python -m agent.library show``."""
+    if not snapshots:
+        return "The library is empty."
+    labels, datasets = _labels(snapshots), _all_datasets(snapshots)
+    lines = []
+    for snapshot in snapshots:
+        ident = str(snapshot["id"])
+        lines += [f"{labels[ident]}  ({snapshot.get('path')}; filed {snapshot.get('filed')})"]
+        by_tag: dict[str, list[dict[str, Any]]] = {}
+        for run in snapshot["runs"]:
+            by_tag.setdefault(str(run.get("data_tag")), []).append(run)
+        for tag, runs in by_tag.items():
+            dataset = datasets.get(tag, {})
+            group = [Past(labels[ident], ident, run, dataset, False, False) for run in runs]
+            tries = [p for p in group if not p.baseline and p.metric(metric) is not None]
+            tries.sort(key=lambda p: p.metric(metric), reverse=True)
+            base = next((p for p in reversed(group) if p.baseline and p.metric(metric)), None)
+            looks = int((snapshot.get("validation_looks") or {}).get(tag) or 0)
+            lines += [
+                f"  data {tag}: {dataset_line(dataset)}",
+                f"    periods: {dataset.get('splits')}",
+                f"    {len(tries)} configuration(s) scored on dev, "
+                f"{sum(1 for p in group if p.run.get('status') == 'failed')} failed or rejected, "
+                f"{looks} scored on validation; baseline dev {metric} "
+                f"{fmt(base.metric(metric)) if base else 'n/a'}",
+            ]
+            for past in tries:
+                test = finite((past.run.get("dev_test") or {}).get("tstat"))
+                lines.append(
+                    f"    {past.run_id:>5}  dev {metric} {fmt(past.metric(metric)):>7}  "
+                    f"t {fmt(test, 2):>5}  {flat(settings_line(past.run), 60)}  "
+                    f"{flat(past.run.get('hypothesis'), 90)}"
+                )
+        if snapshot.get("unplaced"):
+            lines.append(
+                f"  {snapshot['unplaced']} run(s) could not be placed: their sessions did not "
+                "record which data they used"
+            )
+        lines.append("")
+    lines.append(
+        "Dev results only. The library never holds a validation result; those are in each "
+        "workspace's report.md."
+    )
+    return "\n".join(lines)
+
+
+# --- command line -----------------------------------------------------------------------
+def _say(text: str) -> None:
+    """Print, also on a console that cannot show every character a researcher wrote."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(text.encode(encoding, errors="replace").decode(encoding))
+
+
+def _memory_dir(asked: Path | None, settings: Path | None) -> Path:
+    """The library to use: the one named, else the settings file's, else the default."""
+    if asked is not None:
+        return asked
+    file = find_settings(settings)
+    found = load_settings(file).get("memory_dir") if file else None
+    # Read from the module when called, not bound when it was imported.
+    return Path(found) if found else config_module.DEFAULT_MEMORY_DIR
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m agent.library",
+        description="The record of all research, shared by every workspace. Sessions file "
+        "themselves; this command adds workspaces made before the library existed, shows what "
+        "is on file, and takes a workspace out.",
+    )
+    parser.add_argument(
+        "--memory-dir",
+        type=Path,
+        help=f"The library's folder (default: dir under [memory] in the settings file, else "
+        f"{DEFAULT_MEMORY_DIR}).",
+    )
+    parser.add_argument("--settings", type=Path, help="Settings file to take the folder from.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="File one or more existing workspaces.")
+    add.add_argument("workdirs", nargs="+", type=Path, metavar="WORKDIR")
+    add.add_argument(
+        "--note",
+        help="A few words on the data these workspaces used, for workspaces made before "
+        'sessions recorded that (for example "40 of today\'s large US stocks").',
+    )
+    commands.add_parser("show", help="List what is on file. Dev results only.")
+    remove = commands.add_parser("remove", help="Take a workspace out of the library.")
+    remove.add_argument("name", help="Its folder name, or its id as `show` prints it.")
+    args = parser.parse_args(argv)
+
+    try:
+        memory_dir = _memory_dir(args.memory_dir, args.settings)
+        library = Library(memory_dir.resolve())
+        if args.command == "add":
+            for workdir in args.workdirs:
+                config = AgentConfig(goal="(library)", workdir=workdir, memory_dir=memory_dir)
+                if not config.log_path.is_file():
+                    raise LibraryError(
+                        f"{config.workdir} is not a workspace with a research log "
+                        f"(no {config.log_path.name} in {config.state_dir})"
+                    )
+                snapshot = file_workspace(config, note=args.note)
+                if snapshot is None:
+                    print(f"{config.workdir}: the research log is empty, nothing to file")
+                    continue
+                scored = sum(
+                    1
+                    for run in snapshot["runs"]
+                    if not run.get("baseline") and (run.get("dev") or {}).get("sharpe") is not None
+                )
+                left = snapshot["unplaced"]
+                print(
+                    f"{config.workdir}: filed {len(snapshot['runs'])} run(s), {scored} of them "
+                    "scored on dev"
+                    + (
+                        f"; {left} run(s) left out, their sessions did not record their data"
+                        if left
+                        else ""
+                    )
+                )
+            print(f"library: {library.path}")
+        elif args.command == "show":
+            _say(render_library(library.read()))
+            for name in library.unreadable:
+                print(f"(could not read {library.folder / name})")
+        else:
+            gone = library.remove(args.name)
+            if not gone:
+                raise LibraryError(
+                    f"the library at {library.path} holds no workspace {args.name!r}"
+                )
+            print(
+                f"removed from the library: {', '.join(gone)}. The workspace itself is untouched."
+            )
+    except (LibraryError, SettingsError, BackendError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

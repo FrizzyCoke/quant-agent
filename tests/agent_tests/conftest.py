@@ -59,6 +59,20 @@ def _no_local_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(agent.settings, "DEFAULT_ENV_FILE", tmp_path / "no-env")
 
 
+@pytest.fixture(autouse=True)
+def _library_of_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Give each test a library of its own, away from the folder the tests are run from.
+
+    A command that names no ``--memory-dir`` files its workspace in the default
+    one, which would otherwise be the repository's.
+    """
+    if MISSING:
+        return
+    import agent.config
+
+    monkeypatch.setattr(agent.config, "DEFAULT_MEMORY_DIR", tmp_path / "library")
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> AgentConfig:
     return make_config(tmp_path)

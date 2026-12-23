@@ -58,3 +58,14 @@ enabled = true
 model = "claude-opus-5-5"
 # Hard cap on the auditor's spend in US dollars, on top of the researcher's budget.
 budget_usd = 1.0
+
+[memory]
+# The library: every session is filed in this folder, whatever its workspace,
+# so that the count of tries carries over when the data or the workspace
+# changes. `python -m agent.library show` lists what is in it.
+dir = "research_memory"
+# Show the researcher what earlier research tried: ideas, code, dev results
+# and notes, never validation. false: it starts from scratch.
+recall = false
+# Give the researcher the reading list of published ideas (agent/references/).
+references = false

@@ -39,6 +39,7 @@ def make_config(tmp_path: Path, **overrides) -> AgentConfig:
     values = dict(
         goal="beat 12-1 momentum after costs",
         workdir=tmp_path / "ws",
+        memory_dir=tmp_path / "library",
         demo=True,
         tickers=TICKERS,
         start="2015-01-01",

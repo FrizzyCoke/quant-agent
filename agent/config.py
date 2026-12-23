@@ -41,6 +41,14 @@ UNIVERSE_NOTES = {
 DEFAULT_AUDIT_MODEL = "claude-opus-5-5"
 DEFAULT_AUDIT_BUDGET_USD = 1.0
 
+# The library: one record of all research, shared by every workspace started
+# from the same folder (see agent/library.py). Every session is filed there.
+DEFAULT_MEMORY_DIR = Path("research_memory")
+# Folders the harness writes in the sandbox when the researcher is shown the
+# library or the reading list. They are rewritten for every session.
+RECALL_FOLDER = "memory"
+REFERENCES_FOLDER = "references"
+
 # Tools the LLM can call. Anything else is refused by the guard hook.
 MCP_SERVER = "quant"
 RESEARCH_TOOLS = ("load_data", "train_model", "evaluate", "read_research_log", "write_research_log")
@@ -130,11 +138,20 @@ class AgentConfig:
     audit: bool = True
     audit_model: str = DEFAULT_AUDIT_MODEL
     audit_budget_usd: float = DEFAULT_AUDIT_BUDGET_USD
+    # The library (see agent/library.py). Every session is filed there, so the
+    # count of tries carries over from one workspace and dataset to the next.
+    memory_dir: Path = DEFAULT_MEMORY_DIR
+    # Show the researcher what earlier research tried. Off: it starts from
+    # scratch and sees only this workspace's own log.
+    recall: bool = False
+    # Give the researcher the reading list of published ideas (agent/references/).
+    references: bool = False
     # Extra directories the strategy subprocess must never read.
     protected_dirs: list[Path] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
+        self.memory_dir = Path(self.memory_dir).resolve()
         # "not 0 < x < inf" also turns away nan, which every comparison lets through.
         if not 0 < self.budget_usd < math.inf:
             raise ValueError("budget_usd must be positive and finite: it is the hard cap on spend")

@@ -206,6 +206,27 @@ def _iso(value: Any) -> str:
     return pd.Timestamp(value).date().isoformat()
 
 
+def read_splits(referee_splits: Any = None) -> Splits:
+    """The referee's period boundaries, as the agent uses them."""
+    try:
+        if referee_splits is None:
+            import referee.splits as referee_splits
+        dates = referee_splits.get_split_dates()
+        if dates["fit"][0] != dates["train"][0] or dates["dev"][1] != dates["train"][1]:
+            raise ValueError("fit and dev are expected to be the two parts of train")
+        return Splits(
+            train_start=_iso(dates["train"][0]),
+            fit_end=_iso(dates["fit"][1]),
+            dev_start=_iso(dates["dev"][0]),
+            train_end=_iso(dates["train"][1]),
+            validation_start=_iso(dates["validation"][0]),
+            validation_end=_iso(dates["validation"][1]),
+            test_start=_iso(referee_splits.TEST_START),
+        )
+    except (ImportError, AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
+
+
 def load_backend(demo_cache: Path | None = None) -> Backend:
     """Wire up the data layer and the referee.
 
@@ -239,21 +260,7 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
 
         os.environ[store.DATA_DIR_ENV_VAR] = str(write_demo_cache(demo_cache))
 
-    try:
-        dates = referee_splits.get_split_dates()
-        if dates["fit"][0] != dates["train"][0] or dates["dev"][1] != dates["train"][1]:
-            raise ValueError("fit and dev are expected to be the two parts of train")
-        splits = Splits(
-            train_start=_iso(dates["train"][0]),
-            fit_end=_iso(dates["fit"][1]),
-            dev_start=_iso(dates["dev"][0]),
-            train_end=_iso(dates["train"][1]),
-            validation_start=_iso(dates["validation"][0]),
-            validation_end=_iso(dates["validation"][1]),
-            test_start=_iso(referee_splits.TEST_START),
-        )
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
-        raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
+    splits = read_splits(referee_splits)
 
     groups = getattr(universe, "ASSET_GROUPS", None)
     if not callable(getattr(universe, "in_group", None)) or set(groups or ()) != set(

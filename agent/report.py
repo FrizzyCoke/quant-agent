@@ -21,6 +21,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .library import EarlierSearch, earlier_search, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .rerun import reruns_by_run
@@ -457,6 +458,62 @@ def _earlier_looks(left_out: list[RunRecord]) -> str | None:
     )
 
 
+def _earlier_research(session: Session, search: EarlierSearch | None) -> str | None:
+    """What the library adds to the counts of tries: research in other workspaces or on other data.
+
+    The tables above hold this workspace's runs on its current data. A result
+    that was chosen with earlier results in view has survived a longer search
+    than those tables show.
+    """
+    memory = session.memory
+    if memory is None or search is None:
+        return None
+    scored = memory.scored()
+    looks = sum(count for _, _, count in memory.looks)
+    if not scored and not looks:
+        return None
+    text = (
+        f"- Earlier research: the library holds {len(scored)} run(s) scored on dev over these "
+        "same years in other workspaces or on other data"
+        + (f" ({sources(memory)})" if scored else "")
+        + f", {looks} of them scored on validation too. They are not in the tables of this "
+        "report."
+    )
+    if search.reruns:
+        text += (
+            f" {', '.join(search.reruns)} here repeat(s) a configuration from that research, "
+            "which was chosen there with those results in view."
+        )
+    elif search.shown:
+        text += " The researcher was shown that research and could build on it."
+    else:
+        text += (
+            " The researcher was not shown any of it, so the search behind this session's "
+            f"results is the {search.here} tries counted above. The earlier ones count when "
+            "you choose between a result here and a result there."
+        )
+        if search.repeated:
+            text += (
+                f" ({', '.join(search.repeated)} here came out the same, code and settings, "
+                "as a configuration there; it is one idea and is counted once.)"
+            )
+    if search.earlier and search.allowance is not None:
+        text += (
+            f" Counting each configuration once, {search.total} have been scored on dev over "
+            f"these years. The best of {search.total} with no real edge lands about "
+            f"{search.allowance:.2f} Sharpe above the typical one on a window this long. Where "
+            "the earlier tries were on other data that overstates it somewhat, because luck "
+            "found on one set of stocks carries over to another only in part."
+        )
+    same = sum(count for _, same_data, count in memory.looks if same_data)
+    if same:
+        text += (
+            f" {same} of those validation scores were made on this same data, in another "
+            "workspace: add them to the validation count above."
+        )
+    return text
+
+
 def _trust_section(
     session: Session,
     order: list[RunRecord],
@@ -539,11 +596,24 @@ def _trust_section(
                 f"would still come out about {luck:.2f} above the typical one (less if the "
                 "tries are variations of one idea)."
             )
+        before = earlier_search(session, dev_days)
+        longer = (
+            " These figures count the tries in the tables of this report only; see Earlier "
+            "research below."
+            if before is not None and before.earlier and before.builds_on_it
+            else ""
+        )
         lines.append(
             f"- Dev: {len(tries)} configuration(s) were scored there, and the researcher saw "
-            f"every result. {search} Dev numbers are for steering, not for believing."
+            f"every result. {search}{longer} Dev numbers are for steering, not for believing."
         )
-    earlier = _earlier_looks(left_out or [])
+    research = _earlier_research(session, earlier_search(session, dev_days))
+    if research:
+        lines.append(research)
+    # This workspace's own runs on other data are part of that research when
+    # the library could place them. The rest are counted here as before.
+    on_file = session.memory.own_run_ids() if session.memory is not None else set()
+    earlier = _earlier_looks([r for r in left_out or [] if r.run_id not in on_file])
     if earlier:
         lines.append(earlier)
     lines += [
@@ -610,6 +680,22 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             f"${float(audit_outcome.get('spent_usd') or 0.0):.4f} of "
             f"${cfg.audit_budget_usd:.2f}"
         )
+    if session.memory is not None:
+        lines.append(
+            f"- Library: {cfg.memory_dir}. Earlier research there is counted in this report. "
+            + (
+                "It was shown to the researcher (`--recall`)."
+                if was_shown(session)
+                else "It was not shown to the researcher."
+            )
+        )
+    elif session.memory_error:
+        lines.append(
+            f"- Library: could not be read ({_cell(session.memory_error, 200)}), so the counts "
+            "of tries in this report cover this workspace only."
+        )
+    if cfg.references:
+        lines.append("- Reading list: given to the researcher (`--references`).")
     if outcome.get("stop_reason"):
         lines.append(f"- Session ended: {outcome['stop_reason']}")
     lines.append("")
