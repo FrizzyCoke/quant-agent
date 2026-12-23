@@ -232,7 +232,7 @@ def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str
     return result, duration
 
 
-# What is kept, for the human, from the phase that fits on train and scores validation.
+# What is kept, for the human, from the phase that scores validation.
 _VALIDATION_FIT_KEYS = (
     "n_train_rows",
     "n_train_days",
@@ -241,13 +241,14 @@ _VALIDATION_FIT_KEYS = (
     "pred_days",
     "validation_days",
     "pred_coverage",
+    "periods",
 )
 
 
 def _validation_phase(
     dev_job: dict[str, Any], source: str, timeout_s: int, seed: int
 ) -> dict[str, Any]:
-    """Refit on all of train and store the scores for validation. Never raises.
+    """Fit again for each validation period and store the scores. Never raises.
 
     Runs in a folder of its own inside the run directory, which is the only
     place its strategy code may write: the dev scores and the dev result next
@@ -378,6 +379,12 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
             "validation_start": session.splits.validation_start,
             "validation_end": session.splits.validation_end,
         },
+        # The periods each phase walks through. A model is fitted for every
+        # one of them, on what came before it.
+        "periods": {
+            "dev": [period._asdict() for period in session.dev_periods()],
+            "validation": [period._asdict() for period in session.validation_periods()],
+        },
         "protected_dirs": [str(p) for p in session.protected_dirs()],
         "private_dirs": [str(p) for p in _private_dirs()],
     }
@@ -385,8 +392,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
 
     if not request.baseline:
         session.budget.use_run()
-    # Phase one: fitted on fit, scored on dev. This is the run as far as the
-    # researcher is concerned.
+    # Phase one: scored on dev, period by period. This is the run as far as
+    # the researcher is concerned.
     result, duration = _run_phase(job, cfg.train_timeout_s, seed)
     ok = bool(result.get("ok")) and (out_dir / DEV_PREDICTIONS).is_file()
     # The run directory was writable for the strategy code. Put the snapshot
@@ -404,8 +411,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     }
     train_info["duration_s"] = duration
     if ok:
-        # Phase two: refitted on all of train, scored on validation, in a
-        # process and a folder of its own. Whatever happens there is kept for
+        # Phase two: the same on validation, period by period, in a process
+        # and a folder of its own. Whatever happens there is kept for
         # the shortlist and the human's report. It is not part of the outcome
         # returned below, which the researcher reads.
         train_info["validation_fit"] = _validation_phase(job, source, cfg.train_timeout_s, seed)
@@ -475,6 +482,7 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         load_predictions(session, run_id, "dev"),
         "dev",
         returns_path=fresh_returns_path(session.config, run_id, "dev"),
+        start=session.dev_start(),
     )
     session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -496,8 +504,9 @@ def _restore_dev_returns(session: Session, record: RunRecord) -> None:
             load_predictions(session, record.run_id, "dev"),
             "dev",
             returns_path=fresh_returns_path(session.config, record.run_id, "dev"),
+            start=session.dev_start(),
         )
-    except (BackendError, ValueError, KeyError, OSError):
+    except (BackendError, ValueError, KeyError, OSError, RuntimeError):
         pass  # the result on record stands; only the paired test goes without
 
 

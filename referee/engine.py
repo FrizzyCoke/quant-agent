@@ -135,13 +135,13 @@ def long_short_weights(scores: pd.DataFrame) -> pd.DataFrame:
     return centred.div(gross.where(gross > 0), axis=0).fillna(0.0)
 
 
-def rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> tuple[float, float, int]:
-    """Mean daily rank IC, its t-statistic, and the number of days it is based on.
+def daily_rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> pd.Series:
+    """The rank IC of each day that has one, indexed by date.
 
     The rank IC of a day is the Spearman correlation, across tickers, between
     that day's scores and the returns they are paired with. Days with fewer
     than ``MIN_IC_NAMES`` paired tickers, or with all-equal scores or returns,
-    have no IC and are skipped.
+    have no IC and are left out.
     """
     both = scores.notna() & returns.notna()
     a = scores.where(both).rank(axis=1)
@@ -150,8 +150,11 @@ def rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> tuple[float, float, 
     b = b.sub(b.mean(axis=1), axis=0)
     covariance = (a * b).sum(axis=1)
     scale = np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
-    daily = (covariance / scale.where(scale > 0)).where(both.sum(axis=1) >= MIN_IC_NAMES).dropna()
+    return (covariance / scale.where(scale > 0)).where(both.sum(axis=1) >= MIN_IC_NAMES).dropna()
 
+
+def _ic_summary(daily: pd.Series) -> tuple[float, float, int]:
+    """Mean of the daily rank ICs, its t-statistic, and the number of days."""
     n = len(daily)
     if n == 0:
         return math.nan, math.nan, 0
@@ -164,6 +167,15 @@ def rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> tuple[float, float, 
     else:  # the same IC every single day
         tstat = math.copysign(math.inf, mean) if mean != 0 else math.nan
     return mean, tstat, n
+
+
+def rank_ic(scores: pd.DataFrame, returns: pd.DataFrame) -> tuple[float, float, int]:
+    """Mean daily rank IC, its t-statistic, and the number of days it is based on.
+
+    See ``daily_rank_ic`` for what the rank IC of a day is and which days
+    have none.
+    """
+    return _ic_summary(daily_rank_ic(scores, returns))
 
 
 def performance(returns: pd.Series) -> dict:
@@ -199,6 +211,54 @@ def _implausible_ic(ic: float, tstat: float) -> bool:
     return abs(ic) > IC_LIMIT and abs(tstat) > SIGNIFICANCE_TSTAT
 
 
+# --- results by period ---------------------------------------------------------
+# What is reported for each period of a window, next to the result of the whole.
+PERIOD_KEYS = (
+    "start", "end", "n_days", "sharpe", "sharpe_gross", "ic", "cagr", "max_drawdown", "turnover",
+)  # fmt: skip
+
+
+def period_results(daily: pd.DataFrame, daily_ic: pd.Series, periods) -> list[dict]:
+    """The same backtest, cut into periods: one dict of ``PERIOD_KEYS`` per period.
+
+    ``daily`` is the table of daily returns of the whole window and
+    ``daily_ic`` the rank IC of each of its days; ``periods`` are inclusive
+    (start, end) pairs, ``end=None`` meaning "to the last day". A row belongs
+    to the period its prediction is dated in. Nothing is scored again: the
+    book is one book, carried from one period into the next, so a period's
+    costs are the trades made in it and none is charged for entering at its
+    start. A period with fewer than two scored days is left out.
+
+    The Sharpe ratio of the whole is not the average of the periods': a
+    strategy that earns in one period and loses in another has a mean near
+    zero over the whole and a large spread.
+    """
+    out = []
+    for start, end in periods:
+        inside = daily.index >= pd.Timestamp(start)
+        if end is not None:
+            inside &= daily.index <= pd.Timestamp(end)
+        part = daily[inside]
+        if len(part) < 2:
+            continue
+        net, gross = performance(part["net"]), performance(part["gross"])
+        ic, _, _ = _ic_summary(daily_ic[daily_ic.index.isin(part.index)])
+        out.append(
+            {
+                "start": part.index[0].date().isoformat(),
+                "end": part.index[-1].date().isoformat(),
+                "n_days": len(part),
+                "sharpe": net["sharpe"],
+                "sharpe_gross": gross["sharpe"],
+                "ic": ic,
+                "cagr": net["cagr"],
+                "max_drawdown": net["max_drawdown"],
+                "turnover": float(part["traded"].mean() * TRADING_DAYS_PER_YEAR),
+            }
+        )
+    return out
+
+
 # --- the scoring function ------------------------------------------------------
 def score_predictions(
     predictions: pd.DataFrame,
@@ -209,13 +269,21 @@ def score_predictions(
     mode: str = "long_short",
     cost_bps: float = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
+    periods=None,
 ) -> dict:
     """Score wide predictions against a wide table of close prices: the metrics only.
 
     See ``score_with_daily_returns``, which this calls, for the rules.
     """
     result, _ = score_with_daily_returns(
-        predictions, close, start, end, mode=mode, cost_bps=cost_bps, tradable=tradable
+        predictions,
+        close,
+        start,
+        end,
+        mode=mode,
+        cost_bps=cost_bps,
+        tradable=tradable,
+        periods=periods,
     )
     return result
 
@@ -229,6 +297,7 @@ def score_with_daily_returns(
     mode: str = "long_short",
     cost_bps: float = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
+    periods=None,
 ) -> tuple[dict, pd.DataFrame]:
     """Score wide predictions against a wide table of close prices.
 
@@ -250,6 +319,10 @@ def score_with_daily_returns(
     position in it is closed. ``None`` means every ticker is tradable on
     every day it has a price. A stock that stops trading while it is held is
     marked at its last price from then on.
+
+    ``periods``, a list of inclusive (start, end) pairs, adds the key
+    ``periods`` to the result: the result of each period on its own, cut out
+    of the one backtest (see ``period_results``).
 
     The portfolio is rebalanced to its target every day. A day in the window
     with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
@@ -377,7 +450,8 @@ def score_with_daily_returns(
 
     net = performance(net_return)
     gross_perf = performance(gross_return)
-    ic, ic_tstat, _ = rank_ic(scores, holding_return.loc[dates])
+    daily_ic = daily_rank_ic(scores, holding_return.loc[dates])
+    ic, ic_tstat, _ = _ic_summary(daily_ic)
 
     # Look-ahead tripwires.
     flags: list[str] = []
@@ -431,4 +505,6 @@ def score_with_daily_returns(
         "coverage": coverage,
         "cost_bps": cost_bps,
     }
+    if periods is not None:
+        result["periods"] = period_results(daily, daily_ic, periods)
     return result, daily

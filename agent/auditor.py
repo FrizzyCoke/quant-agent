@@ -150,7 +150,8 @@ companies; a short-window change of a reported figure, which is zero on most day
 measures when reports arrive.
 - A financial figure set against close or volume as a level (netinc / close, marketcap / close, \
 revenue / volume). The panel's prices are adjusted backwards for later splits and dividends, so \
-such a ratio carries what happened to the stock afterwards. Against marketcap it is sound.
+such a ratio carries what happened to the stock afterwards. Against marketcap it is sound. The \
+harness's price-level check rejects the plain cases; look for ones it would miss.
 """
 
 
@@ -187,20 +188,27 @@ ticker from the first date to the end of the window being scored. Tickers are op
 reshuffled for every strategy file.
 {changing_list}{fundamentals}\
 - The harness, not the researcher, builds the label (the return from the close of t+1 to the \
-close of t+1+horizon), fits the chosen model on the fit window using labels from inside that \
+close of t+1+horizon), fits the chosen model on a fit window using labels from inside that \
 window only, and stores one score per ticker per day.
 - The referee turns the scores of day t into a rank-weighted, dollar-neutral long-short book that \
 trades at the close of t+1, rebalances daily and pays a cost per dollar traded. "After costs" \
 figures include that; turnover drives it.
-- Dev ({splits.dev_start} to {splits.dev_end}): the model is fitted on {splits.train_start} to \
-{splits.fit_end}. The researcher saw every dev result and chose what to try next from them.
-- Validation ({splits.validation_start} to {splits.validation_end}): the model is refitted on \
-{splits.train_start} to {splits.train_end} and scored once, after the researcher had stopped. \
-The researcher never saw a validation result.
+- Both windows are walked through in periods. At the start of each period the model is fitted \
+again, on everything from {splits.train_start} up to a gap of about five weeks before the \
+period, and that model makes the scores of that period only. The scores of a window are one \
+backtest; the case file gives its result as a whole and period by period.
+- Dev ({session.dev_start()} to {splits.dev_end}), periods beginning \
+{", ".join(p.start for p in session.dev_periods())}: the researcher saw every dev result, the \
+breakdown by period included, and chose what to try next from them.
+- Validation ({splits.validation_start} to {splits.validation_end}), periods beginning \
+{", ".join(p.start for p in session.validation_periods())}: scored once, after the researcher \
+had stopped. The researcher never saw a validation result.
 
 Already checked by machine, and passed, for the run in front of you: the features were \
 recomputed on history cut at four dates and compared, the finished scores were replayed on \
-prices cut at two dates inside the scored window, and a static check rejected literal dates and \
+prices cut at two dates inside the scored window, the features were recomputed on prices \
+restated as if every ticker's shares had been split later (prices times a constant, volume \
+divided by it) and had to come out unchanged, and a static check rejected literal dates and \
 years, file and network access, and imports beyond numpy, pandas, scipy, sklearn, lightgbm and a \
 few standard modules. Do not spend your review repeating those. Look where they cannot see:
 
@@ -220,7 +228,8 @@ those read neighbouring tickers, not the past.
 that is constant or almost entirely missing, infinities, a model fitted to nothing.
 - Constants with no natural value (a 187-day lookback, a threshold of 0.0437, hand-set weights \
 to three decimals), many near-identical runs, a dev lead smaller than what luck gives that many \
-tries, an in-sample IC far above the dev IC, a result that fades from dev to validation.
+tries, an in-sample IC far above the dev IC, a result that fades from dev to validation, a dev \
+result that one period carries while the others give nothing.
 
 # Your three checks
 

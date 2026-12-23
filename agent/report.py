@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import periods as by_period
 from .audit import (
     CHECK_TITLES,
     CHECKS,
@@ -21,7 +22,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
-from .library import EarlierSearch, earlier_search, sources, was_shown
+from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .rerun import reruns_by_run
@@ -76,7 +77,7 @@ def _unscored_reason(record: RunRecord) -> str:
     """Why a run that qualified on dev has no validation result."""
     refit = record.train.get("validation_fit") or {}
     if refit.get("ok") is False:
-        return f"its refit on all of train failed ({_cell(refit.get('error'), 300)})"
+        return f"its fit for validation failed ({_cell(refit.get('error'), 300)})"
     return "it has not been scored yet (`python -m agent.run --score-shortlist` does that)"
 
 
@@ -141,7 +142,63 @@ def _rerun_section(
     return lines
 
 
+def _period_table(
+    session: Session,
+    records: list[RunRecord],
+    baseline: RunRecord | None,
+    metric: str,
+    split: str,
+) -> list[str]:
+    """Each run's result in every period of ``split``, and two figures on how evenly it is spread.
+
+    Empty when the window was scored as a single period.
+    """
+    header = next((found for r in records if len(found := by_period.breakdown(r, split)) > 1), None)
+    if header is None:
+        return []
+    starts = [str(period["start"]) for period in header]
+    name = "Dev" if split == "dev" else "Validation"
+    lines = [
+        f"{name} period by period ({metric}). The model was fitted again before each period, "
+        "on everything up to about five weeks before it:",
+        "",
+        "| Run | "
+        + " | ".join(f"{period['start']} to {period['end']}" for period in header)
+        + " | Periods ahead of the baseline | Sharpe without its best period (baseline) |",
+        "|---|" + "---|" * len(header) + "---|---|",
+    ]
+    for record in records:
+        found = {row.start: row for row in by_period.rows(record, baseline, metric, split)}
+        cells = [_num(found[start].value, 2) if start in found else "n/a" for start in starts]
+        rest = by_period.without_best(session, record, baseline, split)
+        if rest is None:
+            left = "baseline" if record.baseline else "n/a"
+        else:
+            left = _num(rest.sharpe, 2) + (
+                f" ({_num(rest.base, 2)})" if rest.base is not None else ""
+            )
+        label = f"{record.run_id} (baseline)" if record.baseline else record.run_id
+        lines.append(
+            f"| {label} | "
+            + " | ".join(cells)
+            + f" | {by_period.ahead_text(record, baseline, metric, split)} | {left} |"
+        )
+    lines += [
+        "",
+        "A period is two or three years, and a Sharpe ratio measured on two years has a "
+        "standard error of about 0.7. So one lost period does not refute a configuration, and "
+        "the numbers of a single period mean little. What the table is for is the opposite "
+        'case: a result that one period carries while the others give nothing. "Without its '
+        'best period" is the Sharpe ratio on the other periods together, leaving out the one '
+        "where the lead over the baseline was largest, with the baseline's on the same days in "
+        "brackets.",
+        "",
+    ]
+    return lines
+
+
 def _validation_section(
+    session: Session,
     order: list[RunRecord],
     baseline: RunRecord | None,
     metric: str,
@@ -179,8 +236,9 @@ def _validation_section(
     reruns = reruns or {}
     repeated = [r.run_id for r in picks if r.run_id in reruns]
     lines += [
-        "These configurations were chosen by their dev result alone, then refitted on fit and "
-        "dev together and scored on validation once. The researcher never saw these numbers.",
+        "These configurations were chosen by their dev result alone and then scored on "
+        "validation once, with the model fitted again before each validation period on "
+        "everything before it. The researcher never saw these numbers.",
         "",
     ]
     if repeated:
@@ -218,6 +276,7 @@ def _validation_section(
             f"{_versus(record, baseline, metric, 'validation')} |"
         )
     lines.append("")
+    lines += _period_table(session, rows, baseline, metric, "validation")
 
     pick = picks[0]
     # Runs that did better on dev than the pick but have no validation result.
@@ -505,6 +564,15 @@ def _earlier_research(session: Session, search: EarlierSearch | None) -> str | N
             "the earlier tries were on other data that overstates it somewhat, because luck "
             "found on one set of stocks carries over to another only in part."
         )
+    older = memory.scored_the_earlier_way()
+    if older:
+        how = earlier_way_note(older[0].dataset)
+        text += (
+            f" {len(older)} of the earlier runs were {how}. That window is part of dev as it "
+            "is scored now, so each was a look at these years and is counted. Their dev "
+            "numbers are for that one window and one fit: do not set them against a result "
+            "here, which covers every period with the model fitted again before each."
+        )
     same = sum(count for _, same_data, count in memory.looks if same_data)
     if same:
         text += (
@@ -627,11 +695,23 @@ def _trust_section(
         "chosen configuration. If it lies before the model's training cutoff, the hindsight "
         "caveat applies to it too.",
         "- Sharpe, CAGR, drawdown and turnover are after the referee's trading costs. "
-        "In-sample IC is measured on the fit window against the run's own label horizon "
-        "and is shown only to spot overfitting.",
+        "In-sample IC is measured on the last and longest fit window against the run's own "
+        "label horizon and is shown only to spot overfitting.",
         "",
     ]
     return lines
+
+
+def _dev_periods_line(session: Session) -> str:
+    """The dev periods this session scored, or why that cannot be said."""
+    try:
+        used = session.dev_periods()
+    except Exception as exc:
+        return f"not known ({exc})"
+    note = session.periods_note()
+    return "; ".join(f"{p.start} to {p.end} (model fitted up to {p.fit_end})" for p in used) + (
+        f". {note}." if note else "."
+    )
 
 
 def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
@@ -660,6 +740,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
         f"- Company financials: {financials_line(session)}",
         f"- Splits: {splits.describe()}",
+        f"- Dev periods: {_dev_periods_line(session)}",
         f"- Model: {cfg.model}",
         f"- Training runs this session: {budget.runs_used} of {cfg.max_runs}",
     ]
@@ -705,7 +786,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     lines += _rerun_section(runs, reruns, metric)
     qualified, none_qualified = contenders(session)
     lines += _validation_section(
-        order, baseline, metric, cfg.shortlist, qualified, none_qualified, reruns
+        session, order, baseline, metric, cfg.shortlist, qualified, none_qualified, reruns
     )
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
@@ -752,6 +833,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         elif baseline is not None:
             lines.append("Nothing tried so far beats the 12-1 momentum baseline on dev.")
         lines.append("")
+        lines += _period_table(session, order, baseline, metric, "dev")
 
     flagged = [r for r in runs.values() if r.evaluated and not r.valid]
     if flagged:
@@ -849,8 +931,19 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
             refit = record.train.get("validation_fit") or {}
             if refit.get("ok") is False:
                 lines.append(
-                    "- Refit on all of train (for validation) failed, so this run cannot be "
+                    "- The fit for validation failed, so this run cannot be "
                     f"shortlisted: {_cell(refit.get('error'), 400)}"
+                )
+            fits = [f for f in record.train.get("periods") or [] if isinstance(f, dict)]
+            if len(fits) > 1:
+                lines.append(
+                    "- Fitted for dev "
+                    + f"{len(fits)} times: "
+                    + "; ".join(
+                        f"up to {f.get('fit_end')} ({f.get('n_train_rows')} rows) for the period "
+                        f"from {f.get('start')}"
+                        for f in fits
+                    )
                 )
             for label, metrics in (("Dev", record.metrics), ("Validation", record.validation)):
                 if not metrics:

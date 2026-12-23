@@ -122,11 +122,12 @@ def test_a_model_is_fitted_and_scored_on_tradable_days_only(changing_cache, tmp_
     assert record.train["lookahead_check"].startswith("passed")
     assert record.train["validation_fit"]["ok"]
 
-    # The fit: every tradable row of the fit window that has a label and a feature.
+    # The fit (the last one, before the last dev period): every tradable row
+    # of its window that has a label and a feature.
     prices, listed = session.prices(), flags(session)
     dates = prices.index.get_level_values("date")
     splits = session.splits
-    in_fit = (dates >= splits.train_start) & (dates <= splits.fit_end)
+    in_fit = (dates >= splits.train_start) & (dates <= session.dev_periods()[-1].fit_end)
     fit_days = dates[in_fit].unique().sort_values()
     has_label = dates <= fit_days[-(HORIZON + 2)]
     has_feature = prices.groupby(level="ticker").cumcount() >= 5  # the 5-day reversal
@@ -137,7 +138,7 @@ def test_a_model_is_fitted_and_scored_on_tradable_days_only(changing_cache, tmp_
 
     # The scores: one for every tradable row of dev, none for any other row.
     scores = load_predictions(session, record.run_id, "dev").dropna()
-    in_dev = (dates >= splits.dev_start) & (dates <= splits.dev_end)
+    in_dev = (dates >= session.dev_start()) & (dates <= splits.dev_end)
     assert scores.index.equals(prices.index[in_dev & listed.to_numpy()])
     by_ticker = scores.reset_index().groupby("ticker")["date"].agg(["min", "max"])
     assert by_ticker.loc["S08", "max"] < OFF_FROM <= by_ticker.loc["S09", "min"]

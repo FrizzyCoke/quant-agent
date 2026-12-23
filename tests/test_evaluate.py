@@ -28,7 +28,7 @@ from referee.significance import sharpe_lead_test
 EXPECTED_KEYS = {
     "split", "mode", "start", "end", "n_days", "valid", "flags", "warnings",
     "ic", "ic_tstat", "sharpe", "cagr", "max_drawdown", "annual_vol", "turnover",
-    "sharpe_gross", "cagr_gross", "coverage", "cost_bps",
+    "sharpe_gross", "cagr_gross", "coverage", "cost_bps", "periods",
 }  # fmt: skip
 
 
@@ -77,6 +77,10 @@ def test_result_has_the_documented_keys_and_types(cache):
                 "sharpe_gross", "cagr_gross", "coverage", "cost_bps"]:  # fmt: skip
         assert type(result[key]) is float, key
     assert -1 <= result["max_drawdown"] <= 0
+    # Validation is walked through in two periods: the same backtest, in two parts.
+    first, second = result["periods"]
+    assert first["start"] == result["start"] and second["end"] == result["end"]
+    assert first["n_days"] + second["n_days"] == result["n_days"]
     json.dumps(result)  # plain Python types only
 
 

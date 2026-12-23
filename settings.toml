@@ -40,8 +40,9 @@ rank_by = "sharpe"
 # How many configurations, the best on dev, are scored on validation at the
 # end. Each one is a look at validation, so keep it small. 0 scores none.
 shortlist = 3
-# Seconds allowed for one training run.
-train_timeout_s = 300
+# Seconds allowed for each of the two phases of a training run (dev, then
+# validation). A run fits the model before every period: four times for dev.
+train_timeout_s = 900
 # Train the 12-1 momentum baseline first. Runs are judged against it.
 baseline = true
 

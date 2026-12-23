@@ -187,14 +187,19 @@ the columns and how the table is built. What matters for the agent:
 - **Price levels are not to be used.** The panel's `close` and `volume` are
   adjusted backwards for every later split and dividend, so how high a close
   stands says something about the stock's future. For a company's size the
-  researcher is told to use `marketcap`, which is built from the traded price,
-  and the auditor looks for a financial figure divided by `close`. The check
-  that cuts history at a date cannot see this, so here the words are the guard.
+  researcher is told to use `marketcap`, which is built from the traded price.
+  The check that cuts history at a date cannot see this. The price-level check
+  can (see "What stops it cheating" below): a feature that changes when a
+  ticker's prices are restated for a later split, such as `close` itself or
+  `marketcap / close`, fails the run. A financial figure divided by `close`
+  that the check does not catch (one that a dividend would move but a split
+  would not) is still the auditor's to look for.
 - **Memory and time.** The panel has 17 more columns. Measured here on a made-up
   panel of the real size (5.2 million rows), validation phase: a ridge on
   momentum features took 22 s and 1.8 GB on prices alone and 27 s and 2.8 GB
   with the financials loaded; a ridge on financial ratios 81 s and 3.6 GB; a
-  LightGBM on them 166 s and 3.6 GB. That is inside the default 300 s, but a
+  LightGBM on them 166 s and 3.6 GB. (Measured when a run fitted its model
+  once per phase; see [Run time](#run-time) for what the periods add.) A
   slower machine may need a higher `--train-timeout`.
 
 ### Options
@@ -216,7 +221,7 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--fundamentals` | off | Give strategies the company financials next to the prices. The cache must have them (`python -m data.sharadar --add-fundamentals`); with `--demo` they are simulated. `--no-fundamentals` turns it off over a settings file that has it on. See [Company financials](#company-financials). |
 | `--max-turns` | `200` | Safety cap on agent turns. |
-| `--train-timeout` | `300` | Seconds allowed per training run. |
+| `--train-timeout` | `900` | Seconds allowed for each of the two phases of a training run (dev, then validation). See [Run time](#run-time). |
 | `--no-baseline` | off | Skip the 12-1 momentum baseline. `--baseline` turns it back on over a settings file that has it off. |
 | `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
@@ -261,24 +266,102 @@ python -m agent.run
   `-- writes report.md from the research log
 ```
 
-### Fit, dev, validation
+### Dev and validation, period by period
 
 ```
-train        2010-01-01 .. 2019-11-26
-  fit        2010-01-01 .. 2016-11-26      the agent's models are fitted here
-  dev        2017-01-01 .. 2019-11-26      the agent's scores come from here
+train        2008-01-01 .. 2019-11-26
+  dev        2011-01-01 .. 2019-11-26      the agent's scores come from here
+    period 1   2011-01-01 .. 2012-12-31    model fitted on 2008-01-01 .. 2010-11-26
+    period 2   2013-01-01 .. 2014-12-31    model fitted on 2008-01-01 .. 2012-11-26
+    period 3   2015-01-01 .. 2016-12-31    model fitted on 2008-01-01 .. 2014-11-26
+    period 4   2017-01-01 .. 2019-11-26    model fitted on 2008-01-01 .. 2016-11-26
 validation   2020-01-01 .. 2023-11-26      the harness scores the shortlist here
+    period 1   2020-01-01 .. 2021-12-31    model fitted on 2008-01-01 .. 2019-11-26
+    period 2   2022-01-01 .. 2023-11-26    model fitted on 2008-01-01 .. 2021-11-26
 test         2024-01-01 .. latest          sealed
 ```
 
-Every training run fits the configuration twice, in two separate processes.
-The first is handed prices up to the end of dev, fits on the fit window and
-writes scores for dev: that is what `evaluate` shows the agent, and its errors
-are the errors the agent reads. The second is handed prices up to the end of
-validation, refits on all of train (fit and dev together) and writes scores
-for validation. Those sit on disk until the session is over. If the second
-process fails, the agent is not told, the run simply cannot be shortlisted,
-and the report gives the reason. `--train-timeout` applies to each of the two.
+This is called walk-forward testing. A strategy in use would not be fitted
+once and then left alone for years: it would be fitted again as new data came
+in. So a configuration is judged the same way. At the start of each period the
+same recipe (the same features, model and settings) is fitted again on
+everything from 2008 up to about five weeks before the period, and that model
+makes the scores of that period only. No score ever comes from a model that
+saw its own day or a later one. The five weeks are the purge gap: a label
+looks 21 trading days ahead, so the last labels of a fit window must not reach
+into the days that are scored.
+
+The scores of all periods together are one backtest. The referee reports its
+result as a whole, which is what ranks configurations, and the same backtest
+cut into its periods. The second is the point of the exercise. A dev result of
+2011 to 2019 that is one good stretch and nothing in the other three periods
+is a different thing from one that holds in most of them, and before this the
+two looked the same. The agent, the report and the auditor are shown, for
+every run: the result in each period next to the baseline's, in how many
+periods it was ahead of the baseline, and what is left of the result without
+its best period.
+
+A period is two or three years, and a Sharpe ratio measured on two years has
+a standard error of about 0.7. So a single period proves little, a run with a
+real edge loses a period now and then, and no rule here throws a run out for
+losing one. The table is for seeing what a single number hides.
+
+**Which model makes the validation scores.** The same recipe, fitted on all
+the data there was at the time: once on everything up to the end of dev for
+2020 and 2021, and again two years later, with 2020 and 2021 now in its fit
+window, for 2022 and 2023. The models fitted for the dev periods are not used
+after dev and are not averaged: they exist to judge the recipe, and each is a
+smaller version (less data) of the one fitted last. Fitting again inside
+validation is not a peek at it. Every validation score still comes from a
+model fitted on earlier days only, and what is tested is the thing dev
+selected: a recipe that is fitted again every two years.
+
+**Prices that begin late.** A period is used only if the prices hold at least
+a year (252 trading days) of its fit window. The Sharadar cache begins in 2007
+and has all four dev periods. Yahoo prices and the demo data begin in 2010, so
+there the first period is left out and dev begins in 2013; `--start` can cut
+more. `load_data` and the report say which periods a session uses. Validation
+is never shortened.
+
+**Smoothing across a change of model.** With `smooth_halflife`, a score is an
+average over the ticker's earlier scores. When a new model takes over, it also
+scores the days just before its period (six half-lives of them), so that the
+average is already running on the period's first day. Those earlier scores are
+not stored.
+
+Every training run is two separate processes. The first is handed prices up to
+the end of dev and walks through the dev periods: that is what `evaluate` shows
+the agent, and its errors are the errors the agent reads. The second is handed
+prices up to the end of validation and walks through the validation periods.
+Its scores sit on disk until the session is over. If the second process fails,
+the agent is not told, the run simply cannot be shortlisted, and the report
+gives the reason. `--train-timeout` applies to each of the two.
+
+#### Run time
+
+A run now fits the model six times instead of twice (four for dev, two for
+validation). The features are built once per process, as before, and for a
+ridge or a tree model building and checking them is the larger part of the
+time, so those runs take a little longer. A neural net spends its time
+fitting, and takes about two and a half times as long.
+
+Measured here (4 cores) on a made-up panel of the real size: 5.2 million rows
+from 2007, about 600 tradable stocks a day, 11 price and volume features, 10
+days of smoothing, default model settings. Seconds for the dev phase plus the
+validation phase:
+
+| Model | One fit per phase (before) | Fitted again each period (now) | Peak memory |
+|---|---|---|---|
+| ridge | 44 + 56 = 100 s | 54 + 63 = 117 s | 4.0 GB |
+| lightgbm | 49 + 65 = 114 s | 65 + 78 = 143 s | 4.0 GB |
+| mlp | 125 + 150 = 274 s | 244 + 443 = 687 s | 4.0 GB |
+
+`--train-timeout` is a limit for each phase, and its default went from 300 to
+900 seconds so that a neural net on a panel this size fits inside it. On a
+slower machine give it more (`--train-timeout 1800`). The validation phase is
+the longer one because its fit windows are the longest, and it runs for every
+training run although only the shortlist's scores are ever looked at; fitting
+it only for the shortlist would save about half the time and is not done yet.
 
 The reason for the detour: the agent looks at a score after every run and
 adjusts. Twenty adjustments against the same four years of validation are
@@ -431,10 +514,10 @@ not, because validation is never scored twice.
 
 | Tool | What it does |
 |---|---|
-| `load_data` | Describes the price panel: dates, the universe, number of tickers, columns, a few rows with the ticker names hidden. |
-| `train_model` | Runs a strategy file's `build_features`, fits the chosen model on the fit window, stores scores for dev, and checks both the features and the finished scores for look-ahead. Costs one run. |
-| `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
-| `read_research_log` | Everything tried so far, ranked on dev, plus failures and notes. No validation results. |
+| `load_data` | Describes the price panel: dates, the universe, number of tickers, columns, a few rows with the ticker names hidden, and the dev periods this session uses. |
+| `train_model` | Runs a strategy file's `build_features`, fits the chosen model before each dev period on the days before it, stores scores for dev, and checks the features and the finished scores for look-ahead and the features for use of a price level. Costs one run. |
+| `evaluate` | Scores a trained run with the referee (`referee.evaluate`), dev only: the whole of dev, then period by period next to the baseline, in how many periods the run was ahead, and what is left without its best period. Gives a paired test of the run against the baseline on dev, and says how large a lead luck alone would give after this many tries. |
+| `read_research_log` | Everything tried so far, ranked on dev, each with its result by period, plus failures and notes. No validation results. |
 | `write_research_log` | Adds a note, optionally a verdict on a run's hypothesis. |
 | `Read`, `Write`, `Edit`, `Glob`, `Grep` | Files inside the sandbox directory only. |
 
@@ -488,11 +571,13 @@ score dated t trades at the close of t+1.
 | Risk | Guard |
 |---|---|
 | Looking at the test period | The training process is handed a price file that ends at the end of validation. `load_data` and the adapter refuse test dates. `evaluate` has no split parameter and always scores dev. The guard hook blocks any call naming another split or a test date. The data layer and referee refuse too. |
-| Tuning to validation | The agent never sees a validation result: not from `evaluate`, not from the log tools, not in a later session. The daily validation returns the referee saves are kept in the harness's state folder, which the agent's file tools cannot reach and strategy code may neither read nor write. Validation is scored by the harness after the agent has stopped, for a shortlist chosen on dev. The refit that produces validation scores runs in a process of its own whose output, errors included, is never passed to the agent, so strategy code cannot report what it saw in validation-period prices through an error message. The process whose output the agent does see is given no prices from after dev. See "Fit, dev, validation" above. |
+| Tuning to validation | The agent never sees a validation result: not from `evaluate`, not from the log tools, not in a later session. The daily validation returns the referee saves are kept in the harness's state folder, which the agent's file tools cannot reach and strategy code may neither read nor write. Validation is scored by the harness after the agent has stopped, for a shortlist chosen on dev. The refit that produces validation scores runs in a process of its own whose output, errors included, is never passed to the agent, so strategy code cannot report what it saw in validation-period prices through an error message. The process whose output the agent does see is given no prices from after dev. See "Dev and validation, period by period" above. |
 | Using what the LLM remembers (hindsight) | Strategy code sees tickers as shuffled ids, so a table of "stocks that did well" has nothing to attach to. The shuffle depends on a secret kept outside the sandbox and on the strategy file's text, so an id learned in one run does not carry to an edited file. The static check rejects date-like text (`"2020-02-20"`, `"2020"`), any number from 1900 up or text with digits passed to a date function (`pd.Timestamp`, `to_datetime`, ...), and attributes that read the year or the absolute date (`.year`, `.strftime`, `.to_period`, `.asi8`, ...). Month, quarter and weekday stay available. |
-| Look-ahead | Two replay checks on every fit, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the window the model is fitted on, the middle of the window that is scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, model, smoothing) on prices cut at two dates inside the scored window and compares the finished scores. Both are done for the dev fit and again for the refit that is scored on validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
+| Look-ahead | Two replay checks in every training process, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the first window a model is fitted on, the middle of the days that are scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, the model of each period, smoothing) on prices cut at two dates inside the scored days and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
 | Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
-| A leaky label | The agent cannot define the label. Labels are built from prices inside the window being fitted (fit for the dev scores, train for the validation scores), so nothing from the scored window enters a fit. |
+| A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
+| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. One thing it lets through knowingly: a dividend scales earlier prices and not volume, so `close * volume` of adjusted prices understates the dollars traded a little for stocks that paid dividends later. That is small next to the spread of trading volume across stocks, and refusing it would leave no measure of liquidity. |
+| A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
 | Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. |
 | Misreporting results | Runs and scores are written to the log by the harness. The report is generated from the log. The agent's notes appear in a separate, labelled section. |
@@ -561,7 +646,9 @@ The report has four parts worth reading in order.
 **Shortlist on validation.** The few configurations chosen on dev, each with
 its one validation result, next to the baseline's. The pick is the one that
 was best on dev, not the one that turned out best on validation: choosing on
-validation would use it up.
+validation would use it up. Below the table, the same validation results in
+their two periods (2020 to 2021 and 2022 to 2023, each scored by a model
+fitted on the days before it).
 
 **Independent audit.** One verdict per shortlisted configuration (`pass`,
 `caution`, `reject`, or `not audited` with the reason), a table of the three
@@ -587,15 +674,30 @@ record which data it used, are counted on an "Earlier data" line instead.
 Two older yardsticks stay as a sense of scale, and stand in when a run has no
 daily returns stored. A Sharpe ratio measured over N trading days has a
 standard error of about sqrt(252 / N): roughly 0.5 on the four years of
-validation and 0.6 on the three of dev (Lo, 2002). And when K configurations
+validation, 0.33 on the nine of dev and 0.7 on a single period of two years
+(Lo, 2002). And when K configurations
 with no edge are compared, the best one sits above the typical one by a known
 multiple of that error (0.56 for 2, 1.16 for 5, 1.54 for 10, 1.87 for 20).
 That second figure assumes the tries are unrelated, which variations of one
 idea are not; the paired tests do not need the assumption.
 
 **All configurations, ranked on dev.** Every valid, evaluated configuration
-with the baseline marked and its paired t against the baseline on dev, then
-the detail of each run, failures and the agent's notes.
+with the baseline marked and its paired t against the baseline on dev. Then
+the same runs period by period: the result in each dev period, in how many
+periods the run was ahead of the baseline, and its Sharpe ratio without its
+best period (with the baseline's on the same days in brackets). Read that
+table for one thing: a dev result that a single period carries. A
+configuration that leads in three of four periods and keeps most of its
+Sharpe without the best one has shown more than one whose lead is all from
+2017 to 2019. Do not read a single cell as a result; two years are too short
+for that. Then the detail of each run, failures and the agent's notes.
+
+A dev result here is not the same thing as one in a report made before dev
+was walked through in periods. Then it was 2017 to 2019 only, from one model
+fitted on 2010 to 2016. Now it is 2011 to 2019 (2013 to 2019 where the prices
+begin in 2010), from models fitted again every two years. The two numbers are
+not comparable, and the harness never puts them in one ranking: see
+[Results from before the periods](#results-from-before-the-periods).
 
 The test period is still sealed. Pick one configuration and open the test set
 once. Keep in mind that the LLM has read about the test years too (see the
@@ -608,7 +710,7 @@ did not exist when the model was trained.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 740 tests in all, ten to fifteen minutes (every training run in them is two
+About 810 tests in all, fifteen to twenty minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
@@ -689,8 +791,8 @@ started, the search so far used to drop out of sight. That flatters results.
 Take the best of fourteen configurations found on one stock list and train it
 again, with `--rerun`, on another. In its new workspace it is the only run, so
 the report would call it "the one try" and say how rarely luck gives one try a
-lead that large. It is still the best of fourteen, chosen on the same three
-years of dev.
+lead that large. It is still the best of fourteen, chosen on the same years
+of dev.
 
 The library fixes the count. It is one folder (`research_memory/`, or
 `--memory-dir`) that every workspace is filed in: each session and each rerun
@@ -720,9 +822,11 @@ Two switches change what the researcher reads, each off unless asked for:
 - `--references` copies the reading list, `agent/references/ideas.md`, into
   `references/` in the sandbox: a dozen published price-and-volume ideas with
   the mechanism, how to build each from daily prices, and what the evidence
-  says. Ideas published after the dev period began are listed apart, because
-  the samples behind them overlap the periods the researcher is scored on. The
-  file is yours to edit; any `.md` file put in that folder is copied.
+  says. Ideas published after the last dev period began (2017) are listed
+  apart, because the samples behind them overlap every period the researcher
+  is scored on. For the ones published from 2011 to 2016 the file says that
+  only the dev periods after publication test them fairly. The file is yours
+  to edit; any `.md` file put in that folder is copied.
 
 Both folders belong to the harness. They are written afresh for every session
 and removed when the switch is off.
@@ -745,7 +849,48 @@ Research only counts for a session when it is comparable: the same kind of
 asset (stocks or ETFs), real prices or simulated ones but never one for the
 other, and the same period boundaries. A run made with other boundaries is
 kept but never shown or counted, since its dev period could be this session's
-validation.
+validation. There is one exception, next.
+
+#### Results from before the periods
+
+Until dev was walked through in periods, a dev result was one model, fitted
+on 2010 to 2016 and scored on 2017 to 2019. Everything in a library or a
+workspace from then was scored that way. What happens to it:
+
+- **It still counts as a try.** 2017 to 2019 is the last period of today's
+  dev, so each of those results was a look at years dev still covers, and the
+  ideas were chosen with those years in view. The "Earlier research" count in
+  the report, the auditor's case file and (with `--recall`) the researcher's
+  luck figure include them. Leaving them out would make the next result look
+  like the best of few when it is the best of many.
+- **Its number is never compared with a new one.** An old dev Sharpe of 0.9
+  and a new one of 0.4 measure different things: three years against nine,
+  one fit against four. Wherever such a result is shown (the report's Earlier
+  research line, `python -m agent.library show`, `memory/tried.md` and the
+  kickoff under `--recall`, the auditor's case file) it is marked "scored the
+  earlier way", with the window it was scored on.
+- **Inside a workspace** nothing mixes either. The period boundaries are part
+  of what identifies a dataset, so a workspace used before and after this
+  change holds two sets of runs, and only the new ones are ranked, shortlisted
+  or reused. Start new work in a new `--workdir` anyway; it reads better.
+- **Validation looks carry over unchanged.** Validation is the same four
+  years as before, so every configuration that was scored there on this data
+  still counts as a look at it, and the report adds them up as before. One
+  detail: the same price cache has a new data tag now, because the tag covers
+  the period boundaries. For results from before, "this same data" is
+  therefore judged by what the session recorded about its prices (universe,
+  number of tickers, first and last day, the rule for the stock list, with or
+  without financials). A newer download of the same list cannot be told apart
+  that way, which errs on the side of counting a look.
+- **A rerun.** `--rerun OLD_WORKDIR RUN_ID` trains an earlier configuration
+  under today's rules, periods included. That is the way to see what an old
+  result is worth when it is scored like the new ones. It scores validation
+  again, with models fitted the new way, and that is one more look at
+  validation.
+
+The rule in code (`library.how_scored`): a recorded result counts this way
+only if it had a single dev window that lies inside today's train period, and
+its validation and test periods are exactly today's.
 
 ```bash
 python -m agent.library add runs/real1 --note "40 of today's large US stocks, from Yahoo"
@@ -766,11 +911,11 @@ not take it out of the library: the tries were made either way.
 | `run.py` | CLI, agent options, the session loop. |
 | `config.py` | The settings of one session and their built-in defaults, and where things live in the workspace. |
 | `settings.py` | Reads `settings.toml`, and takes the API key from the environment or `.env`. |
-| `session.py` | One session's shared state: prices for the chosen universe, the data tag that says which runs are comparable, the log, the budget. |
+| `session.py` | One session's shared state: prices for the chosen universe, the dev periods those prices are long enough for, the data tag that says which runs are comparable, the log, the budget. |
 | `tools.py` | The five research tools (in-process MCP server). |
 | `hooks.py` | Guard policy: the `PreToolUse` and `Stop` hooks. |
 | `training.py` | Validates a request, snapshots the code, launches the runner for each phase, records the run. |
-| `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead checks, labels, fit, predict. |
+| `runner.py` | The training subprocess, run once per phase (dev, then validation): sandbox, hidden tickers, look-ahead and price-level checks, then for each period labels, fit and predict. |
 | `strategy_check.py` | Static check of strategy code: imports, file and network access, fixed dates. |
 | `shortlist.py` | Picks the best configurations on dev and scores them on validation when a session ends. |
 | `rerun.py` | Trains one earlier configuration again, unchanged, on the data now in the cache (`--rerun`). |
@@ -778,6 +923,7 @@ not take it out of the library: the tries were made either way.
 | `recall.py` | What the researcher is shown of the library and the reading list, when asked for (`--recall`, `--references`). |
 | `references/ideas.md` | The reading list of published ideas. |
 | `audit.py` | What the auditor is shown (the case file), the noise check, and the rule that forms the verdict. No LLM in it. |
+| `periods.py` | Reads the per-period breakdown of a result and sets it next to the baseline's: periods ahead, and the Sharpe ratio without the best period. Scores nothing. |
 | `paired.py` | Reads the daily returns the referee saved for each scored run and runs the paired tests against the baseline (`referee.significance`) on them. Scores nothing. |
 | `auditor.py` | The auditor's session: its prompt, its one tool, its guard and stop hooks, its budget. |
 | `noise.py` | Rules of thumb for scale: Sharpe standard error and the best-of-N luck figure. |
@@ -797,7 +943,18 @@ the result back. Three things are borrowed directly: each run carries its
 hypothesis and gets a verdict afterwards; the best configuration so far is
 tracked and shown; and new signals are compared with existing ones so
 near-duplicates are caught. What is deliberately left out for now: more than
-one researcher, walk-forward retraining, and any use of the test period.
+one researcher, and any use of the test period.
+
+Dev and validation are walked forward with an expanding window: every fit
+starts in 2008 and ends just before its period. A rolling window (say the
+last five years only) is the usual alternative and forgets old regimes
+faster; it is not offered, because it would be one more setting to tune
+against dev. The model is fitted again every two years, not every month, to
+keep a run within a few minutes; the models here are small and their fit
+changes little from one month to the next. No result is thrown out for being
+uneven across periods, because four periods of two years cannot support a
+rule: the figures are shown to the researcher, to you and to the auditor
+instead.
 
 The library is plain code, not a third agent. Counting tries is arithmetic,
 and what earlier sessions tried is already written down in their logs in the

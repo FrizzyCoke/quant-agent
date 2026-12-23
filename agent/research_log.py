@@ -234,6 +234,15 @@ def _fmt(value: float | None, digits: int = 3) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
+def _by_period(record: RunRecord, metric: str) -> str:
+    """ ", by period 0.41 / 0.10 / -0.22": a run's dev result in each period, oldest first."""
+    listed = (record.metrics or {}).get("periods")
+    if not record.valid or not isinstance(listed, list) or len(listed) < 2:
+        return ""
+    values = [part.get(metric) if isinstance(part, dict) else None for part in listed]
+    return f", {metric} by period " + " / ".join(_fmt(value, 2) for value in values)
+
+
 def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
     """Compact text view of the log for the LLM. Dev results only.
 
@@ -263,6 +272,7 @@ def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | No
             f"cagr {_fmt(record.metric('cagr'))}, maxdd {_fmt(record.metric('max_drawdown'))}, "
             f"turnover {_fmt(record.metric('turnover'), 1)}, "
             f"train_ic {_fmt(record.train.get('train_ic'), 4)}"
+            + _by_period(record, metric)
             + (f" | {record.hypothesis[:120]}" if record.hypothesis else "")
         )
     if len(order) > limit:

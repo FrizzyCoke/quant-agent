@@ -73,7 +73,7 @@ from .settings import (
     load_settings,
 )
 from .shortlist import score_shortlist
-from .tools import build_server
+from .tools import build_server, dev_periods_line
 from .training import ensure_baseline
 
 STOP_REASONS = {
@@ -311,9 +311,16 @@ def _attach_library(session: Session, console: Console) -> None:
         if cfg.recall
         else "counted, not shown to the researcher (--recall shows them)"
     )
+    older = len(memory.scored_the_earlier_way())
     console.say(
         f"[harness] library: {cfg.memory_dir}, {len(memory.scored())} earlier run(s) scored "
         f"on dev over these years: {shown}"
+        + (
+            f". {older} of them were scored the earlier way (one fit, one dev window): they "
+            "count as tries, and their dev numbers are not comparable with this session's"
+            if older
+            else ""
+        )
     )
     if memory.withheld:
         console.say(
@@ -343,6 +350,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     console.say(f"[harness] universe: {config.universe}")
     console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
+    console.say(f"[harness] dev periods: {dev_periods_line(session)}")
     console.say(f"[harness] workspace: {config.workdir}")
     stranded = runs_on_other_data_only(session)
     if stranded:
@@ -430,6 +438,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
     console.say(f"[harness] universe: {session.backend.universe_note(config.universe)}")
     console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
+    console.say(f"[harness] dev periods: {dev_periods_line(session)}")
     console.say(f"[harness] workspace: {config.workdir}")
     if not source.matches_log:
         console.say(

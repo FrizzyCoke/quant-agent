@@ -122,7 +122,7 @@ def test_evaluate_has_the_referee_save_daily_returns_only_when_asked(backend, tm
 def test_evaluate_rejects_bad_input(backend):
     with pytest.raises(TypeError):
         backend.evaluate([1, 2, 3], "dev")
-    before_dev = backend.load_prices(end="2016-06-30")["close"]
+    before_dev = backend.load_prices(end="2010-06-30")["close"]
     with pytest.raises(BackendError):
         backend.evaluate(before_dev, "dev")
     train_only = backend.load_prices(end="2019-01-01")["close"]

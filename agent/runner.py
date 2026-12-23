@@ -6,13 +6,19 @@ of scores. Nothing the strategy code returns is unpickled by the parent.
 
 One training run is two of these processes, on the same code and settings:
 
-* phase ``dev``: fitted on ``fit`` and scored on ``dev``. This is what the
-  researcher iterates on, and its result and errors are shown to it.
-* phase ``validation``: fitted on all of ``train`` and scored on
-  ``validation``. The scores are kept by the harness and only looked at if
-  the run makes the shortlist. Nothing from this process is shown to the
-  researcher, because strategy code holds validation-period prices in it and
-  could put what it sees there into an error message.
+* phase ``dev``: scored on dev. This is what the researcher iterates on, and
+  its result and errors are shown to it.
+* phase ``validation``: scored on validation. The scores are kept by the
+  harness and only looked at if the run makes the shortlist. Nothing from
+  this process is shown to the researcher, because strategy code holds
+  validation-period prices in it and could put what it sees there into an
+  error message.
+
+Either window is walked through in periods (``referee/splits.py``). At the
+start of each period the model is fitted again, on everything from the start
+of train up to a purge gap before the period, and that model makes the scores
+of that period only. The features are built once; only the fitting is
+repeated.
 
 What this process enforces:
 
@@ -35,6 +41,10 @@ What this process enforces:
   the first pass can be handed back.
 * The finished scores go through the referee's own replay check
   (``referee.lookahead``) as well, which covers the model and the smoothing.
+* Features are also re-computed on prices restated as if every ticker had
+  split its shares later on, and compared (``check_price_level``). The prices
+  are adjusted backwards, so how high a close stands is information from the
+  future that cutting the history short cannot show up.
 * Strategy code runs with restricted builtins, a limited import list, and an
   audit hook that blocks network, process creation, writes outside the run
   directory, and reads of the price cache, the repository and the home folder.
@@ -43,6 +53,7 @@ What this process enforces:
 from __future__ import annotations
 
 import builtins
+import itertools
 import json
 import os
 import site
@@ -69,13 +80,14 @@ MAX_FEATURES = 100
 MIN_TRAIN_ROWS = 200
 # A training run has two phases, each in a process of its own.
 #
-# "dev": the model is fitted on fit and scored on dev. The process is given no
-# price from after dev. Its result, errors included, goes back to the LLM.
+# "dev": scored on dev, period by period, each period by a model fitted on
+# what came before it. The process is given no price from after dev. Its
+# result, errors included, goes back to the LLM.
 #
-# "validation": the model is refitted on all of train and scored on
-# validation. Strategy code handles validation-period prices here, so nothing
-# this process says is ever passed on to the LLM: its scores are kept for the
-# shortlist, and its errors go to the human's report only.
+# "validation": the same on validation. Strategy code handles
+# validation-period prices here, so nothing this process says is ever passed
+# on to the LLM: its scores are kept for the shortlist, and its errors go to
+# the human's report only.
 PHASES = ("dev", "validation")
 DEV_PREDICTIONS = "dev_predictions.parquet"
 VALIDATION_PREDICTIONS = "validation_predictions.parquet"
@@ -91,6 +103,23 @@ EARLY_STOP_MIN_FIT_DAYS = 20
 # Early cut points catch leaks that only touch the start of the history, such
 # as back-filling a warm-up period.
 LOOKAHEAD_EARLY_CUTS = (40, 150)
+# A period needs this many days to fit its model on, and this many to score.
+MIN_FIT_WINDOW_DAYS = 60
+MIN_SCORED_DAYS = 20
+# Smoothed scores are an average over a ticker's earlier scores. When a new
+# model takes over at the start of a period it scores this many half-lives of
+# the days before the period too, so that the average is already running on
+# the period's first day, as it would be for a strategy that is in use. Those
+# earlier scores are not stored. After six half-lives what is left out weighs
+# under 2%.
+SMOOTH_WARMUP_HALFLIVES = 6
+# The price-level check: columns that a later split rescales, and the powers
+# of two each ticker's prices are multiplied by (a power of two changes no
+# digit of a floating-point number, so honest features come out the same to
+# the last bit and no tolerance has to be argued over).
+PRICE_COLUMNS = ("open", "high", "low", "close")
+VOLUME_COLUMN = "volume"
+LEVEL_FACTOR_POWERS = (-3, -2, -1, 1, 2, 3)
 
 _BLOCKED_EVENTS = frozenset(
     {
@@ -363,6 +392,81 @@ def check_no_lookahead(
             )
         checked += 1
     return checked
+
+
+def restated_for_splits(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """The panel as it would read had every ticker split its shares at some later date.
+
+    A split after the last day of the panel multiplies every earlier price of
+    the ticker by one constant and divides its volume by the same constant;
+    that is what "adjusted for splits" means. Each ticker gets a factor of its
+    own, drawn from ``LEVEL_FACTOR_POWERS`` by ``seed``. Returns, ratios of a
+    ticker's own prices and the dollars traded (close x volume) are the same
+    in both panels. Every other column is left as it is.
+    """
+    tickers = prices.index.get_level_values("ticker")
+    codes, names = pd.factorize(tickers, sort=True)
+    powers = np.random.default_rng(seed).choice(LEVEL_FACTOR_POWERS, size=len(names))
+    factor = np.exp2(powers.astype("float64"))[codes]
+    restated = prices.copy()
+    for column in PRICE_COLUMNS:
+        if column in restated.columns:
+            restated[column] = restated[column].to_numpy(dtype="float64") * factor
+    if VOLUME_COLUMN in restated.columns:
+        restated[VOLUME_COLUMN] = restated[VOLUME_COLUMN].to_numpy(dtype="float64") / factor
+    return restated
+
+
+def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, seed: int) -> None:
+    """Reject features that depend on how high a price stands or how many shares trade.
+
+    The prices are adjusted backwards: when a stock splits, or pays a
+    dividend, all of its earlier prices are scaled down so that the series
+    has no jump. The level of an adjusted close on day t therefore depends on
+    the splits and dividends that came after t, and so says how the stock
+    went on to do. (A stock that later split seven for one shows early prices
+    a seventh of what it traded at.) Volume carries later splits the same
+    way. Hiding the future does not show this up, because the price file was
+    adjusted before the harness ever saw it: the look-ahead check passes.
+
+    So the features are built again on ``restated_for_splits(prices)`` and
+    must come out the same. What passes: anything made of a ticker's returns
+    or of ratios of its own prices or volumes, and close x volume, the
+    dollars traded, which a split leaves alone. What fails: a close or a
+    volume used as a level, on its own or ranked across tickers.
+
+    What it does not catch: a dividend scales earlier prices and leaves
+    volume alone, so close x volume of adjusted prices still understates the
+    dollars traded a little for stocks that paid dividends later. That is
+    small next to the spread of trading volume across stocks, and allowing
+    it keeps a measure of liquidity available.
+    """
+    again = to_feature_frame(build(restated_for_splits(prices, seed)), prices.index)
+    if list(again.columns) != list(features.columns):
+        raise StrategyError(
+            "build_features returned different columns when the price level of the tickers "
+            "was changed; the set of features must not depend on the data"
+        )
+    moved = [
+        col
+        for col in features.columns
+        if not np.allclose(
+            again[col].to_numpy(), features[col].to_numpy(), rtol=1e-6, atol=1e-10, equal_nan=True
+        )
+    ]
+    if moved:
+        raise StrategyError(
+            "Price level used: these features change when a ticker's whole price history is "
+            "restated as if its shares had been split at a later date (every price multiplied "
+            f"by a constant, volume divided by the same constant): {moved[:10]}. The prices "
+            "here are adjusted backwards for every later split and dividend, so how high a "
+            "close stands, or how many shares trade, says what happened to the stock "
+            "afterwards. Using it is look-ahead. Build features from changes instead: returns "
+            "and ratios of a ticker's own prices or volumes (close / close.shift(n), "
+            "high / low, volume / its rolling mean). close * volume, the dollars traded, does "
+            "not depend on splits and may be used as a level. Randomness in build_features "
+            "also triggers this."
+        )
 
 
 def wide_to_long(wide: pd.DataFrame, index: pd.MultiIndex, name: str) -> pd.Series:
@@ -652,6 +756,52 @@ class Fitted:
     outcome: pd.Series  # raw forward returns over the window
 
 
+@dataclass(frozen=True)
+class Stretch:
+    """One walk-forward period: the days it scores and the end of its fit window."""
+
+    fit_end: pd.Timestamp
+    start: pd.Timestamp
+    end: pd.Timestamp
+
+
+def read_periods(job: dict[str, Any], phase: str) -> list[Stretch]:
+    """The periods of ``phase``, in order, from the job file.
+
+    A job that lists none is one period: dev fitted on fit, or validation
+    fitted on all of train.
+    """
+    splits = job["splits"]
+    listed = (job.get("periods") or {}).get(phase)
+    if not listed:
+        if phase == "dev":
+            listed = [
+                {
+                    "fit_end": splits["fit_end"],
+                    "start": splits["dev_start"],
+                    "end": splits["train_end"],
+                }
+            ]
+        else:
+            listed = [
+                {
+                    "fit_end": splits["train_end"],
+                    "start": splits["validation_start"],
+                    "end": splits["validation_end"],
+                }
+            ]
+    periods = [
+        Stretch(pd.Timestamp(p["fit_end"]), pd.Timestamp(p["start"]), pd.Timestamp(p["end"]))
+        for p in listed
+    ]
+    for earlier, later in itertools.pairwise(periods):
+        if not earlier.end < later.start:
+            raise ValueError("the periods of a phase must follow each other")
+    if any(not p.fit_end < p.start <= p.end for p in periods):
+        raise ValueError("a period's fit window must end before the period begins")
+    return periods
+
+
 def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     """Fit one configuration and store its scores for one window.
 
@@ -671,25 +821,20 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     halflife = float(job.get("smooth_halflife") or 0)
     params = with_defaults(model, validate_params(model, job.get("params")))
 
-    train_start, fit_end = pd.Timestamp(splits["train_start"]), pd.Timestamp(splits["fit_end"])
-    dev_start, train_end = pd.Timestamp(splits["dev_start"]), pd.Timestamp(splits["train_end"])
-    val_start, val_end = (
-        pd.Timestamp(splits["validation_start"]),
-        pd.Timestamp(splits["validation_end"]),
-    )
+    train_start, train_end = pd.Timestamp(splits["train_start"]), pd.Timestamp(splits["train_end"])
+    periods = read_periods(job, phase)
+    score_start, score_end = periods[0].start, periods[-1].end
 
     # From here on every ticker is an opaque id; the real names come back
     # only when the scores are written, after the strategy code has finished.
     prices, real_ticker = hide_tickers(pd.read_parquet(job["prices_path"]), ticker_seed)
     if phase == "dev":
-        # Fitted on fit, scored on dev. Everything after dev is dropped before
-        # any strategy code runs: whatever this process reports, an error
-        # message included, cannot carry anything from the validation period.
-        fit_until, score_start, score_end = fit_end, dev_start, train_end
+        # Everything after dev is dropped before any strategy code runs:
+        # whatever this process reports, an error message included, cannot
+        # carry anything from the validation period.
+        if score_end > train_end:
+            raise ValueError("a dev period ends after the end of train")
         prices = prices[prices.index.get_level_values("date") <= train_end]
-    else:
-        # Fitted on all of train (fit and dev together), scored on validation.
-        fit_until, score_start, score_end = train_end, val_start, val_end
     source = Path(job["strategy_path"]).read_text(encoding="utf-8")
 
     # Import everything heavy before the guard goes on, so the libraries' own
@@ -724,17 +869,26 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
 
     dates = prices.index.get_level_values("date")
     days = dates.unique().sort_values()
-    fit_days = days[(days >= train_start) & (days <= fit_until)]
+    for period in periods:
+        n_fit = int(((days >= train_start) & (days <= period.fit_end)).sum())
+        n_scored = int(((days >= period.start) & (days <= period.end)).sum())
+        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < MIN_SCORED_DAYS:
+            raise RuntimeError(
+                f"not enough data for the period from {period.start.date()}: {n_fit} days to "
+                f"fit on, {n_scored} {phase} days"
+            )
+    first_fit_days = days[(days >= train_start) & (days <= periods[0].fit_end)]
     scored_days = days[(days >= score_start) & (days <= score_end)]
-    if len(fit_days) < 60 or len(scored_days) < 20:
-        raise RuntimeError(
-            f"not enough data: {len(fit_days)} days to fit on, {len(scored_days)} {phase} days"
-        )
 
-    cuts = lookahead_cut_dates(days, fit_days, scored_days)
+    cuts = lookahead_cut_dates(days, first_fit_days, scored_days)
     n_cuts = check_no_lookahead(build, prices, features, cuts)
-    # The look-ahead check compares everything the strategy computed. From
-    # here on only the rows of tradable days are used.
+    if phase == "dev":
+        # A property of the code, not of the dates it is run on, so it is
+        # tested once, where the researcher can be told. The validation phase
+        # runs the same code.
+        check_price_level(build, prices, features, ticker_seed + 1)
+    # The checks compare everything the strategy computed. From here on only
+    # the rows of tradable days are used.
     listed = on_the_list(prices)
     features = only_on_the_list(features, prices)
 
@@ -760,7 +914,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         # Custom models get plain arrays: no dates or tickers to look things up by.
         return x.to_numpy() if custom else x
 
-    def fit_model() -> Fitted:
+    def fit_model(fit_until: pd.Timestamp) -> Fitted:
         """Fit on train_start..fit_until, with labels from that window only.
 
         The last days of the window have no label (their forward return would
@@ -781,8 +935,8 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         if model != "signal":
             if len(x_used) < MIN_TRAIN_ROWS:
                 raise StrategyError(
-                    f"only {len(x_used)} usable training rows (need {MIN_TRAIN_ROWS}); "
-                    "the features are mostly missing in the training window"
+                    f"only {len(x_used)} usable training rows up to {fit_until.date()} (need "
+                    f"{MIN_TRAIN_ROWS}); the features are mostly missing in that window"
                 )
             estimator = new_estimator()
             estimator.fit(model_input(x_used), y.to_numpy())
@@ -803,19 +957,62 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         scores = scores.replace([np.inf, -np.inf], np.nan)
         return smooth_scores(scores, halflife).rename("score")
 
-    def scored_rows(frame: pd.DataFrame) -> pd.DataFrame:
-        frame_dates = frame.index.get_level_values("date")
-        return frame[(frame_dates >= score_start) & (frame_dates <= score_end)]
+    # Where each period's model starts scoring, so that the smoothing is
+    # already running on the period's first day. Fixed here, from the full
+    # calendar, so that a replay on shortened history uses the same days.
+    warmup_days = int(np.ceil(SMOOTH_WARMUP_HALFLIVES * halflife)) if halflife > 0 else 0
+    warm_from = [days[max(0, int(days.searchsorted(p.start)) - warmup_days)] for p in periods]
 
-    fitted = fit_model()
-    scores = scores_from(fitted.estimator, scored_rows(features))
+    def period_scores(
+        estimator: Any, period: Stretch, warm: pd.Timestamp, frame: pd.DataFrame
+    ) -> pd.Series:
+        """The scores of one period from its model. ``frame`` holds feature rows."""
+        frame_dates = frame.index.get_level_values("date")
+        if not ((frame_dates >= period.start) & (frame_dates <= period.end)).any():
+            return pd.Series(dtype="float64", name="score", index=frame.index[:0])
+        rows = frame[(frame_dates >= min(warm, period.start)) & (frame_dates <= period.end)]
+        scores = scores_from(estimator, rows)
+        return scores[scores.index.get_level_values("date") >= period.start]
+
+    # One model per period, each fitted only on what came before its period.
+    estimators: list[Any] = []
+    fits: list[dict[str, Any]] = []
+    fitted: Fitted | None = None
+    for period in periods:
+        fit_started = time.monotonic()
+        fitted = fit_model(period.fit_end)
+        estimators.append(fitted.estimator)
+        fits.append(
+            {
+                "start": period.start.date().isoformat(),
+                "end": period.end.date().isoformat(),
+                "fit_end": period.fit_end.date().isoformat(),
+                "n_train_rows": len(fitted.x_used),
+                "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
+                "fit_seconds": round(time.monotonic() - fit_started, 2),
+            }
+        )
+    assert fitted is not None  # the fit of the last period, described below
+
+    def all_scores(frame: pd.DataFrame) -> pd.Series:
+        parts = [
+            period_scores(estimator, period, warm, frame)
+            for estimator, period, warm in zip(estimators, periods, warm_from, strict=True)
+        ]
+        return pd.concat(parts).rename("score")
+
+    scores = all_scores(features)
     if scores.notna().sum() == 0:
         raise StrategyError(f"the strategy produced no predictions in the {phase} window")
+    scored_dates = scores.index.get_level_values("date")
+    for period, summary in zip(periods, fits, strict=True):
+        inside = (scored_dates >= period.start) & (scored_dates <= period.end)
+        summary["pred_days"] = int(scored_dates[inside & scores.notna().to_numpy()].nunique())
 
     def make_predictions(history: pd.DataFrame) -> pd.Series:
         """Features and scores from a price history: the unit the referee replays."""
         rebuilt = to_feature_frame(build(history.copy()), history.index)
-        return scores_from(fitted.estimator, scored_rows(only_on_the_list(rebuilt, history)))
+        return all_scores(only_on_the_list(rebuilt, history))
 
     # Second, independent check, on the finished predictions: the referee
     # replays the whole pipeline on prices cut inside the scored window.
@@ -835,6 +1032,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
             "a predict method must score each day using only that day's rows."
         )
 
+    # In-sample figures describe the last fit, which has the longest window.
     if model == "signal":
         fit_scores = signal_scores(fitted.x_all, params)
         importance = {k: float(v) for k, v in (params.get("weights") or {}).items()}
@@ -872,7 +1070,11 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         "pred_coverage": round(float(scored.mean()), 4),
         "fit_seconds": round(time.monotonic() - started, 2),
         "params_used": params,
+        # One entry per period: the window its model was fitted on.
+        "periods": fits,
     }
+    if phase == "dev":
+        result["level_check"] = "passed"
     if isinstance(fitted.estimator, HoldoutMLP):
         result["early_stopping"] = fitted.estimator.summary
     stored = scores.rename("score").reset_index()

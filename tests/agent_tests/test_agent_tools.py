@@ -80,6 +80,7 @@ def test_full_research_round(tools, session):
     body = text(trained)
     assert "is_error" not in trained, body
     assert "Trained r002" in body and 'run_id="r002"' in body and "Look-ahead check: passed" in body
+    assert "Price-level check: passed" in body
     assert "1/5 training runs used" in body
     assert "features at 4 cut dates, finished scores at 2" in body
     assert "validation_fit" not in body
@@ -89,7 +90,9 @@ def test_full_research_round(tools, session):
     scored = call(tools.evaluate({"run_id": "r002"}))
     body = text(scored)
     assert "is_error" not in scored, body
-    assert f"r002 on dev ({session.splits.dev_start} to {session.splits.dev_end})" in body
+    # These prices begin in 2015, so the last dev period is the only one a model can be fitted for.
+    assert session.dev_start() == "2017-01-01"
+    assert f"r002 on dev ({session.dev_start()} to {session.splits.dev_end})" in body
     assert "sharpe" in body and "turnover" in body
     assert f"Baseline {baseline.run_id}" in body and "Best so far" in body
     assert "rank correlation of these scores with the baseline" in body

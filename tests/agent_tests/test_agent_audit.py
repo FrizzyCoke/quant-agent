@@ -405,8 +405,9 @@ def test_the_case_file_has_the_code_and_the_results_but_not_the_reasoning(worksp
         and 'defaults included: {"weights": {"m24": 1.0}, "zscore": true}' in text
         and 'Features (5): ["m3", "m9", "m12", "m18", "m24"]' in text
     )
-    assert "look-ahead replay, dev fit: passed" in text
-    assert "look-ahead replay, refit for validation: passed" in text
+    assert "look-ahead replay, dev fits: passed" in text
+    assert "later split of every ticker): passed" in text
+    assert "look-ahead replay, fits for validation: passed" in text
 
     # The referee's results, dev and validation, for the run and the baseline.
     baseline = session.log.runs()["r001"]

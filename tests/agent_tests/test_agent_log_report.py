@@ -232,10 +232,10 @@ def test_report_says_when_the_dev_leader_has_no_validation_result(tmp_path):
     assert (
         "- r003: it has not been scored yet (`python -m agent.run --score-shortlist`" in shortlist
     )
-    assert "- r004: its refit on all of train failed (ValueError: boom \\| bang)." in shortlist
+    assert "- r004: its fit for validation failed (ValueError: boom \\| bang)." in shortlist
     assert "r005" not in shortlist
     details = build_report(session).split("### r004")[1].split("###")[0]
-    assert "Refit on all of train (for validation) failed" in details
+    assert "The fit for validation failed" in details
 
 
 def test_report_explains_why_nothing_reached_validation(tmp_path):
@@ -253,7 +253,7 @@ def test_report_explains_why_nothing_reached_validation(tmp_path):
     text = section(build_report(waiting), "Shortlist on validation")
     assert "No configuration has been scored on validation yet." in text
     assert "- r002: it has not been scored yet" in text
-    assert "- r003: its refit on all of train failed (timed out)." in text
+    assert "- r003: its fit for validation failed (timed out)." in text
 
     # Nothing with a dev result at all.
     empty = make_session(tmp_path / "empty")

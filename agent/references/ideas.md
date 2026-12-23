@@ -23,9 +23,14 @@ how any of them did in the periods you are scored on.
   signal cannot scale its own exposure up or down. A market state can only
   change which signal is trusted, through interactions or a blend.
 
-## Part 1: published before the dev period began
+## Part 1: published before the last dev period began (before 2017)
 
-A researcher could have known these, and the reason behind each, before dev.
+A researcher could have known these, and the reason behind each, before the
+last dev period. Dev now reaches back to 2011, so the papers dated 2011 to
+2016 were written on samples that reach into your earliest dev periods. For
+those, the dev periods after the year of publication are the fair test: look
+at the per-period results, and give little weight to an idea that only holds
+in the periods before it was published.
 
 | Idea | Mechanism, and how to build it | Published | What to watch |
 |---|---|---|---|
@@ -42,10 +47,10 @@ A researcher could have known these, and the reason behind each, before dev.
 | Long-term reversal | Losers of the past three to five years outperform. | De Bondt and Thaler 1985 | Weak among large stocks, and partly the mirror image of value, which needs data that is not here. |
 | Volatility from the daily range | Estimates that use the high, low, open and close of each day are far less noisy than those from closing prices alone. | Parkinson 1980; Garman and Klass 1980; Yang and Zhang 2000 | A better risk feature for scaling or conditioning other signals, not a signal by itself. |
 
-## Part 2: published after the dev period began
+## Part 2: published after the last dev period began (2017 or later)
 
-The samples behind these overlap the periods you are scored on, so they carry
-hindsight. A dev result that agrees with one of them is weaker evidence than
+The samples behind these overlap all the periods you are scored on, so they
+carry hindsight. A dev result that agrees with one of them is weaker evidence than
 it looks. They are listed so that the mechanism can be judged on its merits.
 
 | Idea | Mechanism, and how to build it | Published | What to watch |
