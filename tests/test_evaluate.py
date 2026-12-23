@@ -28,7 +28,7 @@ from referee.significance import sharpe_lead_test
 EXPECTED_KEYS = {
     "split", "mode", "start", "end", "n_days", "valid", "flags", "warnings",
     "ic", "ic_tstat", "sharpe", "cagr", "max_drawdown", "annual_vol", "turnover",
-    "sharpe_gross", "cagr_gross", "coverage", "cost_bps", "periods",
+    "sharpe_gross", "cagr_gross", "coverage", "cost_bps", "cost_model", "periods",
 }  # fmt: skip
 
 
@@ -71,6 +71,7 @@ def test_result_has_the_documented_keys_and_types(cache):
     result = evaluate(momentum_12_1(load_prices()))
     assert set(result) == EXPECTED_KEYS
     assert result["mode"] == "long_short" and result["cost_bps"] == 10.0
+    assert result["cost_model"] == "flat"  # this cache does not tell the stocks apart
     assert isinstance(result["valid"], bool)
     assert isinstance(result["n_days"], int)
     for key in ["ic", "ic_tstat", "sharpe", "cagr", "max_drawdown", "annual_vol", "turnover",

@@ -32,6 +32,7 @@ from data import store
 from data.loader import load_prices, tradable
 from data.seal import SealedTestError, require_unsealed
 from data.universe import is_etf
+from referee.costs import cost_table
 from referee.engine import (
     DAILY_COLUMNS,
     DEFAULT_COST_BPS,
@@ -87,7 +88,11 @@ def evaluate(
         builds a dollar-neutral rank-weighted portfolio from them.
         "weights": values are portfolio weights, used as given.
     cost_bps : float, optional
-        Transaction cost per dollar traded, in basis points. Default 10.
+        Transaction cost per dollar traded, in basis points. Default: a cost
+        for each stock and day when the price cache says how much each stock
+        is traded (a ``dollar_volume`` column; the rule is in
+        referee/costs.py), else 10 for every trade. A number given here is
+        charged on every trade.
     returns_path : path, optional
         Where to save the daily returns behind the metrics (a parquet file,
         read back with ``read_daily_returns``). They are what a paired test
@@ -115,7 +120,10 @@ def evaluate(
     - ``turnover``: dollars traded per year per dollar of capital.
     - ``sharpe_gross``, ``cagr_gross``: before costs.
     - ``coverage``: share of trading days in the window that had predictions.
-    - ``split``, ``mode``, ``cost_bps``, ``start``, ``end``, ``n_days``.
+    - ``split``, ``mode``, ``start``, ``end``, ``n_days``.
+    - ``cost_bps``, ``cost_model``: the rate charged per dollar traded, and
+      whether it was one rate (``"flat"``) or a rate per stock
+      (``"per_stock"``, where ``cost_bps`` is the average rate paid).
     - ``periods`` (list of dict): the same backtest period by period, each
       with ``start``, ``end``, ``n_days``, ``sharpe``, ``sharpe_gross``,
       ``ic``, ``cagr``, ``max_drawdown`` and ``turnover``. A result that holds
@@ -195,7 +203,6 @@ def _score(
         raise ValueError(f"split must be one of {WINDOWS}, got {split!r}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    cost_bps = DEFAULT_COST_BPS if cost_bps is None else cost_bps
 
     if split == "test":
         require_unsealed("evaluate on the test period")  # refuse before doing anything else
@@ -205,6 +212,10 @@ def _score(
         # depend on test-period prices.
         prices = load_prices()
     close = prices["close"].unstack("ticker")
+    if cost_bps is None:
+        # A cost per stock where the cache can tell the stocks apart.
+        per_stock = cost_table(prices)
+        cost_bps = DEFAULT_COST_BPS if per_stock is None else per_stock
 
     wide = to_wide(predictions)
     start, end, parts = _window(split, start)
