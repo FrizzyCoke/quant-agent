@@ -46,7 +46,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from data.seal import TEST_START, require_unsealed
+from data.seal import PREDICTION_INPUTS, TEST_START, require_unsealed
 
 DATA_DIR_ENV_VAR = "QUANT_DATA_DIR"
 
@@ -418,3 +418,38 @@ def read_open_announcements() -> pd.DataFrame:
 def read_sealed_announcements(purpose: str = "read test-period announcements") -> pd.DataFrame:
     """Read the sealed test-period announcement scores, under the prices' gate and log."""
     return _read_sealed(data_dir() / TEST_ANNOUNCEMENTS_FILE, purpose, _read_announcements)
+
+
+# --- the sealed files as inputs for predictions ---------------------------------
+def read_sealed_inputs(table: str = "prices") -> pd.DataFrame:
+    """Read a sealed test-period file to make predictions from, with the seal in place.
+
+    ``table`` is ``"prices"``, ``"fundamentals"``, ``"events"`` or
+    ``"announcements"``. This is the second door described in data/seal.py.
+    A model that is followed day by day needs the latest rows as inputs: to
+    build today's features, and to be fitted again when its turn comes. It
+    does not need to be scored on them, and whoever calls this must not use
+    what it returns as an outcome to measure a prediction against. That is
+    what ``read_sealed_prices`` and the unseal variable are for.
+
+    Nothing is asked of the environment, and every read is appended to the
+    access log with ``seal.PREDICTION_INPUTS`` and the table as its purpose,
+    so the log shows each day on which the sealed files were opened this way.
+    """
+    readers = {
+        "prices": (TEST_PRICES_FILE, _read),
+        "fundamentals": (TEST_FUNDAMENTALS_FILE, _read_fundamentals),
+        "events": (TEST_EVENTS_FILE, _read_events),
+        "announcements": (TEST_ANNOUNCEMENTS_FILE, _read_announcements),
+    }
+    if table not in readers:
+        raise ValueError(f"table must be one of {tuple(readers)}, got {table!r}")
+    name, read = readers[table]
+    frame = read(data_dir() / name)
+    entry = {
+        "time_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+        "purpose": f"{PREDICTION_INPUTS} ({table})",
+    }
+    with (data_dir() / TEST_ACCESS_LOG).open("a") as handle:
+        handle.write(json.dumps(entry) + "\n")
+    return frame

@@ -95,7 +95,20 @@ MIN_TRAIN_ROWS = 200
 PHASES = ("dev", "validation")
 DEV_PREDICTIONS = "dev_predictions.parquet"
 VALIDATION_PREDICTIONS = "validation_predictions.parquet"
-PREDICTION_FILES = {"dev": DEV_PREDICTIONS, "validation": VALIDATION_PREDICTIONS}
+# A third kind of job, which is no part of a training run and of no research
+# session: "live" makes the scores of the latest days of a price panel, for a
+# configuration that is followed day by day (agent/predict.py). The same
+# features, labels, fit and smoothing as the two phases above, one period,
+# no outcome anywhere: there is nothing after the last day to check a score
+# against, so the replay checks, which the code passed when it was trained,
+# are not repeated, and no figure of how the fit did is worked out.
+LIVE_PHASE = "live"
+LIVE_PREDICTIONS = "live_predictions.parquet"
+PREDICTION_FILES = {
+    "dev": DEV_PREDICTIONS,
+    "validation": VALIDATION_PREDICTIONS,
+    LIVE_PHASE: LIVE_PREDICTIONS,
+}
 # Early stopping of the built-in neural net (see ``HoldoutMLP``): the share of
 # the days, the last ones, that are held out to watch; how many epochs without
 # improvement end the training; the improvement that counts, in R squared; and
@@ -880,6 +893,8 @@ def read_periods(job: dict[str, Any], phase: str) -> list[Stretch]:
     """
     splits = job["splits"]
     listed = (job.get("periods") or {}).get(phase)
+    if phase == LIVE_PHASE and (not listed or len(listed) != 1):
+        raise ValueError("a live job names its one period: the days to score and the fit's end")
     if not listed:
         if phase == "dev":
             listed = [
@@ -918,8 +933,9 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     out_dir = Path(job["out_dir"])
     splits = job["splits"]
     phase = job.get("phase", "dev")
-    if phase not in PHASES:
-        raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
+    if phase not in (*PHASES, LIVE_PHASE):
+        raise ValueError(f"phase must be one of {(*PHASES, LIVE_PHASE)}, got {phase!r}")
+    live = phase == LIVE_PHASE
     model = job["model"]
     horizon = int(job["horizon"])
     target = job["target"]
@@ -942,6 +958,10 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         if score_end > train_end:
             raise ValueError("a dev period ends after the end of train")
         prices = prices[prices.index.get_level_values("date") <= train_end]
+    if live:
+        # The scores are for the last days of the panel. Anything after them
+        # could only be a mistake of the caller's, and is not looked at.
+        prices = prices[prices.index.get_level_values("date") <= score_end]
     source = Path(job["strategy_path"]).read_text(encoding="utf-8")
 
     # Import everything heavy before the guard goes on, so the libraries' own
@@ -981,7 +1001,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     for period in periods:
         n_fit = int(((days >= train_start) & (days <= period.fit_end)).sum())
         n_scored = int(((days >= period.start) & (days <= period.end)).sum())
-        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < MIN_SCORED_DAYS:
+        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < (1 if live else MIN_SCORED_DAYS):
             raise RuntimeError(
                 f"not enough data for the period from {period.start.date()}: {n_fit} days to "
                 f"fit on, {n_scored} {phase} days"
@@ -989,8 +1009,10 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     first_fit_days = days[(days >= train_start) & (days <= periods[0].fit_end)]
     scored_days = days[(days >= score_start) & (days <= score_end)]
 
-    cuts = lookahead_cut_dates(days, first_fit_days, scored_days)
-    n_cuts = check_no_lookahead(build, prices, features, cuts)
+    n_cuts = 0
+    if not live:
+        cuts = lookahead_cut_dates(days, first_fit_days, scored_days)
+        n_cuts = check_no_lookahead(build, prices, features, cuts)
     if phase == "dev":
         # A property of the code, not of the dates it is run on, so it is
         # tested once, where the researcher can be told. The validation phase
@@ -1159,6 +1181,33 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     for period, summary in zip(periods, fits, strict=True):
         inside = (scored_dates >= period.start) & (scored_dates <= period.end)
         summary["pred_days"] = int(scored_dates[inside & scores.notna().to_numpy()].nunique())
+
+    if live:
+        # Nothing here is compared with what happened next, and nothing is
+        # said about how the fit did: only what was made, and from what.
+        on_list = scores.notna().to_numpy()
+        if listed is not None:
+            on_list = on_list[listed[(dates >= score_start) & (dates <= score_end)]]
+        result = {
+            "phase": phase,
+            "features": names,
+            "n_features": len(names),
+            "n_train_rows": len(fitted.x_used),
+            "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
+            "n_pred_rows": int(scores.notna().sum()),
+            "pred_days": int(scores.dropna().index.get_level_values("date").nunique()),
+            f"{phase}_days": len(scored_days),
+            "pred_coverage": round(float(on_list.mean()), 4) if on_list.size else 0.0,
+            "fit_seconds": round(time.monotonic() - started, 2),
+            "params_used": params,
+            "periods": fits,
+        }
+        stored = scores.rename("score").reset_index()
+        stored["ticker"] = stored["ticker"].map(real_ticker)
+        stored = stored.sort_values(["date", "ticker"], ignore_index=True)
+        stored.to_parquet(out_dir / PREDICTION_FILES[phase], index=False)
+        result["ok"] = True
+        return result
 
     def make_predictions(history: pd.DataFrame) -> pd.Series:
         """Features and scores from a price history: the unit the referee replays."""

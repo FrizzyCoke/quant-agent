@@ -121,6 +121,37 @@ def load_announcements(
     )
 
 
+# The tables ``load_recent`` can read, with the function that reads the open part of each.
+_OPEN_READERS = {
+    "prices": store.read_open_prices,
+    "fundamentals": store.read_open_fundamentals,
+    "events": store.read_open_events,
+    "announcements": store.read_open_announcements,
+}
+RECENT_TABLES = tuple(_OPEN_READERS)
+
+
+def load_recent(table: str = "prices", tickers=None, start=None) -> pd.DataFrame:
+    """A cached table up to its latest day, test period included, as inputs for predictions.
+
+    ``table`` is one of ``RECENT_TABLES``; the result has the shape the
+    table's own loader returns (``load_prices`` and so on), and runs from
+    ``start`` to the last day in the cache.
+
+    This is not a way to score anything. It exists for one use: a model that
+    is followed day by day (``agent/predict.py``) must see the latest prices
+    to say what it would hold next, and they lie in the sealed test period.
+    The rows of that period are read through ``store.read_sealed_inputs``,
+    which leaves the seal in place and writes every read to the access log.
+    Research code uses ``load_prices``, which never returns them.
+    """
+    if table not in _OPEN_READERS:
+        raise ValueError(f"table must be one of {RECENT_TABLES}, got {table!r}")
+    return _select(
+        _OPEN_READERS[table], lambda: store.read_sealed_inputs(table), tickers, start, None, True
+    )
+
+
 def with_fundamentals(prices: pd.DataFrame, fundamentals: pd.DataFrame) -> pd.DataFrame:
     """The prices with the financials as further columns, row for row.
 

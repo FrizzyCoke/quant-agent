@@ -9,6 +9,17 @@ of the one function that opens the sealed file (``store.read_sealed_prices``).
 This is a speed bump and an audit trail, not a lock: anything that can set
 environment variables, read the parquet file directly, or download prices
 itself can get around it.
+
+A second, narrower door
+-----------------------
+A model that is followed day by day (``agent/predict.py``) has to see the
+latest prices to say what it would hold tomorrow, and the latest prices lie
+in the test period. For that one use the sealed files can be read without
+unsealing, through ``store.read_sealed_inputs``: as inputs to a prediction,
+never as outcomes to score one against. Every such read is written to the
+same access log, with ``PREDICTION_INPUTS`` as its purpose. Scoring anything
+on the test period still goes through ``require_unsealed``: the referee has
+no other way in.
 """
 
 from __future__ import annotations
@@ -21,6 +32,10 @@ TEST_START = pd.Timestamp("2024-01-01")
 
 UNSEAL_ENV_VAR = "QUANT_UNSEAL_TEST"
 _UNSEAL_VALUE = "1"
+
+# What the access log says when a sealed file was read to make a prediction
+# from, with the test period still sealed (see ``store.read_sealed_inputs``).
+PREDICTION_INPUTS = "inputs for daily predictions; nothing is scored"
 
 
 class SealedTestError(PermissionError):

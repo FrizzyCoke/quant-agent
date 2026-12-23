@@ -254,4 +254,6 @@ class Session:
             *self.config.protected_dirs,
             self.config.state_dir,
             self.config.memory_dir,
+            # The daily predictions, with real ticker names and today's dates.
+            self.config.predictions_dir,
         ]
