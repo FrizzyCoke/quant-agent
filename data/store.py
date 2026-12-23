@@ -28,6 +28,11 @@ The same goes for company events and insider trades (see data/events.py):
 
     events.parquet        rows dated before TEST_START
     events_test.parquet   rows dated from TEST_START onward (sealed)
+
+and for the scores of company announcements (see data/announcements.py):
+
+    announcements.parquet        rows dated before TEST_START
+    announcements_test.parquet   rows dated from TEST_START onward (sealed)
 """
 
 from __future__ import annotations
@@ -53,6 +58,10 @@ TEST_FUNDAMENTALS_FILE = "fundamentals_test.parquet"
 # Company events and insider trades, likewise (data/events.py).
 EVENTS_FILE = "events.parquet"
 TEST_EVENTS_FILE = "events_test.parquet"
+# Scores of company announcements, likewise (data/announcements.py, built by
+# `python -m data.edgar --build`).
+ANNOUNCEMENTS_FILE = "announcements.parquet"
+TEST_ANNOUNCEMENTS_FILE = "announcements_test.parquet"
 
 COLUMNS = ["open", "high", "low", "close", "volume"]
 # Present only in a cache with a changing stock list: whether the ticker is in
@@ -71,6 +80,8 @@ CACHE_FILES = (
     TEST_FUNDAMENTALS_FILE,
     EVENTS_FILE,
     TEST_EVENTS_FILE,
+    ANNOUNCEMENTS_FILE,
+    TEST_ANNOUNCEMENTS_FILE,
 )
 
 
@@ -314,3 +325,51 @@ def read_open_events() -> pd.DataFrame:
 def read_sealed_events(purpose: str = "read test-period company events") -> pd.DataFrame:
     """Read the sealed test-period company events, under the same gate and log as the prices."""
     return _read_sealed(data_dir() / TEST_EVENTS_FILE, purpose, _read_events)
+
+
+# --- scores of company announcements ------------------------------------------
+_ANNOUNCEMENTS_FILES = (ANNOUNCEMENTS_FILE, TEST_ANNOUNCEMENTS_FILE)
+
+
+def save_announcements(announcements: pd.DataFrame, directory: Path | None = None) -> None:
+    """Write the announcement scores next to the prices, split at ``TEST_START`` like them.
+
+    ``announcements`` is indexed by (date, ticker) like the prices it was
+    built for, and every column is a number.
+    """
+    _save_beside_prices(announcements, directory, _ANNOUNCEMENTS_FILES, "announcement scores")
+
+
+def has_announcements(directory: Path | None = None) -> bool:
+    """Whether the cache holds scores of company announcements."""
+    directory = data_dir() if directory is None else Path(directory)
+    return (directory / ANNOUNCEMENTS_FILE).is_file()
+
+
+def remove_announcements(directory: Path | None = None) -> bool:
+    """Delete the announcement scores of a cache, and say whether there were any.
+
+    Only the daily table goes. The texts and their scores stay in the archive
+    (data/raw/edgar), and `python -m data.edgar --build` makes the table again
+    for the prices that are in the cache then.
+    """
+    return _remove(directory, _ANNOUNCEMENTS_FILES)
+
+
+def _read_announcements(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No announcement scores at {path}. They are made in three steps: `python -m "
+            "data.edgar`, `python -m agent.text_scoring`, `python -m data.edgar --build`."
+        )
+    return pd.read_parquet(path)
+
+
+def read_open_announcements() -> pd.DataFrame:
+    """Read the announcement scores of train and validation. Never touches the sealed file."""
+    return _read_announcements(data_dir() / ANNOUNCEMENTS_FILE)
+
+
+def read_sealed_announcements(purpose: str = "read test-period announcements") -> pd.DataFrame:
+    """Read the sealed test-period announcement scores, under the prices' gate and log."""
+    return _read_sealed(data_dir() / TEST_ANNOUNCEMENTS_FILE, purpose, _read_announcements)

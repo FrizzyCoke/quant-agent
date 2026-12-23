@@ -1,0 +1,544 @@
+"""The rules for announcement scores: preparing a text, reading an answer, the daily table.
+
+No network and no model: the texts and the scores are made up.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from data import announcements as A
+
+ZERO = dict.fromkeys(A.FIELDS, 0)
+
+
+# --- kinds ---------------------------------------------------------------------------------
+def test_an_8k_with_item_2_02_is_a_results_announcement():
+    assert A.kind_of("2.02,9.01") == A.EARNINGS
+    assert A.kind_of("9.01, 2.02") == A.EARNINGS
+    assert A.kind_of("5.02,9.01") == A.OTHER
+    assert A.kind_of("12.02") == A.OTHER  # not "2.02" inside another number
+    assert A.kind_of("") == A.OTHER
+    assert A.kind_of(None) == A.OTHER
+
+
+# --- the answer ----------------------------------------------------------------------------
+def answer(**changes) -> str:
+    return json.dumps({"usable": True, **ZERO, **changes})
+
+
+def test_a_well_formed_answer_is_read():
+    found = A.parse_scores(answer(tone=2, surprise=-1, outlook=1, hype=1, risk=2))
+    assert found == {"usable": True, "tone": 2, "surprise": -1, "outlook": 1, "hype": 1, "risk": 2}
+
+
+def test_words_around_the_json_do_not_matter():
+    reply = f"Here is my reading.\n```json\n{answer(tone=-2)}\n```\nThat is all."
+    assert A.parse_scores(reply)["tone"] == -2
+
+
+def test_whole_numbers_written_as_decimals_are_accepted_and_fractions_are_not():
+    assert A.parse_scores(answer(tone=1.0))["tone"] == 1
+    assert A.parse_scores(answer(tone=0.5)) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "I cannot tell.",
+        "{not json}",
+        answer(tone=3),  # above the range
+        answer(hype=-1),  # below the range
+        answer(risk="high"),
+        answer(tone=True),
+        answer(tone=None),
+        json.dumps({"usable": True, "tone": 1}),  # fields missing
+        json.dumps({**ZERO, "usable": "yes"}),
+        json.dumps([1, 2, 3]),
+    ],
+)
+def test_anything_else_is_refused_not_repaired(reply):
+    assert A.parse_scores(reply) is None
+
+
+def test_usable_defaults_to_true_and_false_is_kept():
+    assert A.parse_scores(json.dumps(ZERO))["usable"] is True
+    assert A.parse_scores(json.dumps({**ZERO, "usable": False}))["usable"] is False
+
+
+def test_the_first_answer_that_fits_is_taken():
+    reply = f'{{"note": "thinking"}} {answer(tone=1)} {answer(tone=-1)}'
+    assert A.parse_scores(reply)["tone"] == 1
+
+
+def test_the_instruction_names_every_field_and_every_placeholder():
+    for name, (low, high, _) in A.FIELDS.items():
+        assert f"{name} ({low} to {high})" in A.PROMPT
+    for placeholder in (A.COMPANY, A.SYMBOL, A.LINK, "year T"):
+        assert placeholder in A.PROMPT
+    example = A.PROMPT.splitlines()[-1]
+    assert A.parse_scores(example) == {"usable": True, **ZERO}
+
+
+def test_the_message_wraps_the_text_and_says_which_kind():
+    message = A.message_for(A.EARNINGS, "Sales rose.")
+    assert "<announcement>\nSales rose.\n</announcement>" in message
+    assert A.KIND_LABELS[A.EARNINGS] in message
+    assert A.KIND_LABELS[A.OTHER] in A.message_for("something new", "x")
+
+
+# --- preparing a text ----------------------------------------------------------------------
+def prepare(text, names=("ACME HOLDINGS INC",), tickers=("ACME",), year=2017, **more):
+    return A.prepare_text(text, names=list(names), tickers=list(tickers), year=year, **more)
+
+
+def test_the_company_name_is_hidden_in_every_form():
+    text = (
+        "ACME HOLDINGS, INC. REPORTS RECORD QUARTER\n"
+        "Acme Holdings Inc. today said sales rose. Acme Holdings expects more. "
+        "Customers love Acme. The outlook for Acme's products is good."
+    )
+    out = prepare(text)
+    assert "acme" not in out.lower()
+    assert out.count(A.COMPANY) == 5
+    assert "said sales rose." in out  # the sentence keeps its own full stop
+
+
+def test_a_full_stop_that_ends_a_sentence_is_not_taken_with_the_name():
+    out = prepare("Sales rose at Acme Holdings. Profit fell at Acme.")
+    assert out == f"Sales rose at {A.COMPANY}. Profit fell at {A.COMPANY}."
+
+
+def test_former_names_and_state_suffixes_are_hidden_too():
+    out = prepare(
+        "Widget Works Corp, formerly Old Widget Co., grew.",
+        names=["WIDGET WORKS CORP /DE/", "OLD WIDGET CO"],
+        tickers=["WW"],
+    )
+    assert "widget" not in out.lower()
+
+
+def test_a_name_that_is_an_everyday_word_is_left_alone_in_lower_case():
+    out = prepare(
+        "Target reported sales. Our target for margins is unchanged.",
+        names=["TARGET CORP"],
+        tickers=["TGT"],
+    )
+    assert out == f"{A.COMPANY} reported sales. Our target for margins is unchanged."
+
+
+def test_a_name_made_only_of_legal_words_hides_nothing():
+    out = prepare("The trust company grew.", names=["THE TRUST CO"], tickers=["TTC"])
+    assert out == "The trust company grew."
+    assert A.name_patterns(["Holdings Group Inc"]) == []
+
+
+def test_stock_symbols_are_hidden_with_and_without_their_exchange():
+    text = (
+        "Acme Holdings (NASDAQ: ACME) and (NYSE:ACME, TSX: ACM). Shares of ACME rose. NYSE: ACME."
+    )
+    out = prepare(text)
+    assert "ACME" not in out
+    assert f"({A.SYMBOL})" in out
+    assert out.endswith(f"{A.SYMBOL}.")
+
+
+def test_a_symbol_that_is_a_common_word_or_very_short_is_only_hidden_beside_its_exchange():
+    out = prepare(
+        "ALL employees and IT staff (NYSE: ALL) were told.",
+        names=["ZED CORP"],
+        tickers=["ALL", "IT"],
+    )
+    assert out == f"ALL employees and IT staff ({A.SYMBOL}) were told."
+
+
+def test_numbered_sharadar_symbols_are_hidden_by_their_letters():
+    out = prepare("Shares of ABCD trade freely.", names=["ZED CORP"], tickers=["ABCD1"])
+    assert out == f"Shares of {A.COMPANY} trade freely."
+
+
+def test_links_emails_and_phone_numbers_are_hidden():
+    text = (
+        "See www.acme-holdings.com/investors or https://ir.example.org/q3. "
+        "Contact ir@acme.com or (408) 555-1234, 1-800-555-0000."
+    )
+    out = prepare(text)
+    assert out == (f"See {A.LINK} or {A.LINK}. Contact {A.LINK} or {A.PHONE}, {A.PHONE}.")
+
+
+def test_years_become_distances_from_the_year_of_the_announcement():
+    text = (
+        "Results for the quarter ended September 30, 2017, against 2016. For 2018 and "
+        "2016-2017 we expect growth. FY2017, FY17, Q3'17 and Q4 18 are fiscal periods."
+    )
+    out = prepare(text)
+    assert "201" not in out
+    assert "September 30, year T, against year T-1." in out
+    assert "For year T+1 and year T-1-year T we expect" in out
+    assert "FY year T, FY year T, Q3 year T and Q4 year T+1" in out
+
+
+def test_numbers_that_are_not_years_are_kept():
+    text = "Revenue was $2,017 million, or 2017.5 units, up 2015% on 12017 orders at $2018 each."
+    assert prepare(text) == text
+
+
+def test_a_two_digit_number_far_from_the_year_is_not_a_year():
+    assert prepare("Q3 80 units shipped.") == "Q3 80 units shipped."
+
+
+TABLE = """Revenue was $1,204 million in the quarter, up 12% from $1,075 million.
+CONDENSED STATEMENTS OF INCOME
+(in millions)  2017  2016
+Revenue  1,204  1,075
+Cost of revenue  600  560
+
+Gross profit  604  515
+Operating income  204  135
+Net income  $150  $100
+Management will hold a call today."""
+
+
+def test_tables_of_numbers_are_left_out_and_sentences_with_numbers_are_kept():
+    out = A.drop_number_tables(TABLE)
+    assert "Revenue was $1,204 million in the quarter" in out
+    assert "Management will hold a call today." in out
+    assert out.count(A.TABLE_NOTE) == 1
+    assert "Gross profit" not in out and "Net income" not in out
+
+
+def test_a_few_rows_of_numbers_are_not_a_table():
+    text = "Highlights:\nRevenue  1,204  1,075\nNet income  150  100\nThat is all."
+    assert A.drop_number_tables(text) == text
+
+
+def test_a_long_text_is_cut_at_the_end_of_a_line_and_marked():
+    text = "\n".join(f"Sentence number {i} says that business was steady." for i in range(400))
+    out = prepare(text, max_chars=2000)
+    body, _, note = out.rpartition("\n")
+    assert note == A.CUT_NOTE
+    assert 1600 <= len(body) <= 2000
+    assert body.endswith("steady.")
+    assert prepare(text, max_chars=10**6) == text
+
+
+def test_preparing_is_the_same_every_time_and_keeps_short_texts_whole():
+    text = "Acme Holdings Inc. (NYSE: ACME) raised its forecast for 2017."
+    once = prepare(text)
+    assert once == prepare(text)
+    assert once == f"{A.COMPANY} ({A.SYMBOL}) raised its forecast for year T."
+
+
+def test_the_default_length_is_part_of_the_published_constants():
+    # The stored name of a set of scores holds these; a change must be deliberate.
+    assert (A.PROMPT_VERSION, A.MAX_CHARS) == (1, 10_000)
+
+
+# --- the daily table -----------------------------------------------------------------------
+DAYS = pd.bdate_range("2021-01-01", "2021-12-31")
+
+
+def make_prices(tickers=("AAA", "BBB"), days=DAYS, listed=None) -> pd.DataFrame:
+    index = pd.MultiIndex.from_product([days, list(tickers)], names=["date", "ticker"])
+    prices = pd.DataFrame({"close": 1.0}, index=index)
+    if listed is not None:
+        prices["in_universe"] = listed(index)
+    return prices
+
+
+def scored(*rows) -> pd.DataFrame:
+    """Rows of (ticker, filed, kind, tone, surprise, outlook, hype, risk)."""
+    return pd.DataFrame(rows, columns=["ticker", "filed", "kind", *A.FIELDS]).assign(
+        filed=lambda table: pd.to_datetime(table["filed"])
+    )
+
+
+def at(panel: pd.DataFrame, day: str, ticker: str, column: str) -> float:
+    return float(panel.loc[(pd.Timestamp(day), ticker), column])
+
+
+def test_an_announcement_shows_from_the_day_after_it_was_filed():
+    prices = make_prices()
+    # 2021-03-10 is a Wednesday.
+    panel, _ = A.build_panel(prices, scored(("AAA", "2021-03-10", A.EARNINGS, 2, 1, -1, 1, 0)))
+    assert np.isnan(at(panel, "2021-03-09", "AAA", "earn_text_tone"))
+    assert np.isnan(at(panel, "2021-03-10", "AAA", "earn_text_tone"))  # the filing day itself
+    assert at(panel, "2021-03-11", "AAA", "earn_text_tone") == 2
+    assert at(panel, "2021-03-11", "AAA", "earn_text_surprise") == 1
+    assert at(panel, "2021-03-11", "AAA", "earn_text_outlook") == -1
+    assert at(panel, "2021-03-11", "AAA", "earn_text_hype") == 1
+    assert at(panel, "2021-03-11", "AAA", "earn_text_risk") == 0
+    assert at(panel, "2021-03-11", "AAA", "earn_text_age") == 1
+    assert at(panel, "2021-03-15", "AAA", "earn_text_age") == 5  # calendar days
+    assert panel.xs("BBB", level="ticker")[list(A.EARNINGS_COLUMNS)].isna().all().all()
+
+
+def test_an_announcement_filed_on_a_weekend_shows_on_the_next_trading_day():
+    panel, _ = A.build_panel(
+        make_prices(), scored(("AAA", "2021-03-13", A.EARNINGS, 1, 0, 0, 0, 0))
+    )
+    assert np.isnan(at(panel, "2021-03-12", "AAA", "earn_text_tone"))
+    assert at(panel, "2021-03-15", "AAA", "earn_text_age") == 2
+
+
+def test_a_results_announcement_expires():
+    panel, _ = A.build_panel(
+        make_prices(), scored(("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0))
+    )
+    last = pd.Timestamp("2021-03-10") + pd.Timedelta(days=A.EARNINGS_STALE_DAYS)
+    assert last == pd.Timestamp("2021-07-08")
+    assert at(panel, "2021-07-08", "AAA", "earn_text_tone") == 2
+    assert at(panel, "2021-07-08", "AAA", "earn_text_age") == A.EARNINGS_STALE_DAYS
+    assert np.isnan(at(panel, "2021-07-09", "AAA", "earn_text_tone"))
+    assert np.isnan(at(panel, "2021-07-09", "AAA", "earn_text_age"))
+
+
+def test_the_newer_announcement_replaces_the_older_and_the_change_in_tone_is_shown():
+    panel, _ = A.build_panel(
+        make_prices(),
+        scored(
+            ("AAA", "2021-02-10", A.EARNINGS, -1, 0, 0, 0, 0),
+            ("AAA", "2021-05-12", A.EARNINGS, 2, 0, 0, 0, 0),
+        ),
+    )
+    assert at(panel, "2021-05-12", "AAA", "earn_text_tone") == -1
+    assert np.isnan(at(panel, "2021-05-12", "AAA", "earn_text_tone_change"))  # the first one
+    assert at(panel, "2021-05-13", "AAA", "earn_text_tone") == 2
+    assert at(panel, "2021-05-13", "AAA", "earn_text_tone_change") == 3
+
+
+def test_the_change_in_tone_needs_the_announcement_of_the_quarter_before():
+    gap = A.PREVIOUS_WITHIN_DAYS + 1
+    first = pd.Timestamp("2021-09-01") - pd.Timedelta(days=gap)
+    panel, _ = A.build_panel(
+        make_prices(days=pd.bdate_range("2020-06-01", "2021-12-31")),
+        scored(
+            ("AAA", first, A.EARNINGS, -1, 0, 0, 0, 0),
+            ("AAA", "2021-09-01", A.EARNINGS, 2, 0, 0, 0, 0),
+        ),
+    )
+    assert at(panel, "2021-09-02", "AAA", "earn_text_tone") == 2
+    assert np.isnan(at(panel, "2021-09-02", "AAA", "earn_text_tone_change"))
+
+
+def test_other_announcements_are_averaged_over_the_days_before():
+    panel, _ = A.build_panel(
+        make_prices(),
+        scored(
+            ("AAA", "2021-03-01", A.OTHER, 2, 0, 1, 0, 0),
+            ("AAA", "2021-03-10", A.OTHER, -1, 0, -1, 0, 2),
+            ("BBB", "2021-03-10", A.OTHER, 1, 0, 0, 0, 1),
+        ),
+    )
+    assert at(panel, "2021-03-01", "AAA", "news_text_count") == 0
+    assert np.isnan(at(panel, "2021-03-01", "AAA", "news_text_tone"))
+    assert at(panel, "2021-03-02", "AAA", "news_text_count") == 1
+    assert at(panel, "2021-03-02", "AAA", "news_text_tone") == 2
+    assert at(panel, "2021-03-11", "AAA", "news_text_count") == 2
+    assert at(panel, "2021-03-11", "AAA", "news_text_tone") == 0.5
+    assert at(panel, "2021-03-11", "AAA", "news_text_outlook") == 0
+    assert at(panel, "2021-03-11", "AAA", "news_text_risk") == 1
+    assert at(panel, "2021-03-11", "BBB", "news_text_tone") == 1  # each company its own
+    # The first leaves the window 30 days after it was filed, the second later.
+    assert at(panel, "2021-03-31", "AAA", "news_text_count") == 2
+    assert at(panel, "2021-04-01", "AAA", "news_text_count") == 1
+    assert at(panel, "2021-04-01", "AAA", "news_text_tone") == -1
+    assert at(panel, "2021-04-09", "AAA", "news_text_count") == 1
+    assert at(panel, "2021-04-12", "AAA", "news_text_count") == 0
+
+
+def test_the_news_columns_agree_with_a_slow_count():
+    rng = np.random.default_rng(3)
+    tickers = ("AAA", "BBB", "CCC")
+    prices = make_prices(tickers)
+    days = pd.date_range("2020-12-01", "2021-12-31")
+    rows = [
+        (rng.choice(tickers), rng.choice(days), A.OTHER, *rng.integers(-2, 3, 3), 0, 0)
+        for _ in range(150)
+    ]
+    table = scored(*rows)
+    panel, _ = A.build_panel(prices, table)
+    clean, _ = A.clean_scored(table)
+    for day, ticker in list(prices.index[:: len(prices) // 60]):
+        window = clean[
+            (clean["ticker"] == ticker)
+            & (clean["filed"] < day)
+            & (clean["filed"] >= day - pd.Timedelta(days=A.NEWS_WINDOW_DAYS))
+        ]
+        assert panel.loc[(day, ticker), "news_text_count"] == len(window)
+        if len(window):
+            assert panel.loc[(day, ticker), "news_text_tone"] == pytest.approx(
+                window["tone"].mean(), abs=1e-6
+            )
+        else:
+            assert np.isnan(panel.loc[(day, ticker), "news_text_tone"])
+
+
+def test_two_announcements_of_one_kind_on_one_day_are_averaged():
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-10", A.EARNINGS, 0, 0, 0, 0, 2),
+        ("AAA", "2021-03-10", A.OTHER, -2, 0, 0, 0, 0),
+    )
+    panel, notes = A.build_panel(make_prices(), table)
+    assert notes["same_day"] == 1
+    assert notes["earnings_used"] == 1 and notes["other_used"] == 1
+    assert at(panel, "2021-03-11", "AAA", "earn_text_tone") == 1
+    assert at(panel, "2021-03-11", "AAA", "earn_text_risk") == 1
+    assert at(panel, "2021-03-11", "AAA", "news_text_tone") == -2
+
+
+def test_rows_of_days_a_stock_may_not_be_traded_are_blank():
+    def listed(index):
+        late = index.get_level_values("date") >= "2021-04-01"
+        return (index.get_level_values("ticker") == "BBB") | late
+
+    prices = make_prices(listed=listed)
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-10", A.OTHER, 1, 0, 0, 0, 0),
+    )
+    panel, _ = A.build_panel(prices, table)
+    assert panel.loc[(pd.Timestamp("2021-03-31"), "AAA")].isna().all()  # the count too
+    assert at(panel, "2021-04-01", "AAA", "earn_text_tone") == 2
+    assert at(panel, "2021-04-01", "AAA", "news_text_count") == 1
+    assert at(panel, "2021-03-31", "BBB", "news_text_count") == 0
+
+
+def test_the_table_has_only_the_columns_of_the_kinds_that_were_scored():
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-10", A.OTHER, 1, 0, 0, 0, 0),
+    )
+    prices = make_prices()
+    both, _ = A.build_panel(prices, table)
+    assert list(both.columns) == list(A.COLUMNS)
+    assert both.index.equals(prices.index)
+    assert set(both.dtypes) == {np.dtype("float32")}
+    only, _ = A.build_panel(prices, table, kinds=(A.EARNINGS,))
+    assert list(only.columns) == list(A.EARNINGS_COLUMNS) == list(A.columns_for((A.EARNINGS,)))
+    assert only.equals(both[list(A.EARNINGS_COLUMNS)])
+    news, _ = A.build_panel(prices, table, kinds=(A.OTHER,))
+    assert list(news.columns) == list(A.NEWS_COLUMNS)
+    with pytest.raises(A.AnnouncementsError, match="kinds"):
+        A.build_panel(prices, table, kinds=("rumours",))
+    with pytest.raises(A.AnnouncementsError, match="kinds"):
+        A.build_panel(prices, table, kinds=())
+
+
+def test_a_kind_without_any_announcement_still_gives_its_columns():
+    panel, _ = A.build_panel(make_prices(), scored(("AAA", "2021-03-10", A.OTHER, 1, 0, 0, 0, 0)))
+    assert panel[list(A.EARNINGS_COLUMNS)].isna().all().all()
+    assert at(panel, "2021-03-11", "AAA", "news_text_count") == 1
+
+
+def test_announcements_of_companies_outside_the_prices_and_rows_without_scores_are_ignored():
+    table = scored(
+        ("ZZZ", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 0, 0, 0, 0),
+    )
+    table.loc[len(table)] = ["AAA", pd.Timestamp("2021-06-10"), A.EARNINGS, None, 0, 0, 0, 0]
+    panel, notes = A.build_panel(make_prices(), table)
+    assert notes["earnings_used"] == 2
+    assert at(panel, "2021-06-11", "AAA", "earn_text_tone") == 2  # the unscored one is not there
+
+
+def test_a_scored_table_that_is_not_one_is_explained():
+    with pytest.raises(A.AnnouncementsError, match="tone"):
+        A.build_panel(make_prices(), pd.DataFrame({"ticker": [], "filed": [], "kind": []}))
+    bad = scored(("AAA", "2021-03-10", "rumour", 2, 0, 0, 0, 0))
+    with pytest.raises(A.AnnouncementsError, match="rumour"):
+        A.build_panel(make_prices(), bad)
+
+
+def test_the_order_of_the_price_rows_does_not_matter():
+    table = scored(
+        ("AAA", "2021-03-10", A.EARNINGS, 2, 1, 0, 0, 0),
+        ("BBB", "2021-04-10", A.OTHER, -1, 0, 0, 0, 1),
+    )
+    prices = make_prices()
+    shuffled = prices.sample(frac=1.0, random_state=1)
+    straight, _ = A.build_panel(prices, table)
+    mixed, _ = A.build_panel(shuffled, table)
+    assert mixed.index.equals(shuffled.index)
+    pd.testing.assert_frame_equal(mixed.sort_index(), straight.sort_index())
+
+
+# --- the check on the finished table -------------------------------------------------------
+def random_scores(tickers, seed=0, n=120) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    days = pd.date_range("2020-10-01", "2021-12-31")
+    rows = [
+        (
+            rng.choice(tickers),
+            rng.choice(days),
+            rng.choice(A.KINDS),
+            *rng.integers(-2, 3, 3),
+            *rng.integers(0, 3, 2),
+        )
+        for _ in range(n)
+    ]
+    return scored(*rows)
+
+
+def test_the_check_passes_on_the_table_as_built():
+    tickers = ("AAA", "BBB", "CCC", "DDD")
+    prices = make_prices(tickers)
+    table = random_scores(tickers)
+    panel, _ = A.build_panel(prices, table)
+    found = A.check_point_in_time(prices, table, panel)
+    assert found["ok"] and not found["violations"]
+    assert len(found["cuts"]) == 3 and found["tickers"] == 4
+    assert found["n_compared"] > 1000
+
+
+def test_the_check_catches_a_table_that_shows_an_announcement_on_its_filing_day():
+    tickers = ("AAA", "BBB", "CCC", "DDD")
+    prices = make_prices(tickers)
+    table = random_scores(tickers)
+    # The table as it would be if every announcement were known one day early.
+    early = table.assign(filed=table["filed"] - pd.Timedelta(days=1))
+    leaky, _ = A.build_panel(prices, early)
+    found = A.check_point_in_time(prices, table, leaky)
+    assert not found["ok"]
+    first = found["violations"][0]
+    assert first["n_changed"] > 0 and first["first_ticker"] in tickers
+    assert first["first_column"] in A.COLUMNS
+
+
+def test_the_check_catches_a_single_value_from_the_future():
+    prices = make_prices()
+    table = scored(
+        ("AAA", "2021-02-10", A.EARNINGS, 1, 0, 0, 0, 0),
+        ("AAA", "2021-08-11", A.EARNINGS, -2, 0, 0, 0, 0),
+    )
+    panel, _ = A.build_panel(prices, table, kinds=(A.EARNINGS,))
+    assert A.check_point_in_time(prices, table, panel, kinds=(A.EARNINGS,))["ok"]
+    cuts = A.check_point_in_time(prices, table, panel, kinds=(A.EARNINGS,))["cuts"]
+    panel.loc[(pd.Timestamp(cuts[0]), "AAA"), "earn_text_tone"] = -2
+    found = A.check_point_in_time(prices, table, panel, kinds=(A.EARNINGS,))
+    assert not found["ok"]
+    assert found["violations"][0]["first_column"] == "earn_text_tone"
+
+
+def test_the_check_takes_an_even_sample_of_many_tickers():
+    tickers = tuple(f"T{i:03d}" for i in range(30))
+    prices = make_prices(tickers, days=DAYS[:60])
+    table = scored(("T000", "2021-01-12", A.EARNINGS, 1, 0, 0, 0, 0))
+    panel, _ = A.build_panel(prices, table)
+    assert A.check_point_in_time(prices, table, panel, max_tickers=10)["tickers"] == 10
+    assert A.check_point_in_time(prices, table, panel, max_tickers=None)["tickers"] == 30
+    with pytest.raises(ValueError, match="not enough days"):
+        A.check_point_in_time(prices.loc[DAYS[:3]], table, panel.loc[DAYS[:3]])
+
+
+def test_the_columns_are_described_for_whoever_writes_features_from_them():
+    text = A.describe_columns()
+    assert all(f"- {name}: " in text for name in A.COLUMNS)
+    assert "news_text" not in A.describe_columns((A.EARNINGS,))
+    assert "before t" in A.RULE and "training" in A.HINDSIGHT_NOTE
