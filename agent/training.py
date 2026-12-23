@@ -494,7 +494,7 @@ def dev_job(
     horizon: int,
     smooth_halflife: float,
     isolation: str | None = None,
-    id_order: str = ID_ORDER,
+    id_order: str | None = None,
 ) -> dict[str, Any]:
     """The job file of the dev phase of a training run: what the runner is told.
 
@@ -519,7 +519,7 @@ def dev_job(
         "horizon": horizon,
         "smooth_halflife": smooth_halflife,
         "seed": 0,
-        "id_order": id_order,
+        "id_order": id_order or ID_ORDER,
         "n_jobs": max(1, min(4, os.cpu_count() or 1)),
         "splits": {
             "train_start": session.splits.train_start,

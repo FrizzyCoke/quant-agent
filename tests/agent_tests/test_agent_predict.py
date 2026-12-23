@@ -247,8 +247,11 @@ def test_the_fit_is_a_live_job_with_the_guards_of_a_training_run(workdir, tmp_pa
         "fit_seconds",
         "params_used",
         "periods",
+        "isolation",
         "ok",
     }
+    # The features were computed in a process of their own, as in a session.
+    assert not result["isolation"].startswith("off"), result["isolation"]
     assert result["ok"] and result["phase"] == "live" and result["pred_coverage"] == 1.0
     assert fits == [
         {
