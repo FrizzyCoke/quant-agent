@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .book import MOMENTUM_LABEL, book_of_baseline, fingerprint_with_rules
 from .config import AgentConfig
 from .interfaces import BackendError
 from .research_log import ResearchLog, RunRecord, fingerprint, latest_baseline, on_data
@@ -76,7 +77,7 @@ def _fingerprints(record: RunRecord, code: str) -> set[str]:
     labels = [(record.target, record.horizon)]
     if record.model == "signal":
         labels.append((UNFITTED_TARGET, UNFITTED_HORIZON))
-    return {
+    found = {
         fingerprint(
             code,
             record.model,
@@ -88,6 +89,10 @@ def _fingerprints(record: RunRecord, code: str) -> set[str]:
         )
         for target, horizon in labels
     }
+    if record.trade_rules:
+        # A run with trade rules of its own is identified by its scores and the rules.
+        found |= {fingerprint_with_rules(mark, record.trade_rules) for mark in found}
+    return found
 
 
 def read_source(workdir: Path, run_id: str) -> Source:
@@ -107,8 +112,9 @@ def read_source(workdir: Path, run_id: str) -> Source:
             f"{', '.join(known[-15:]) or 'none'}"
         )
     if record.baseline:
+        kind = "market" if book_of_baseline(record) == "long_only" else MOMENTUM_LABEL
         raise RerunError(
-            f"{run_id} is the 12-1 momentum baseline, which is trained on the new data anyway"
+            f"{run_id} is the {kind} baseline, which is trained on the new data anyway"
         )
     if record.status != "trained":
         raise RerunError(f"{run_id} failed in training there, so there is nothing to repeat")
@@ -163,6 +169,10 @@ def train_again(session: Session, source: Source) -> TrainOutcome:
         hypothesis=(
             f"Rerun of {record.run_id} from {source.workdir}, unchanged. {record.hypothesis}"
         ).strip(),
+        # Its own trade rules, if it had any. Without, it is scored with the
+        # standard book of this session, which the command sets to the book
+        # of the workspace the run comes from.
+        trade_rules=dict(record.trade_rules) if record.trade_rules else None,
     )
     return train(session, request, source=source.code)
 

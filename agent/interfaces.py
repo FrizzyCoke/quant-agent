@@ -17,6 +17,9 @@ What it relies on:
   of metrics including ``valid`` and ``flags``. It accepts ``"dev"`` and
   ``"validation"``. Given ``returns_path=...`` it also saves the daily returns
   behind the metrics there, for ``referee.evaluate.read_daily_returns``.
+  Given ``rules=...`` (trade rules, see ``referee.portfolio``) it builds the
+  book those describe instead of its own, and the result has ``rules`` and
+  ``book``.
 * ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
   result has the keys ``train``, ``fit``, ``dev`` and ``validation``, and
   ``get_walk_forward()``, which lists the periods of ``dev`` and of
@@ -32,6 +35,10 @@ What it relies on:
   its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
   read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
   ``universe_note`` describes the list in a sentence.
+* A cache whose prices have a ``dollar_volume`` column
+  (``data.store.has_dollar_volume()``) is scored with a trading cost per
+  stock, and ``referee.costs.describe()`` gives the rule in one sentence.
+  Without the column every trade costs the same.
 * A cache may hold company financials. ``data.store.has_fundamentals()`` says
   whether it does, ``data.loader.load_fundamentals`` takes the arguments of
   ``load_prices`` and returns a float table on the same (date, ticker) rows,
@@ -116,6 +123,10 @@ class Backend:
     # is made. The prices then have an ``in_universe`` column. Empty for a
     # fixed list.
     changing_list: str = ""
+    # Set when the prices have a ``dollar_volume`` column and the referee
+    # therefore charges a trading cost per stock: the rule in one sentence.
+    # Empty when every trade costs the same.
+    cost_note: str = ""
     # Company financials, when the data has them: the loader (same arguments
     # and rows as ``load_fn``), where they come from, the columns with their
     # meaning, and the rule that keeps them free of look-ahead.
@@ -250,6 +261,7 @@ class Backend:
         split: str,
         returns_path: Path | None = None,
         start: str | None = None,
+        rules: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Score predictions on dev or on validation. There is no other split here.
 
@@ -260,6 +272,11 @@ class Backend:
         ``start`` is for dev only: the first day of the first dev period the
         session can use, when its prices begin too late for the earlier ones
         (``Session.dev_periods``). Validation is always scored whole.
+
+        ``rules`` are the trade rules that turn the scores into positions
+        (``referee/portfolio.py``). Without them the referee builds its own
+        long-short book. A backend has no book of its own: the session that
+        asks says which rules a run is scored with (``Session.rules_for``).
         """
         first, end = self.window(split)
         later = start is not None and pd.Timestamp(start) != first
@@ -280,6 +297,8 @@ class Backend:
         extra: dict[str, Any] = {} if returns_path is None else {"returns_path": returns_path}
         if later:
             extra["start"] = first
+        if rules is not None:
+            extra["rules"] = rules
         raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
@@ -341,6 +360,7 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         import data.seal as seal
         import data.store as store
         import data.universe as universe
+        import referee.costs as referee_costs
         import referee.evaluate as referee_evaluate
         import referee.splits as referee_splits
     except ImportError as exc:
@@ -379,6 +399,18 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
+    cost_note = ""
+    if store.has_dollar_volume():
+        if not store.volume_matches_prices():
+            raise BackendError(
+                "The price cache has a `dollar_volume` column but does not say that its volume "
+                "goes with its prices, so it was built by an unfinished version of the loader: "
+                "on it, close * volume / dollar_volume shows which stocks paid dividends later. "
+                "Build it again from the files you have: "
+                "`python -m data.sharadar --skip-download`."
+            )
+        cost_note = str(referee_costs.describe())
+
     # Company financials, when the cache has them. Read only by a session
     # that asks for them.
     with_financials: dict[str, Any] = {}
@@ -413,5 +445,6 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         protected_dirs=protected,
         in_group_fn=universe.in_group,
         changing_list=changing_list,
+        cost_note=cost_note,
         **with_financials,
     )

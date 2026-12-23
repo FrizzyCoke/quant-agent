@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from .blend import confirmed
+from .book import bar as bar_of
 from .interfaces import BackendError
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .runner import VALIDATION_PREDICTIONS
@@ -47,7 +48,7 @@ def contenders(session: Session) -> tuple[list[RunRecord], str | None]:
     if not cfg.baseline:
         return order, None
     baseline = latest_baseline(runs)
-    bar = baseline.metric(cfg.rank_by) if baseline is not None else None
+    bar = bar_of(baseline, cfg.rank_by)
     if bar is None:
         # Without the bar there is nothing to beat, and a look at validation
         # should not go to a run that has not earned it.

@@ -25,6 +25,15 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
     days on which it may not be traded. Use ``tradable`` to get the flag as a
     table.
 
+    Such a cache may also have a ``dollar_volume`` column: the median dollars
+    of the stock traded per day over the year before the last month end. It
+    is the number the stock list is ranked on, it is fixed for the month and
+    it uses only earlier data. It is missing only in a month after the stock
+    was suspended or hardly traded (a stock that is too new to be ranked has
+    no rows yet). The referee's trading costs depend on it
+    (referee/costs.py). In such a cache close x volume is the dollars traded
+    on the day: volume is adjusted by the inverse of the price adjustment.
+
     Parameters
     ----------
     tickers : list of str, optional

@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .book import is_long_only, standard_rules
 from .budget import BudgetTracker
 from .config import MIN_FIT_DAYS, AgentConfig, Period, Splits
 from .interfaces import Backend, BackendError, load_backend
@@ -35,8 +36,27 @@ class Session:
     _data_tag: str | None = field(default=None, repr=False)
     _dev_periods: tuple[Period, ...] | None = field(default=None, repr=False)
 
+    def rules_for(self, trade_rules: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The trade rules a run is scored with: its own, or this session's standard book.
+
+        None is the referee's own long-short book. Every scoring of this
+        session passes what this returns to the backend, which has no book of
+        its own (two sessions with different books can share one).
+        """
+        return dict(trade_rules) if trade_rules else standard_rules(self.config.book)
+
     @classmethod
     def create(cls, config: AgentConfig, backend: Backend | None = None) -> Session:
+        if is_long_only(config.book) and not config.baseline:
+            # Everything a buy-only run is told and judged by (its lead, beta
+            # and alpha, the paired test, the bar for the shortlist) is
+            # measured against the market. Checked here and not in the
+            # config, whose book a command may still take from a workspace.
+            raise ValueError(
+                "a buy-only session is read against the market, which is its baseline, so it "
+                "cannot go without one: leave out --no-baseline (the market needs no "
+                "training), or use --book long_short"
+            )
         config.ensure_dirs()
         if backend is None:
             demo_cache = config.state_dir / "demo_cache" if config.demo else None
@@ -138,6 +158,8 @@ class Session:
         last one, without changing a single date or row count, and a run
         trained on the old prices must not be handed back, or ranked, as if it
         had been made on the new ones.
+
+        It also covers the book of the session (``config.book``).
         """
         if self._data_tag is None:
             prices = self.prices()
@@ -149,6 +171,14 @@ class Session:
                 self.config.universe,
                 *map(str, columns),
             ]
+            if is_long_only(self.config.book):
+                # Another book is another exam: a buy-only result is never
+                # ranked with a long-short one. (The long-short tag is left
+                # as it was before a session had a book.)
+                header.append(f"book={self.config.book}")
+            if self.backend.cost_note:
+                # Results scored under another cost rule are not comparable.
+                header.append(self.backend.cost_note)
             digest.update("|".join(header).encode())
             dates = pd.DatetimeIndex(prices.index.get_level_values("date")).as_unit("ns")
             digest.update(dates.asi8.tobytes())

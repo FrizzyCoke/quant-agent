@@ -196,7 +196,7 @@ def test_report_when_nothing_reached_validation(tmp_path):
     report = build_report(session)
     assert "Nothing was scored on validation: no configuration beat the baseline on dev." in report
     assert "Validation: nothing has been scored there yet." in report
-    assert "Nothing tried so far beats the 12-1 momentum baseline on dev." in report
+    assert "Nothing tried so far beats the baseline (12-1 momentum) on dev." in report
 
     off = make_session(tmp_path / "off", shortlist=0)
     add_run(off.log, "r001", 0.3)

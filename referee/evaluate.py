@@ -32,6 +32,7 @@ from data import store
 from data.loader import load_prices, tradable
 from data.seal import SealedTestError, require_unsealed
 from data.universe import is_etf
+from referee.costs import cost_table
 from referee.engine import (
     DAILY_COLUMNS,
     DEFAULT_COST_BPS,
@@ -52,7 +53,7 @@ __all__ = [
 ]
 
 LOG_FILE = store.EVALUATION_LOG
-_LOGGED_KEYS = ["split", "mode", "cost_bps", "start", "end", "n_days", "valid",
+_LOGGED_KEYS = ["split", "mode", "cost_bps", "cost_model", "start", "end", "n_days", "valid",
                 "ic", "sharpe", "cagr", "max_drawdown", "turnover"]  # fmt: skip
 
 
@@ -64,6 +65,7 @@ def evaluate(
     cost_bps: float | None = None,
     returns_path: str | os.PathLike | None = None,
     start=None,
+    rules: dict | None = None,
 ) -> dict:
     """Score predictions on one of the locked splits and return a dict of metrics.
 
@@ -87,7 +89,11 @@ def evaluate(
         builds a dollar-neutral rank-weighted portfolio from them.
         "weights": values are portfolio weights, used as given.
     cost_bps : float, optional
-        Transaction cost per dollar traded, in basis points. Default 10.
+        Transaction cost per dollar traded, in basis points. Default: a cost
+        for each stock and day when the price cache says how much each stock
+        is traded (a ``dollar_volume`` column; the rule is in
+        referee/costs.py), else 10 for every trade. A number given here is
+        charged on every trade.
     returns_path : path, optional
         Where to save the daily returns behind the metrics (a parquet file,
         read back with ``read_daily_returns``). They are what a paired test
@@ -101,6 +107,12 @@ def evaluate(
         would count as days in cash. Validation and test are always scored
         whole: choosing which part of them to score would be a way of
         choosing the result.
+    rules : dict, optional
+        Trade rules for mode "long_short": which part of the ranking is held,
+        how the money is spread, how often it is traded, and whether the book
+        only buys or also sells short (see ``referee/portfolio.py``). Without
+        them the book is the referee's own: every scored ticker, weighted by
+        rank, long the upper half and short the lower, rebuilt every day.
 
     Returns
     -------
@@ -115,7 +127,13 @@ def evaluate(
     - ``turnover``: dollars traded per year per dollar of capital.
     - ``sharpe_gross``, ``cagr_gross``: before costs.
     - ``coverage``: share of trading days in the window that had predictions.
-    - ``split``, ``mode``, ``cost_bps``, ``start``, ``end``, ``n_days``.
+    - ``split``, ``mode``, ``start``, ``end``, ``n_days``.
+    - ``cost_bps``, ``cost_model``: the rate charged per dollar traded, and
+      whether it was one rate (``"flat"``) or a rate per stock
+      (``"per_stock"``, where ``cost_bps`` is the average rate paid).
+    - With ``rules`` only: ``rules`` (the rules in full, every key filled in)
+      and ``book`` (average ``long_names`` and ``short_names`` held, average
+      invested share ``gross``, average tilt ``net``, ``largest_position``).
     - ``periods`` (list of dict): the same backtest period by period, each
       with ``start``, ``end``, ``n_days``, ``sharpe``, ``sharpe_gross``,
       ``ic``, ``cagr``, ``max_drawdown`` and ``turnover``. A result that holds
@@ -125,7 +143,7 @@ def evaluate(
     Metrics that cannot be computed are NaN.
     """
     result, daily = evaluate_with_returns(
-        predictions, split, mode=mode, cost_bps=cost_bps, start=start
+        predictions, split, mode=mode, cost_bps=cost_bps, start=start, rules=rules
     )
     if returns_path is not None:
         try:
@@ -144,6 +162,7 @@ def evaluate_with_returns(
     mode: str = "long_short",
     cost_bps: float | None = None,
     start=None,
+    rules: dict | None = None,
 ) -> tuple[dict, pd.DataFrame]:
     """``evaluate``, and the daily returns the metrics were computed from.
 
@@ -155,7 +174,7 @@ def evaluate_with_returns(
 
     One call is one look at the split, logged like any other.
     """
-    result, daily, wide = _score(predictions, split, mode, cost_bps, start)
+    result, daily, wide = _score(predictions, split, mode, cost_bps, start, rules)
     _log(result, wide)
     return result, daily
 
@@ -184,7 +203,12 @@ def _window(split: str, start) -> tuple[pd.Timestamp, pd.Timestamp | None, list]
 
 
 def _score(
-    predictions: pd.DataFrame, split: str, mode: str, cost_bps: float | None, start=None
+    predictions: pd.DataFrame,
+    split: str,
+    mode: str,
+    cost_bps: float | None,
+    start=None,
+    rules: dict | None = None,
 ) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
     """Score predictions on a split without logging: (result, daily returns, wide predictions).
 
@@ -195,7 +219,6 @@ def _score(
         raise ValueError(f"split must be one of {WINDOWS}, got {split!r}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    cost_bps = DEFAULT_COST_BPS if cost_bps is None else cost_bps
 
     if split == "test":
         require_unsealed("evaluate on the test period")  # refuse before doing anything else
@@ -205,6 +228,10 @@ def _score(
         # depend on test-period prices.
         prices = load_prices()
     close = prices["close"].unstack("ticker")
+    if cost_bps is None:
+        # A cost per stock where the cache can tell the stocks apart.
+        per_stock = cost_table(prices)
+        cost_bps = DEFAULT_COST_BPS if per_stock is None else per_stock
 
     wide = to_wide(predictions)
     start, end, parts = _window(split, start)
@@ -221,6 +248,7 @@ def _score(
         cost_bps=cost_bps,
         tradable=tradable(prices),
         periods=parts,
+        rules=rules,
     )
     result.update(scored)
     if mode == "long_short":
@@ -258,6 +286,8 @@ def compare(
     mode: str = "long_short",
     benchmark_mode: str | None = None,
     cost_bps: float | None = None,
+    rules: dict | None = None,
+    benchmark_rules: dict | None = None,
 ) -> dict:
     """Score two sets of predictions on a split and test the first one's lead.
 
@@ -267,7 +297,9 @@ def compare(
 
     ``benchmark`` is scored with ``benchmark_mode`` (default: the same
     ``mode``). Both are scored by the rules of ``evaluate``, so a call is two
-    looks at the split and is logged as two.
+    looks at the split and is logged as two. ``rules`` and
+    ``benchmark_rules`` are the trade rules of each side, as in ``evaluate``;
+    the benchmark does not take over the first one's.
 
     Returns the dict of ``sharpe_lead_test`` (``lead``, ``se``, ``tstat``,
     ``p_value``, ``ci_low``, ``ci_high``, ``sharpe``, ``benchmark_sharpe``,
@@ -280,8 +312,10 @@ def compare(
     the same strategy. Nothing about the split is returned in that case, so
     nothing is logged either: a call that fails has not used up a look.
     """
-    ours, our_daily, our_wide = _score(predictions, split, mode, cost_bps)
-    theirs, their_daily, their_wide = _score(benchmark, split, benchmark_mode or mode, cost_bps)
+    ours, our_daily, our_wide = _score(predictions, split, mode, cost_bps, rules=rules)
+    theirs, their_daily, their_wide = _score(
+        benchmark, split, benchmark_mode or mode, cost_bps, rules=benchmark_rules
+    )
     test = sharpe_lead_test(our_daily["net"], their_daily["net"])
     # Only now do numbers leave this function, so only now are the looks counted.
     _log(ours, our_wide)
@@ -325,6 +359,9 @@ def _log(result: dict, wide: pd.DataFrame) -> None:
         # NaN is not valid JSON; store undefined metrics as null.
         entry[key] = None if isinstance(value, float) and math.isnan(value) else value
     entry["predictions_sha256"] = digest.hexdigest()[:16]
+    if result.get("rules") is not None:
+        # The same scores under other trade rules are another look at the split.
+        entry["rules"] = result["rules"]
     path = store.data_dir() / LOG_FILE
     with path.open("a") as handle:
         handle.write(json.dumps(entry) + "\n")

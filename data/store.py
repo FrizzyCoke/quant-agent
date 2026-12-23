@@ -12,7 +12,10 @@ open/high/low/close and volume. Every read of the sealed file is recorded in
 
 A cache whose stock list changes over time (see data/sharadar.py) has one more
 column, ``in_universe``: True on the days a ticker may be traded. A cache
-without that column has a fixed list, and every row counts as tradable.
+without that column has a fixed list, and every row counts as tradable. It
+may have a second one, ``dollar_volume``: how much of the stock is traded, in
+dollars a day, as known at the last month end. The referee's trading costs
+depend on it; without it every trade costs the same.
 
 A cache may also hold company financials (see data/fundamentals.py), in two
 more files that are split at the same date and sealed the same way:
@@ -50,6 +53,16 @@ COLUMNS = ["open", "high", "low", "close", "volume"]
 # Present only in a cache with a changing stock list: whether the ticker is in
 # the tradable universe on that day, decided from data up to the day before.
 UNIVERSE_COLUMN = "in_universe"
+# Present only in a cache built with it (data/sharadar.py): how much of the
+# stock was traded, as the median dollars a day over the year before the last
+# month end. The stock list is ranked on it and the referee's trading costs
+# depend on it (referee/costs.py). Fixed for the month, from earlier data only.
+DOLLAR_VOLUME_COLUMN = "dollar_volume"
+# What meta.json says under "volume" when the cached volume goes with the
+# cached prices: both carry later dividends and splits, in opposite directions,
+# so that close * volume is the dollars traded that day. A cache with
+# ``dollar_volume`` always says so (see ``volume_matches_prices``).
+VOLUME_BASIS = "close x volume is the dollars traded"
 INDEX_NAMES = ["date", "ticker"]
 # Everything a cache folder holds. A cache from another source is moved aside
 # whole, with its logs, before a new one is written (see ``set_aside``).
@@ -86,6 +99,14 @@ def validate_frame(prices: pd.DataFrame) -> pd.DataFrame:
         if prices[UNIVERSE_COLUMN].dtype != bool:
             raise ValueError(f"the {UNIVERSE_COLUMN} column must be True or False in every row")
         columns.append(UNIVERSE_COLUMN)
+    if DOLLAR_VOLUME_COLUMN in prices.columns:
+        volume = prices[DOLLAR_VOLUME_COLUMN]
+        if not pd.api.types.is_float_dtype(volume.dtype) or (volume < 0).any():
+            raise ValueError(
+                f"the {DOLLAR_VOLUME_COLUMN} column must hold numbers that are not negative "
+                "(missing where it is not known)"
+            )
+        columns.append(DOLLAR_VOLUME_COLUMN)
     return prices[columns].sort_index()
 
 
@@ -149,6 +170,30 @@ def remove_fundamentals(directory: Path | None = None) -> bool:
             (directory / name).unlink()
             found = True
     return found
+
+
+def has_dollar_volume(directory: Path | None = None) -> bool:
+    """Whether the cached prices say how much each stock is traded (``dollar_volume``).
+
+    Reads the names of the columns only, not the prices.
+    """
+    import pyarrow.parquet as parquet
+
+    path = (data_dir() if directory is None else Path(directory)) / PRICES_FILE
+    try:
+        return DOLLAR_VOLUME_COLUMN in parquet.read_schema(path).names
+    except (OSError, ValueError):  # no cache, or a file that is not a parquet table
+        return False
+
+
+def volume_matches_prices(directory: Path | None = None) -> bool:
+    """Whether the cache says its volume goes with its prices (``VOLUME_BASIS``).
+
+    A cache that has ``dollar_volume`` and does not say so is not to be used:
+    its ``close * volume`` is not the dollars traded, and set against
+    ``dollar_volume`` it shows which stocks paid dividends later.
+    """
+    return read_meta(directory).get("volume") == VOLUME_BASIS
 
 
 def read_meta(directory: Path | None = None) -> dict:

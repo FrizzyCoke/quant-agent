@@ -43,12 +43,20 @@ import pandas as pd
 
 from . import config as config_module
 from .audit import CHECKS, check_result, noise_check, overall_verdict
+from .book import baseline_label
 from .budget import BudgetTracker
 from .config import RANK_METRICS, AgentConfig
 from .noise import sharpe_standard_error
 from .paired import best_of, lead_test, stored_returns
 from .rerun import reruns_by_run
-from .research_log import ResearchLog, RunRecord, latest_baseline, on_data, ranked
+from .research_log import (
+    ResearchLog,
+    RunRecord,
+    latest_baseline,
+    on_data,
+    own_rules_note,
+    ranked,
+)
 from .session import Session
 from .settings import SettingsError, find_settings, load_settings
 from .training import _private_dirs
@@ -232,7 +240,7 @@ def _settings(record: RunRecord) -> str:
     bits = [f"{key}={value}" for key, value in sorted(used.items())]
     if record.smooth_halflife:
         bits.append(f"smooth_halflife={record.smooth_halflife:g}")
-    return _text(", ".join(bits) or "defaults", 300)
+    return _text((", ".join(bits) or "defaults") + own_rules_note(record), 300)
 
 
 # --- one run ------------------------------------------------------------------------------
@@ -591,6 +599,8 @@ def build_study(
         "validated": len(picks),
         "clear": sum(1 for noise in verdicts if noise.get("state") == "clear"),
         "baseline": baseline.run_id if baseline is not None else None,
+        # What the baseline is: 12-1 momentum, or the market in a buy-only study.
+        "baseline_name": baseline_label(baseline) if baseline is not None else None,
         "pick": pick["id"] if pick is not None else None,
         "shortlist": [r.run_id for r in picks],
         "in_words": _in_words(pick, base, len(tries)),

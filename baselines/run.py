@@ -14,7 +14,7 @@ from baselines.strategies import BASELINES, BUY_AND_HOLD
 from data.loader import load_prices
 from data.seal import SealedTestError
 from data.universe import BENCHMARK, ETFS
-from referee.engine import DEFAULT_COST_BPS
+from referee.engine import DEFAULT_COST_BPS, PER_STOCK_COSTS
 from referee.evaluate import evaluate
 from referee.splits import WINDOWS
 
@@ -39,9 +39,14 @@ def run_baselines(split: str = "validation", cost_bps: float | None = None) -> d
 
 def format_table(results: dict[str, dict]) -> str:
     first = next(iter(results.values()))
+    if first.get("cost_model") == PER_STOCK_COSTS:
+        # Each strategy trades other stocks, so each paid another average rate.
+        costs = "costs by stock, see referee/costs.py"
+    else:
+        costs = f"costs {first['cost_bps']:g} bps"
     header = (
         f"split: {first['split']}  ({first['start']} to {first['end']}, {first['n_days']} days, "
-        f"costs {first['cost_bps']:g} bps)"
+        f"{costs})"
     )
     columns = (
         f"{'strategy':<20}{'mode':<12}{'IC':>8}{'Sharpe':>8}{'CAGR':>9}{'MaxDD':>9}"
@@ -63,7 +68,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Score the baseline strategies.")
     parser.add_argument("--split", default="validation", choices=WINDOWS)
     parser.add_argument(
-        "--cost-bps", type=float, default=None, help=f"default {DEFAULT_COST_BPS:g}"
+        "--cost-bps",
+        type=float,
+        default=None,
+        help="one rate for every trade, in basis points (default: a rate per stock where the "
+        f"cache says how much each is traded, else {DEFAULT_COST_BPS:g})",
     )
     parser.add_argument("--json", action="store_true", help="print the raw result dicts as JSON")
     args = parser.parse_args(argv)

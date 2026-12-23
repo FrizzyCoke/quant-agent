@@ -96,7 +96,9 @@ def test_full_research_round(tools, session):
     assert "sharpe" in body and "turnover" in body
     assert f"Baseline {baseline.run_id}" in body and "Best so far" in body
     assert "rank correlation of these scores with the baseline" in body
-    assert "scored on the same dev data" in body and "is what luck alone produces" in body
+    assert "scored on the same dev data" in body
+    # One try next to the baseline: there is no best of several yet, so no figure for it.
+    assert "is what luck alone produces" not in body
     assert "You will not see those results" in body
     # The run has scores stored for validation, but nothing has looked at them.
     record = session.log.runs()["r002"]

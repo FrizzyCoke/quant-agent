@@ -66,11 +66,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from referee.portfolio import check_rules, describe_rules
+
 from . import config as config_module
+from .book import LONG_ONLY_STANDARD, LONG_SHORT_PLAIN, fingerprint_with_rules
 from .config import BLEND_MODEL, DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
 from .interfaces import BackendError
 from .noise import luck_allowance
-from .paired import lead_test
+from .paired import lead_test, typical_lead_error
 from .rerun import reruns_by_run
 from .research_log import ResearchLog, RunRecord, fingerprint, latest_baseline, on_data, ranked
 from .session import Session
@@ -228,7 +231,7 @@ def idea_key(record: RunRecord, code: str) -> str:
     The same key on two datasets is one idea tried twice, and counts once.
     """
     fitted = record.model != "signal"
-    return fingerprint(
+    key = fingerprint(
         code,
         record.model,
         _plain_numbers(record.params),
@@ -237,6 +240,20 @@ def idea_key(record: RunRecord, code: str) -> str:
         float(record.smooth_halflife),
         "",
     )
+    rules = getattr(record, "trade_rules", None)
+    if rules and not _standard_book(rules):
+        # The same scores traded by other rules are another idea: another try.
+        key = fingerprint_with_rules(key, rules)
+    return key
+
+
+def _standard_book(rules: Any) -> bool:
+    """Whether ``rules`` are a session's standard book written out: no rules of its own."""
+    try:
+        full = check_rules(rules)
+    except (ValueError, TypeError):
+        return False
+    return full in (LONG_ONLY_STANDARD, LONG_SHORT_PLAIN)
 
 
 def run_code(config: AgentConfig, run_id: str) -> str | None:
@@ -261,6 +278,8 @@ def describe_dataset(session: Session) -> dict[str, Any]:
     return {
         "tag": session.data_tag(),
         "universe": session.config.universe,
+        # Buy-only or long-short: what the scores were turned into.
+        "book": session.config.book,
         "demo": bool(session.backend.synthetic),
         "splits": session.splits.describe(),
         # The dev periods the data was long enough for, as (first day, last day).
@@ -280,6 +299,7 @@ def describe_dataset(session: Session) -> dict[str, Any]:
 _DATASET_FIELDS = (
     "tag",
     "universe",
+    "book",
     "demo",
     "splits",
     "dev_periods",
@@ -405,6 +425,9 @@ def _run_entry(
         "target": record.target,
         "horizon": record.horizon,
         "smooth_halflife": record.smooth_halflife,
+        # Trade rules of its own, and the run whose scores it trades, if any.
+        "trade_rules": record.trade_rules,
+        "based_on": record.based_on,
         "hypothesis": record.hypothesis,
         "features": [str(name) for name in (record.train.get("features") or [])[:MAX_FEATURES]],
         "train_ic": finite(record.train.get("train_ic")),
@@ -599,6 +622,10 @@ class Past:
     # periods (see ``how_scored``): a try that counts, with a number that
     # cannot be set against a result of today's.
     earlier_way: bool = False
+    # Traded as the other kind of book than the asking session's (buy-only
+    # against long-short). A try that counts; its Sharpe ratio is on another
+    # scale, because a buy-only book carries the market's own rise.
+    other_book: bool = False
 
     @property
     def run_id(self) -> str:
@@ -721,6 +748,16 @@ def read_memory(session: Session) -> Memory:
         earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
         return earlier_way and same_prices(dataset, now)
 
+    def same_exam(data_tag: Any, dataset: dict[str, Any]) -> bool:
+        """Whether a validation score there was a look at this session's validation.
+
+        The same tag, or the same prices as far as their description tells
+        (see ``same_prices``). The tag also covers the book and the cost
+        rule, and a look at validation with another book or other costs is
+        still a look at the same years of the same stocks.
+        """
+        return data_tag == tag or same_prices(dataset, now)
+
     def bears(data_tag: Any) -> dict[str, Any] | None:
         dataset = datasets.get(str(data_tag))
         if (
@@ -748,7 +785,10 @@ def read_memory(session: Session) -> Memory:
                 continue  # in this workspace's own log, and counted there
             earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
             on_these = these_prices(run.get("data_tag"), dataset)
-            memory.past.append(Past(label, ident, run, dataset, on_these, mine, earlier_way))
+            other_book = book_of_dataset(dataset) != cfg.book
+            memory.past.append(
+                Past(label, ident, run, dataset, on_these, mine, earlier_way, other_book)
+            )
         for note in snapshot.get("notes") or []:
             if not isinstance(note, dict) or bears(note.get("data_tag")) is None:
                 continue
@@ -760,7 +800,7 @@ def read_memory(session: Session) -> Memory:
             dataset = bears(data_tag)
             if dataset is None or (mine and same) or not finite(count):
                 continue
-            memory.looks.append((label, these_prices(data_tag, dataset), int(count)))
+            memory.looks.append((label, same_exam(data_tag, dataset), int(count)))
     memory.past.sort(key=lambda p: (str(p.run.get("ts", "")), p.label, p.run_id))
     memory.notes.sort(key=lambda n: str(n.get("ts", "")))
     return memory
@@ -863,7 +903,11 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
         repeated=[r.run_id for r in here if ideas[r.run_id] in before],
         reruns=[r.run_id for r in here if r.run_id in rerun],
         shown=was_shown(session),
-        allowance=luck_allowance(len(here) + earlier, n_days),
+        # In a buy-only session the error of a lead over the market, as
+        # everywhere else that figure is given (see agent/paired.py).
+        allowance=luck_allowance(
+            len(here) + earlier, n_days, typical_lead_error(session, here, latest_baseline(runs))
+        ),
     )
 
 
@@ -879,10 +923,21 @@ def flat(text: Any, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
 
+def book_of_dataset(dataset: dict[str, Any]) -> str:
+    """The book of the sessions that ran on a dataset. One filed before a session had a
+    book was long-short."""
+    return "long_only" if dataset.get("book") == "long_only" else "long_short"
+
+
+def book_words(book: str) -> str:
+    return "buy-only book" if book == "long_only" else "long-short book"
+
+
 def dataset_line(dataset: dict[str, Any]) -> str:
     """One line on a dataset, from whatever is known of it."""
     kind = "simulated demo prices, " if dataset.get("demo") else ""
     parts = [f"{kind}{dataset.get('universe', 'unknown universe')}"]
+    parts.append(book_words(book_of_dataset(dataset)))
     if dataset.get("list"):
         parts.append(str(dataset["list"]).rstrip("."))
     elif dataset.get("tickers"):
@@ -918,6 +973,14 @@ def settings_line(run: dict[str, Any]) -> str:
         text += f", smooth {float(run['smooth_halflife']):g}"
     if run.get("params"):
         text += f", {flat(json.dumps(run['params'], sort_keys=True, default=str), 120)}"
+    rules = run.get("trade_rules")
+    if isinstance(rules, dict):
+        try:
+            text += f"; trade rules: {describe_rules(rules)}"
+        except ValueError:
+            text += f"; trade rules: {flat(json.dumps(rules, sort_keys=True, default=str), 160)}"
+        if run.get("based_on"):
+            text += f" (the scores of {run['based_on']})"
     return text
 
 

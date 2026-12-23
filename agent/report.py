@@ -23,13 +23,15 @@ from .audit import (
     validation_noise,
 )
 from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
+from .book import baseline_label, rules_text
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
-from .paired import best_of, lead_test, tries_tested
+from .paired import best_of, lead_test, tries_tested, typical_lead_error
 from .rerun import reruns_by_run
-from .research_log import RunRecord, latest_baseline, on_data, ranked
+from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
 from .shortlist import contenders
+from .traderules import report_section as trade_rules_section
 
 
 def _num(value: float | None, digits: int = 3) -> str:
@@ -51,7 +53,7 @@ def _params(record: RunRecord) -> str:
     bits = [f"{k}={v}" for k, v in sorted(used.items())]
     if record.smooth_halflife:
         bits.append(f"smooth_halflife={record.smooth_halflife:g}")
-    return ", ".join(bits) or "defaults"
+    return (", ".join(bits) or "defaults") + own_rules_note(record)
 
 
 def _versus(record: RunRecord, baseline: RunRecord | None, metric: str, split: str) -> str:
@@ -340,8 +342,8 @@ def _validation_section(
         lines.append(
             f"{called} On validation its {metric} is "
             f"{_num(pick.metric(metric, 'validation'))}, against "
-            f"{_num(baseline.metric(metric, 'validation'))} for the 12-1 momentum baseline "
-            f"({baseline.run_id})."
+            f"{_num(baseline.metric(metric, 'validation'))} for the baseline "
+            f"({baseline_label(baseline)}, {baseline.run_id})."
         )
     elif pick.validation_valid:
         lines.append(
@@ -622,8 +624,9 @@ def _earlier_research(session: Session, search: EarlierSearch | None) -> str | N
     same = sum(count for _, same_data, count in memory.looks if same_data)
     if same:
         text += (
-            f" {same} of those validation scores were made on this same data, in another "
-            "workspace: add them to the validation count above."
+            f" {same} of those validation scores were made on these same prices (in another "
+            "workspace, or with another kind of book or cost rule): add them to the validation "
+            "count above."
         )
     return text
 
@@ -703,12 +706,21 @@ def _trust_section(
                 "one idea count as alike.)"
             )
         else:
-            luck = luck_allowance(len(tries), dev_days)
+            # In a buy-only session, the error of a lead over the market where
+            # some of the tries have a paired test (see agent/paired.py).
+            lead_error = typical_lead_error(session, tries, baseline)
+            luck = luck_allowance(len(tries), dev_days, lead_error)
+            scale = (
+                f"a lead over the market has a standard error of about {lead_error:.2f} "
+                "(buy-only books all move with the market, so far less than a Sharpe ratio "
+                "on its own)"
+                if lead_error is not None
+                else f"a Sharpe has a standard error of about {dev_error:.2f}"
+            )
             search = (
-                f"On that window ({dev_days} trading days) a Sharpe has a standard error of "
-                f"about {dev_error:.2f}, and the best of {len(tries)} tries with no real edge "
-                f"would still come out about {luck:.2f} above the typical one (less if the "
-                "tries are variations of one idea)."
+                f"On that window ({dev_days} trading days) {scale}, and the best of "
+                f"{len(tries)} tries with no real edge would still come out about {luck:.2f} "
+                "above the typical one (less if the tries are variations of one idea)."
             )
         before = earlier_search(session, dev_days)
         longer = (
@@ -760,6 +772,14 @@ def _dev_periods_line(session: Session) -> str:
     )
 
 
+def costs_line(session: Session) -> str:
+    """What a trade costs in this session's backtests, for the head of the report."""
+    note = session.backend.cost_note
+    if not note:
+        return "the same for every stock (the referee's flat rate per dollar traded)."
+    return f"by stock: {note}."
+
+
 def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
     cfg, splits, budget = session.config, session.splits, session.budget
     outcome = outcome or {}
@@ -784,7 +804,9 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
+        f"- Book: {rules_text(cfg.book, None)}. Baseline: {baseline_label(baseline, cfg.book)}.",
         f"- Company financials: {financials_line(session)}",
+        f"- Trading costs: {costs_line(session)}",
         f"- Splits: {splits.describe()}",
         f"- Dev periods: {_dev_periods_line(session)}",
         f"- Model: {cfg.model}",
@@ -836,6 +858,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     )
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
+    lines += trade_rules_section(session, order, baseline)
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
     left_out = [record for run_id, record in all_runs.items() if run_id not in runs]
     lines += _trust_section(session, order, baseline, splits.test_start, left_out)
@@ -873,11 +896,13 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         if baseline is not None and best.run_id != baseline.run_id:
             lines.append(
                 f"Best on dev: **{best.run_id}** with {metric} {_num(best.metric(metric))}, "
-                f"against {_num(baseline.metric(metric))} for the 12-1 momentum baseline "
-                f"({baseline.run_id})."
+                f"against {_num(baseline.metric(metric))} for the baseline "
+                f"({baseline_label(baseline)}, {baseline.run_id})."
             )
         elif baseline is not None:
-            lines.append("Nothing tried so far beats the 12-1 momentum baseline on dev.")
+            lines.append(
+                f"Nothing tried so far beats the baseline ({baseline_label(baseline)}) on dev."
+            )
         lines.append("")
         lines += _period_table(session, order, baseline, metric, "dev")
 

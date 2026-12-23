@@ -78,6 +78,7 @@ def test_full_session_with_guards(tmp_path):
         "Grep",
         "mcp__quant__load_data",
         "mcp__quant__train_model",
+        "mcp__quant__trade_rules",
         "mcp__quant__blend",
         "mcp__quant__evaluate",
         "mcp__quant__read_research_log",
@@ -247,6 +248,51 @@ def test_recall_puts_earlier_research_in_front_of_the_researcher(tmp_path):
     assert "It was shown to the researcher (`--recall`)." in report
     assert "- Reading list: given to the researcher (`--references`)." in report
     assert "memory/strategies/first_r002.py" in report
+
+
+def test_a_buy_only_session_trades_scores_by_other_rules(tmp_path):
+    summary = run_scenario("buy_only", tmp_path)
+    results = [r[0] if r else None for r in summary["tool_results"]]
+    seen = summary["seen"]
+    assert "This is a buy-only session" in seen and "The bar is the market itself." in seen
+    assert "mcp__quant__trade_rules" in summary["tools_offered"]
+
+    # The model is scored with the standard buy-only book, next to the market.
+    assert "Trained r002" in results[3]["text"]
+    scored = results[4]["text"]
+    assert "Trade rules: buy-only: holds the top 20% of the ranking" in scored
+    assert "Against the market (r001, every stock in equal amounts)" in scored
+    assert "Baseline r001 (the market: every stock on the list held in equal amounts)" in scored
+
+    # The same scores by other rules are a run of their own and a try.
+    made = results[5]["text"]
+    assert not results[5]["is_error"], made
+    assert "Made r003: the scores of r002, traded by other rules." in made
+    assert "Same scores under r002's rules" in made and "2/4 training runs used" in made
+    # A setting that is not the researcher's is refused by the tool's schema; nothing is made.
+    assert results[6]["is_error"] and results[7]["is_error"]
+    assert "market baseline" in results[7]["text"]
+    assert "(scores of r002)" in results[8]["text"]
+    assert summary["runs"] == ["r001", "r002", "r003"] and summary["runs_used"] == 2
+    rules, based_on = summary["trade_rules"]["r003"]
+    assert based_on == "r002" and rules["hold"] == 0.4 and rules["rebalance_every"] == 5
+    assert rules["side"] == "long_only" and summary["trade_rules"]["r002"] == [None, None]
+
+    # Only the wider book beat the market on dev. It went to validation with its
+    # own rules, the market with its own, and the auditor was told how it traded.
+    assert summary["outcome"]["audit"]["targets"] == ["r003"]
+    assert sorted(summary["validation_rules"]) == ["r001", "r003"]
+    assert summary["validation_rules"]["r003"] == rules
+    assert summary["validation_rules"]["r001"]["hold"] == 1.0
+    audit = summary["audit"]
+    assert list(audit["records"]) == ["r003"]
+    assert "This was a buy-only session." in audit["seen"]
+    assert "it trades the stored scores of r002" in audit["seen"]
+    assert "momentum over two years" not in audit["seen"] and "trade weekly" not in audit["seen"]
+    report = summary["report"]
+    assert "- Book: buy-only" in report and "## How the scores are traded" in report
+    assert "| r003 | validation | 5 |" in report
+    assert "It trades the stored scores of r002." in report
 
 
 def test_dollar_budget_stops_the_session(tmp_path):

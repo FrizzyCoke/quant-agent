@@ -387,6 +387,59 @@ def test_adding_financials_leaves_the_prices_untouched(prices_only, cache_dir, t
         load_fundamentals(include_test=True)
 
 
+def test_financials_can_be_added_to_a_cache_built_before_dollar_volume_was_stored(
+    prices_only, raw, cache_dir, tmp_path, monkeypatch
+):
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    # The cache as an earlier version of the build wrote it: the same rows and
+    # prices, volume adjusted for splits only, no dollar_volume column, and a
+    # meta.json that says nothing about either.
+    old, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(old.drop(columns=store.DOLLAR_VOLUME_COLUMN), cache_dir)
+    meta = store.read_meta()
+    for name in ("volume", "dollar_volume_least_traded", "dollar_volume_middle"):
+        del meta[name]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    assert add(folder) == 0
+    assert price_files(cache_dir) == before
+    assert store.DOLLAR_VOLUME_COLUMN not in load_prices().columns
+    added = load_fundamentals()
+
+    other = tmp_path / "other_cache"
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(other))
+    assert run(raw, "--fundamentals") == 0
+    pd.testing.assert_frame_equal(load_fundamentals(), added)
+
+
+def test_a_cache_with_dollar_volume_that_does_not_state_its_volume_is_refused(
+    prices_only, raw, cache_dir, tmp_path, capsys
+):
+    """A cache of an unfinished version: the column is there, volume is on the old basis."""
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    half, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(half, cache_dir)
+    meta = store.read_meta()
+    del meta["volume"]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
+    assert store.has_dollar_volume() and not store.volume_matches_prices()
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    capsys.readouterr()
+    assert add(folder) == 2
+    said = capsys.readouterr().err
+    assert "unfinished version" in said and "downloaded again" not in said
+    assert f"--skip-download --fundamentals --size {SIZE} --watchlist {WATCHLIST}" in said
+    assert price_files(cache_dir) == before and not store.has_fundamentals()
+
+
 def test_adding_and_building_together_give_the_same_tables(
     prices_only, raw, cache_dir, tmp_path, monkeypatch
 ):
@@ -417,6 +470,8 @@ def test_financials_are_not_added_to_prices_from_other_files(
     assert add(folder) == 2
     err = capsys.readouterr().err
     assert "do not give the prices that are in the cache" in err and "nothing was written" in err
+    # The way out keeps the list the cache was built with, whatever today's default is.
+    assert f"--fundamentals --size {SIZE} --watchlist {WATCHLIST}" in err
     assert not store.has_fundamentals() and price_files(cache_dir) == before
     assert "fundamentals" not in store.read_meta()
 
