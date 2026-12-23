@@ -48,6 +48,11 @@ What it relies on:
   (one sentence on when a report reaches a row). ``meta.json`` names their
   source under ``fundamentals``. The events are the same with ``events`` in
   place of ``fundamentals``.
+* For daily predictions only (``agent.predict``): ``data.loader.load_recent(
+  table, tickers=None, start=None)`` returns a cached table (``"prices"`` or
+  the name of a group) up to its latest day, test period included, and
+  ``referee.splits.live_period(day)`` says which window the model that makes
+  the scores of a day after validation is fitted on. Neither scores anything.
 """
 
 from __future__ import annotations
@@ -158,6 +163,12 @@ class Backend:
     # their switch (``agent.column_groups``). A session reads one only when
     # it asks for it.
     groups: dict[str, ColumnGroup] = field(default_factory=dict)
+    # For daily predictions only (``agent.predict``): reads a cached table up
+    # to its latest day, test period included, as inputs; and says which
+    # walk-forward period a day after validation falls in. None when the data
+    # layer or the referee has no such function.
+    recent_fn: Callable[..., pd.DataFrame] | None = None
+    live_period_fn: Callable[[Any], dict[str, Any]] | None = None
 
     @property
     def has_fundamentals(self) -> bool:
@@ -282,6 +293,83 @@ class Backend:
             )
         return prices.join(table.reindex(prices.index))
 
+    def load_recent_prices(
+        self,
+        tickers: list[str] | None = None,
+        start: str | None = None,
+        universe: str = DEFAULT_UNIVERSE,
+        groups: tuple[str, ...] = (),
+    ) -> pd.DataFrame:
+        """The panel of ``load_prices`` carried on to the latest day in the cache.
+
+        The rows after validation lie in the sealed test period. They are
+        returned here as inputs for a prediction and for nothing else: to
+        build the features of the latest day, and to fit the model again
+        when its turn comes. Nothing that calls this may score a prediction
+        on them; this class still has no way to (``evaluate`` and ``window``
+        refuse the test split). Only ``agent.predict`` calls it, and every
+        read of a sealed file is written to the cache's access log.
+        """
+        if self.recent_fn is None:
+            raise BackendError(
+                "this backend was not given the data layer's load_recent, which only daily "
+                "predictions (agent.predict) read the latest prices with"
+            )
+        if universe not in UNIVERSE_CHOICES:
+            raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
+        self.check_date(start, "start")
+        unknown = sorted(set(groups) - set(COLUMN_GROUPS))
+        if unknown:
+            raise ValueError(f"groups must be among {COLUMN_GROUPS}, got {unknown}")
+        prices = validate_prices(self.recent_fn("prices", tickers=tickers, start=start))
+        names = prices.index.get_level_values("ticker")
+        member = {ticker: bool(self.in_group_fn(ticker, universe)) for ticker in names.unique()}
+        outside = sorted(ticker for ticker, inside in member.items() if not inside)
+        if tickers is not None and outside:
+            raise ValueError(f"{outside} are not {universe}")
+        if outside and len(outside) == len(member):
+            raise BackendError(f"the price data holds no {universe}")
+        prices = prices[names.isin([ticker for ticker, inside in member.items() if inside])]
+        for key in COLUMN_GROUPS:
+            if key not in groups:
+                continue
+            spec = SPECS[key]
+            if key not in self.groups:
+                raise BackendError(
+                    f"the model that is followed reads the {spec.label}, and the price cache "
+                    f"the predictions are made from has none. They are built with: {spec.build}."
+                )
+            table = self.recent_fn(key, tickers=tickers, start=start)
+            if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
+                raise BackendError(f"the {spec.label} must be a frame indexed by (date, ticker)")
+            clash = sorted(set(map(str, table.columns)) & set(map(str, prices.columns)))
+            if clash:
+                raise BackendError(f"the {spec.label} repeat columns already in the panel: {clash}")
+            if not prices.index.isin(table.index).all():
+                raise BackendError(
+                    f"the {spec.label} in the cache were built for other prices than the ones in "
+                    f"it now. Build them again: {spec.build}."
+                )
+            prices = prices.join(table.reindex(prices.index))
+        return prices
+
+    def live_period(self, day: Any) -> Period:
+        """The walk-forward period a day after validation falls in, as ``Period``.
+
+        The model that makes the scores of ``day`` is fitted on everything up
+        to its ``fit_end``. For daily predictions; nothing is scored there.
+        """
+        if self.live_period_fn is None:
+            raise BackendError(
+                "the referee's splits have no live_period, which says what a model that is "
+                "followed day by day is fitted on"
+            )
+        try:
+            part = self.live_period_fn(day)
+            return Period(_iso(part["fit_end"]), _iso(part["start"]), _iso(part["end"]))
+        except (KeyError, TypeError) as exc:
+            raise BackendError(f"referee.splits.live_period is not as expected: {exc!r}") from exc
+
     def window(self, split: str) -> tuple[pd.Timestamp, pd.Timestamp]:
         """Inclusive bounds of the two windows this backend can score."""
         if split == "dev":
@@ -387,12 +475,16 @@ def read_splits(referee_splits: Any = None) -> Splits:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
 
 
-def load_backend(demo_cache: Path | None = None) -> Backend:
+def load_backend(demo_cache: Path | None = None, *, with_recent: bool = False) -> Backend:
     """Wire up the data layer and the referee.
 
     With ``demo_cache`` set, simulated prices are written there and the data
     layer is pointed at them for this process. The loader and the referee are
     the real ones either way.
+
+    ``with_recent`` is for ``agent.predict`` alone: it gives the backend the
+    function that reads prices up to the latest day, test period included, as
+    inputs for a prediction. A research session's backend does not have it.
     """
     try:
         import importlib
@@ -498,4 +590,6 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         changing_list=changing_list,
         cost_note=cost_note,
         groups=groups,
+        recent_fn=getattr(loader, "load_recent", None) if with_recent else None,
+        live_period_fn=getattr(referee_splits, "live_period", None),
     )

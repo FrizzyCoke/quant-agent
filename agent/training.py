@@ -36,7 +36,7 @@ from .isolated import is_off
 from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
-from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
+from .runner import DEV_PREDICTIONS, ID_ORDER, VALIDATION_PREDICTIONS
 from .session import Session
 from .strategy_check import StrategyError, check_source
 
@@ -494,6 +494,7 @@ def dev_job(
     horizon: int,
     smooth_halflife: float,
     isolation: str | None = None,
+    id_order: str = ID_ORDER,
 ) -> dict[str, Any]:
     """The job file of the dev phase of a training run: what the runner is told.
 
@@ -502,6 +503,10 @@ def dev_job(
     it the way ``train`` did: the same periods, the same seed, the same places
     out of reach. ``isolation`` is what ``isolation_setting()`` returned, read
     by the caller before anything is counted.
+    ``id_order`` is how the hidden ticker ids are dealt out: a run trained
+    before ids were keyed is fitted again with the order it had
+    (``train["id_order"]`` of its record), or its rows would be in another
+    order and a model that depends on row order would not come out the same.
     """
     job: dict[str, Any] = {
         "phase": "dev",
@@ -514,6 +519,7 @@ def dev_job(
         "horizon": horizon,
         "smooth_halflife": smooth_halflife,
         "seed": 0,
+        "id_order": id_order,
         "n_jobs": max(1, min(4, os.cpu_count() or 1)),
         "splits": {
             "train_start": session.splits.train_start,
@@ -646,6 +652,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     }
     train_info["duration_s"] = duration
     _warn_if_not_isolated(train_info.get("isolation"))
+    # How the hidden ids were dealt out, for whoever fits this run again.
+    train_info["id_order"] = ID_ORDER
     if ok:
         # Phase two: the same on validation, period by period, in a process
         # and a folder of its own. Whatever happens there is kept for

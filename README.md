@@ -5,7 +5,8 @@ The referee is the one fixed, trusted way to score a strategy. Milestone 2 is th
 agent** (`agent/`): an LLM that proposes ideas and trains small models on its own. The referee
 decides whether they are any good, and is built so that it is hard to fool by accident.
 
-Read-only research. Nothing here places trades.
+Read-only research. Nothing here places trades. The furthest it goes is writing down, each
+day, what a model you chose would hold next (`python -m agent.predict`).
 
 ```
 data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list),
@@ -15,6 +16,7 @@ referee/       locked splits, the sealed test period, evaluate(), the rules that
                positions, look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
 agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
+               and the daily predictions of a run you follow (agent/predict.py)
 tests/         hand-calculated checks of everything above
 settings.toml  the agent's run settings: model, budgets, shortlist size. Edit this one.
 .env.example   copy to .env and put the API key there (.env is not in git)
@@ -258,6 +260,29 @@ What the agent can and cannot do:
   anything, or reach validation or the test period. The researcher never sees its verdicts.
 
 Details, the full list of guards and their limits: [agent/README.md](agent/README.md).
+
+## Daily predictions
+
+```bash
+python -m agent.predict --workdir runs/real1 --run r012 --update   # once: choose the run
+python -m agent.predict --workdir runs/real1 --update              # every trading day after
+python -m agent.predict --workdir runs/real1 --status              # or --verify
+```
+
+(A workspace started with `--demo` has made-up prices that end in 2025: leave out `--update`
+and add `--as-of 2025-06-02` to say which day to pretend it is.)
+
+A backtest scores days that had already happened when the model was chosen. This command
+starts the one test that cannot have that flaw: each day it saves what the run you follow
+would hold next, before the close at which it would be traded, in a record that is only added
+to (`<workdir>/predictions/`). Nothing is bought or sold, and nothing is scored.
+
+It needs prices from the sealed test period, as inputs only. It reads them through a door of
+its own that leaves the seal in place and logs every read, never calls the referee, and keeps
+the scores of the latest day only, so nothing about 2024 onwards can be backtested through it.
+`--update` downloads the day's prices into a folder of its own (`data/live/`), so the research
+cache and every result made on it stay as they are. The whole of it, with the choices behind
+it and its limits, is in [agent/README.md](agent/README.md#daily-predictions-a-record-made-before-the-fact).
 
 ## Using the referee directly
 
@@ -575,6 +600,12 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
   how to get around it. `python -m data.download` prints data-check details for the open period
   only.
 - Every read of the sealed file is recorded in `data/cache/test_access_log.jsonl`.
+- One command reads the sealed files without unsealing: `python -m agent.predict`, which needs
+  the latest prices as inputs for tomorrow's prediction (`store.read_sealed_inputs`,
+  `loader.load_recent`). It scores nothing, and each of its reads is recorded in the access log
+  of the cache it read (`data/live/cache/test_access_log.jsonl` after `--update`) with the
+  purpose "inputs for daily predictions; nothing is scored". Everything that scores still goes
+  through the seal, and a research session is not handed this door.
 - Every call to `evaluate` is appended to `data/cache/evaluation_log.jsonl` with the split, the
   time, the headline numbers and a fingerprint of the predictions:
 

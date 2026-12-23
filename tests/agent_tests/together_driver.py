@@ -27,7 +27,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parent)]
 
-from agent import ablation  # noqa: E402
+from agent import ablation, predict  # noqa: E402
 from agent.keepgoing import render_tried, so_far  # noqa: E402
 from agent.library import attach  # noqa: E402
 from agent.report import build_report  # noqa: E402
@@ -261,6 +261,43 @@ def which_inputs_help(cfg, n_events: int) -> dict:
     }
 
 
+def daily_predictions(cfg, runs) -> dict:
+    """Follow two runs of the finished search day by day (agent/predict.py).
+
+    First the run that trades the trees by other rules, which reads every
+    group of columns and weighs by volatility; then, with a switch, the blend.
+    """
+
+    other_rules = next(run_id for run_id, record in runs.items() if record.based_on)
+    blend = next(run_id for run_id, record in runs.items() if record.blend is not None)
+    steps = [
+        ["--run", other_rules, "--as-of", "2025-06-02"],
+        ["--as-of", "2025-06-03"],
+        ["--run", blend, "--switch", "--as-of", "2025-06-04"],
+        ["--verify"],
+    ]
+    codes, printed = [], io.StringIO()
+    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+        for argv in steps:
+            codes.append(predict.main(["--workdir", str(cfg.workdir), *argv]))
+    folder = cfg.predictions_dir
+    picks = {
+        path.stem: predict.read_picks(path).to_dict("records")
+        for path in sorted((folder / predict.PICKS_DIR).glob("*.csv"))
+    }
+    return {
+        "codes": codes,
+        "printed": printed.getvalue(),
+        "other_rules": other_rules,
+        "blend": blend,
+        "following": predict.read_following(folder),
+        "earlier": sorted(path.name for path in (folder / predict.EARLIER_DIR).iterdir()),
+        "record": predict.read_record(folder),
+        "picks": picks,
+        "work_left": (cfg.state_dir / predict.WORK_DIR).exists(),
+    }
+
+
 AUDIT_WORDS = ("Scorer hindsight possible", "the result rests on announcement scores")
 HELD_BACK = ("sharpe", "sharpe_gross", "cagr", "max_drawdown", "ic")
 
@@ -364,6 +401,11 @@ def main() -> None:
     finally:
         mock.stop()
 
+    # What the search logged is read before the daily predictions are made,
+    # which must add nothing to it.
+    log_before = cfg.log_path.read_bytes()
+    predictions = None if real else daily_predictions(cfg, session.log.runs())
+    log_untouched = cfg.log_path.read_bytes() == log_before
     events = session.log.events()
     # Before the look at what a researcher is shown next, so that it covers this too.
     asked = which_inputs_help(cfg, n_events=len(events))
@@ -438,6 +480,8 @@ def main() -> None:
             for path in cfg.memory_dir.glob("workspaces/*.json")
         ],
         "ablation": asked,
+        "predictions": predictions,
+        "log_untouched": log_untouched,
     }
     print("E2E_SUMMARY " + json.dumps(summary, default=str))
 

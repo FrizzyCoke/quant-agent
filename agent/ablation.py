@@ -114,7 +114,13 @@ from .research_log import (
     on_data,
     ranked,
 )
-from .runner import DEV_PREDICTIONS, PRICE_COLUMNS, UNIVERSE_COLUMN, smooth_scores
+from .runner import (
+    DEV_PREDICTIONS,
+    OLD_ID_ORDER,
+    PRICE_COLUMNS,
+    UNIVERSE_COLUMN,
+    smooth_scores,
+)
 from .session import Session
 from .settings import SettingsError, env_file, find_settings, load_settings
 from .strategy_check import StrategyError, check_source
@@ -511,6 +517,9 @@ class Study:
         # session trades: the referee's own, long the upper half and short the lower.
         self.rank_rules = dict(LONG_SHORT_PLAIN)
         self.same_book = self.rules is None or self.rules == self.rank_rules
+        # Read once, before anything is trained or counted: a misspelt value
+        # of QUANT_AGENT_ISOLATION ends the command, it does not fail every variant.
+        self.isolation = isolation_setting()
 
     # -- training ---------------------------------------------------------------
     def _member_key(self, member: RunRecord, variant: Variant) -> str:
@@ -556,7 +565,10 @@ class Study:
             target=member.target,
             horizon=int(member.horizon),
             smooth_halflife=float(member.smooth_halflife),
-            isolation=isolation_setting(),
+            isolation=self.isolation,
+            # The order the run's rows had when it was trained: a run from
+            # before hidden ids were keyed has the order of that time.
+            id_order=str((member.train or {}).get("id_order") or OLD_ID_ORDER),
         )
         # The ticker labels the run had: the same rows in the same order.
         result, duration = _run_phase(job, cfg.train_timeout_s, ticker_seed(self.session, code))

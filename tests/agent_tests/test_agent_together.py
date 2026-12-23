@@ -6,8 +6,9 @@ against the market, a search that keeps going over two rounds, company
 financials, events and announcement scores read by one strategy file, a model
 the researcher wrote itself, a blend, other trade rules for a model it already
 has, then the one look at validation and the audit, with the guards against
-look-ahead in force for every run, and afterwards the report on which inputs
-the chosen model uses. The researcher is a script
+look-ahead in force for every run, after it the daily predictions of two of
+its runs, and the report on which inputs the chosen model uses. The
+researcher is a script
 (together_driver.py). No API key and no network. Set AGENT_SKIP_E2E=1 to skip.
 """
 
@@ -40,7 +41,7 @@ def summary(tmp_path_factory) -> dict:
         env=clean_env(tmp_path),
         capture_output=True,
         text=True,
-        timeout=900,
+        timeout=1800,
     )
     return summary_of(done)
 
@@ -331,3 +332,59 @@ def test_the_ablation_takes_the_chosen_run_apart_and_touches_only_dev(summary):
     assert len(figures) >= 12
     leaked = sorted(figure for figure in figures - on_dev if figure in view)
     assert leaked == [], leaked
+
+
+def test_runs_of_that_session_are_followed_day_by_day(summary):
+    """Daily predictions (agent/predict.py) for a run that reads every group of
+    columns and trades by rules of its own, then for the blend."""
+    made = summary["predictions"]
+    assert made["codes"] == [0, 0, 0, 0], made["printed"]
+    assert summary["log_untouched"] and not made["work_left"]
+    kinds = [(e["kind"], e["run"], e.get("signal_date")) for e in made["record"]]
+    assert kinds == [
+        ("follow", made["other_rules"], None),
+        ("picks", made["other_rules"], "2025-06-02"),
+        ("picks", made["other_rules"], "2025-06-03"),
+        ("follow", made["blend"], None),
+        ("picks", made["blend"], "2025-06-04"),
+    ]
+    assert all(e["on_time"] for e in made["record"] if e["kind"] == "picks")
+    assert "is as it was written" in made["printed"]
+    assert made["earlier"] == [f"01-{made['other_rules']}"]
+
+    # The blend is followed with the session's data, book and members.
+    following = made["following"]
+    assert following["run"] == made["blend"] and following["segment"] == 2
+    assert following["book"] == "long_only" and following["rules"]["hold"] == 0.2
+    assert following["data"]["groups"] == ["fundamentals", "events", "announcements"]
+    assert following["data"]["demo"] is True
+    members = [part["run"] for part in following["recipe"]["components"]]
+    assert members == ["r002", "r003", "r004"]
+    assert [part["model"] for part in following["recipe"]["components"]] == [
+        "lightgbm",
+        "custom",
+        "signal",
+    ]
+    # Each was checked against the scores it stored in validation when it was
+    # trained: the path that makes tomorrow's scores is the one that was tested.
+    assert following["check"]["status"] == "passed", following["check"]
+    assert following["check"]["rank_correlation"] > 0.999
+    assert "Check passed" in made["printed"]
+
+    # The run with rules of its own: three tenths of the names, kept to half,
+    # weighed by rank and by volatility, looked at every fifth day.
+    first, second = made["picks"]["2025-06-02"], made["picks"]["2025-06-03"]
+    held = [row for row in first if row["weight"] > 0]
+    assert 3 <= len(held) <= 6 and abs(sum(row["weight"] for row in held) - 1) < 1e-6
+    assert len({round(row["weight"], 6) for row in held}) > 1  # not equal amounts
+    assert all(row["action"] == "buy" and row["previous_weight"] == 0 for row in held)
+    # The day after is not a day the ranking is looked at: the book stands.
+    then = {row["ticker"]: row for row in second}
+    assert all(abs(then[row["ticker"]]["weight"] - row["weight"]) < 1e-9 for row in held)
+    assert {row["action"] for row in second if row["weight"] > 0} == {"hold"}
+    # The blend starts from an empty book, by the standard rules: equal amounts.
+    third = [row for row in made["picks"]["2025-06-04"] if row["weight"] > 0]
+    assert len({round(row["weight"], 6) for row in third}) == 1
+    assert all(row["action"] == "buy" and row["previous_weight"] == 0 for row in third)
+    for word in ("sharpe", "Sharpe", "return of", "validation result"):
+        assert word not in made["printed"], word

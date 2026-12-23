@@ -46,6 +46,14 @@ backtest, and ``evaluate`` reports the result of the whole and of each period.
 Refitting inside validation uses validation-period prices to fit the model of
 its second period. That is not a leak: every score still comes from a model
 that saw only earlier days, which is all the split ever promised.
+
+After validation
+----------------
+A strategy that is followed day by day (``agent/predict.py``) is fitted by the
+same rule, carried on past the start of test: again on 1 January of every
+second year, on everything up to ``PURGE_DAYS`` before that day
+(``live_period``). That is a rule for fitting, not a window for scoring:
+``test`` is still one sealed period, and nothing here scores it.
 """
 
 from __future__ import annotations
@@ -92,6 +100,10 @@ WALKED = tuple(REFIT_DATES)
 assert all(REFIT_DATES[name][0] == _STARTS[name] for name in WALKED)
 assert all(list(days) == sorted(set(days)) for days in REFIT_DATES.values())
 
+# From the start of test on, a model that is in use is fitted again every this
+# many years, as it was through dev and validation (see ``live_period``).
+LIVE_REFIT_YEARS = 2
+
 
 def split_bounds(split: str) -> tuple[pd.Timestamp, pd.Timestamp | None]:
     """Inclusive (start, end) of a split or train part. The test split has no end (None)."""
@@ -128,6 +140,37 @@ def walk_forward(split: str) -> list[dict[str, pd.Timestamp]]:
         {"fit_end": fit_end_before(start), "start": start, "end": end}
         for start, end in zip(starts, ends, strict=True)
     ]
+
+
+def live_period(day) -> dict[str, pd.Timestamp]:
+    """The walk-forward period that ``day`` falls in, for a day from ``TEST_START`` on.
+
+    The rule of dev and validation, carried on: a model is fitted again every
+    ``LIVE_REFIT_YEARS`` years, counted from ``TEST_START``, on everything
+    from the start of train up to ``PURGE_DAYS`` before that day, and makes
+    the scores until the next such day. Returns ``fit_end``, ``start`` and
+    ``end`` (inclusive) like ``walk_forward``.
+
+    This says which model makes the scores of a day when a strategy is
+    followed in real time (``agent/predict.py``). It is not a window that is
+    scored: nothing in the referee scores days after validation while the
+    test period is sealed.
+
+    >>> {k: v.date().isoformat() for k, v in live_period("2026-12-23").items()}
+    {'fit_end': '2025-11-26', 'start': '2026-01-01', 'end': '2027-12-31'}
+    """
+    day = pd.Timestamp(day).normalize()
+    if pd.isna(day) or day < TEST_START:
+        raise ValueError(
+            f"only days from {TEST_START.date()} on have a live period; earlier days belong "
+            "to train and validation"
+        )
+    steps = 0
+    while TEST_START + pd.DateOffset(years=LIVE_REFIT_YEARS * (steps + 1)) <= day:
+        steps += 1
+    start = TEST_START + pd.DateOffset(years=LIVE_REFIT_YEARS * steps)
+    later = TEST_START + pd.DateOffset(years=LIVE_REFIT_YEARS * (steps + 1))
+    return {"fit_end": fit_end_before(start), "start": start, "end": later - pd.Timedelta(days=1)}
 
 
 def periods(split: str) -> list[tuple[pd.Timestamp, pd.Timestamp | None]]:

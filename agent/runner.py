@@ -20,11 +20,19 @@ of train up to a purge gap before the period, and that model makes the scores
 of that period only. The features are built once; only the fitting is
 repeated.
 
+There is a third kind of job, ``live``, which is no part of a training run:
+it makes the scores of the latest days for a run that is followed day by day
+(``agent/predict.py``). It is the same code with one period, and it is the
+only job whose prices reach into the test period. It checks no outcome and
+reports no figure of how the fit did: only the scores, and how many rows
+they were fitted on.
+
 What this process enforces:
 
-* It is handed prices that stop at the end of validation, and in the dev
-  phase drops everything after dev before any strategy code runs. Test-period
-  data is never in its memory.
+* In a training run it is handed prices that stop at the end of validation,
+  and in the dev phase drops everything after dev before any strategy code
+  runs. Test-period data is never in its memory. (Only a ``live`` job, which
+  no research session can start, is handed later prices.)
 * Strategy code never sees a real ticker. Tickers are relabelled with opaque
   ids before ``build_features`` runs and put back when the scores are stored,
   so code cannot favour names its author remembers doing well.
@@ -66,6 +74,7 @@ What this process enforces:
 from __future__ import annotations
 
 import builtins
+import hashlib
 import importlib
 import inspect
 import itertools
@@ -110,7 +119,20 @@ MIN_TRAIN_ROWS = 200
 PHASES = ("dev", "validation")
 DEV_PREDICTIONS = "dev_predictions.parquet"
 VALIDATION_PREDICTIONS = "validation_predictions.parquet"
-PREDICTION_FILES = {"dev": DEV_PREDICTIONS, "validation": VALIDATION_PREDICTIONS}
+# A third kind of job, which is no part of a training run and of no research
+# session: "live" makes the scores of the latest days of a price panel, for a
+# configuration that is followed day by day (agent/predict.py). The same
+# features, labels, fit and smoothing as the two phases above, one period,
+# no outcome anywhere: there is nothing after the last day to check a score
+# against, so the replay checks, which the code passed when it was trained,
+# are not repeated, and no figure of how the fit did is worked out.
+LIVE_PHASE = "live"
+LIVE_PREDICTIONS = "live_predictions.parquet"
+PREDICTION_FILES = {
+    "dev": DEV_PREDICTIONS,
+    "validation": VALIDATION_PREDICTIONS,
+    LIVE_PHASE: LIVE_PREDICTIONS,
+}
 # Early stopping of the built-in neural net (see ``HoldoutMLP``): the share of
 # the days, the last ones, that are held out to watch; how many epochs without
 # improvement end the training; the improvement that counts, in R squared; and
@@ -1070,7 +1092,35 @@ def smooth_scores(scores: pd.Series, halflife: float) -> pd.Series:
     return smoothed.reindex(scores.index).where(scores.notna())
 
 
-def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[str, str]]:
+# How the hidden ids are dealt out. "keyed": by a keyed hash of each name, so
+# that the order of two names does not depend on the others. "whole_list": one
+# shuffle of the whole list, which is how runs were made before the daily
+# predictions needed the other; kept so that such a run can be fitted again
+# exactly as it was.
+ID_ORDER = "keyed"
+# How ids were dealt before: a run whose record names no order had this one.
+OLD_ID_ORDER = "whole_list"
+ID_ORDERS = (ID_ORDER, OLD_ID_ORDER)
+
+
+def shuffled_places(names: list[Any], seed: int, kind: str = "ticker") -> np.ndarray:
+    """A place for each name, 0 to n-1, in an order decided by ``seed``.
+
+    The order is that of a keyed hash of each name on its own. Unlike a
+    permutation drawn for the whole list, it does not change for the names
+    that are there when another is added or one is taken away: they keep
+    their order, and only their place numbers move up or down to make room.
+    """
+    keys = [hashlib.sha256(f"{seed}\n{kind}\n{name}".encode()).digest() for name in names]
+    by_key = sorted(range(len(names)), key=lambda i: (keys[i], str(names[i])))
+    places = np.empty(len(names), dtype="int64")
+    places[by_key] = np.arange(len(names))
+    return places
+
+
+def hide_tickers(
+    prices: pd.DataFrame, seed: int, id_order: str = ID_ORDER
+) -> tuple[pd.DataFrame, dict[str, str]]:
     """Relabel tickers with opaque ids. Returns the panel and the way back.
 
     Which ticker gets which id is a shuffle decided by ``seed``, which the
@@ -1079,25 +1129,41 @@ def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[st
     ones, and no file can know them in advance. The codes of the sector and
     industry columns, when there are any, are reshuffled the same way
     (``hide_labels``).
+
+    The rows of the panel are sorted by these ids, and a model that is fitted
+    row by row (trees, a neural net) depends on that order. So the shuffle is
+    one in which the order of two tickers does not depend on which other
+    tickers the panel holds (``shuffled_places``): a stock that is added to
+    the data later slots in between the others without moving them, and a
+    model fitted again on the same rows comes out the same. ``id_order``
+    ``"whole_list"`` is the shuffle runs were made with before that
+    (``ID_ORDERS``), for fitting such a run again as it was.
     """
+    if id_order not in ID_ORDERS:
+        raise ValueError(f"id_order must be one of {ID_ORDERS}, got {id_order!r}")
     tickers = sorted(prices.index.get_level_values("ticker").unique())
-    order = np.random.default_rng(seed).permutation(len(tickers))
+    if id_order == ID_ORDER:
+        order = shuffled_places(tickers, seed)
+    else:
+        order = np.random.default_rng(seed).permutation(len(tickers))
     width = max(3, len(str(len(tickers))))
     alias = {
         ticker: f"id{position:0{width}d}" for ticker, position in zip(tickers, order, strict=True)
     }
     hidden = prices.rename(index=alias, level="ticker").sort_index()
-    return hide_labels(hidden, seed), {hidden_id: ticker for ticker, hidden_id in alias.items()}
+    way_back = {hidden_id: ticker for ticker, hidden_id in alias.items()}
+    return hide_labels(hidden, seed, id_order), way_back
 
 
-def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
+def hide_labels(prices: pd.DataFrame, seed: int, id_order: str = ID_ORDER) -> pd.DataFrame:
     """Reshuffle the codes of the sector and industry columns, when the panel has them.
 
     A sector's code would otherwise be the same in every file, and a
     researcher who knows which sectors did well could pick them out by
     number. After the shuffle the number itself says nothing: the same rows
     share a code as before, which code it is depends on ``seed`` like the
-    ticker ids do, and a missing label stays missing. What the shuffle
+    ticker ids do (and, like them, the order of two codes does not depend on
+    which other codes the panel holds), and a missing label stays missing. What the shuffle
     cannot hide is what a group looks like (how many companies it has, how
     they move), so code can still tell groups apart by their data; that is
     left to the researcher's rules and the auditor, as with the ticker ids.
@@ -1112,7 +1178,10 @@ def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
         values = prices[name].to_numpy(dtype="float64", copy=True)
         known = ~np.isnan(values)
         codes = np.unique(values[known])
-        shuffled = np.random.default_rng([seed, position + 1]).permutation(len(codes))
+        if id_order == ID_ORDER:
+            shuffled = shuffled_places([repr(float(code)) for code in codes], seed, name)
+        else:
+            shuffled = np.random.default_rng([seed, position + 1]).permutation(len(codes))
         values[known] = shuffled[np.searchsorted(codes, values[known])]
         prices[name] = values.astype(prices[name].dtype)
     return prices
@@ -1234,6 +1303,8 @@ def read_periods(job: dict[str, Any], phase: str) -> list[Stretch]:
     """
     splits = job["splits"]
     listed = (job.get("periods") or {}).get(phase)
+    if phase == LIVE_PHASE and (not listed or len(listed) != 1):
+        raise ValueError("a live job names its one period: the days to score and the fit's end")
     if not listed:
         if phase == "dev":
             listed = [
@@ -1338,8 +1409,9 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     out_dir = Path(job["out_dir"])
     splits = job["splits"]
     phase = job.get("phase", "dev")
-    if phase not in PHASES:
-        raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
+    if phase not in (*PHASES, LIVE_PHASE):
+        raise ValueError(f"phase must be one of {(*PHASES, LIVE_PHASE)}, got {phase!r}")
+    live = phase == LIVE_PHASE
     model = job["model"]
     horizon = int(job["horizon"])
     target = job["target"]
@@ -1354,7 +1426,9 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
 
     # From here on every ticker is an opaque id; the real names come back
     # only when the scores are written, after the strategy code has finished.
-    prices, real_ticker = hide_tickers(pd.read_parquet(job["prices_path"]), ticker_seed)
+    prices, real_ticker = hide_tickers(
+        pd.read_parquet(job["prices_path"]), ticker_seed, str(job.get("id_order") or ID_ORDER)
+    )
     if phase == "dev":
         # Everything after dev is dropped before any strategy code runs:
         # whatever this process reports, an error message included, cannot
@@ -1362,6 +1436,10 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         if score_end > train_end:
             raise ValueError("a dev period ends after the end of train")
         prices = prices[prices.index.get_level_values("date") <= train_end]
+    if live:
+        # The scores are for the last days of the panel. Anything after them
+        # could only be a mistake of the caller's, and is not looked at.
+        prices = prices[prices.index.get_level_values("date") <= score_end]
     source = Path(job["strategy_path"]).read_text(encoding="utf-8")
     code = compile_strategy(source)
 
@@ -1370,7 +1448,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     for period in periods:
         n_fit = int(((days >= train_start) & (days <= period.fit_end)).sum())
         n_scored = int(((days >= period.start) & (days <= period.end)).sum())
-        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < MIN_SCORED_DAYS:
+        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < (1 if live else MIN_SCORED_DAYS):
             raise RuntimeError(
                 f"not enough data for the period from {period.start.date()}: {n_fit} days to "
                 f"fit on, {n_scored} {phase} days"
@@ -1383,10 +1461,12 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     # of the features gets a process of its own, and those are all started
     # now, before any strategy code has run: a process started later would
     # carry whatever that code had left behind.
-    secret_cuts = replay_cut_dates(days, periods, ticker_seed)
+    # A live fit (the daily predictions) computes its features once, in a
+    # process of its own like any other, and is cut nowhere: see below.
+    secret_cuts = [] if live else replay_cut_dates(days, periods, ticker_seed)
     fixed_cuts = [
         cut
-        for cut in fixed_cut_dates(days, first_fit_days)
+        for cut in ([] if live else fixed_cut_dates(days, first_fit_days))
         if days[0] <= cut < days[-1] and cut not in secret_cuts
     ]
     # In the order they will be asked for, which is the order spawned workers
@@ -1423,7 +1503,9 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     features = rebuild.full()
     names = list(features.columns)
 
-    n_cuts = check_no_lookahead(rebuild, prices, features, fixed_cuts)
+    # A live fit is a recipe that has been through these checks twice already,
+    # on dev and on validation. It has nothing after its last day to hide.
+    n_cuts = 0 if live else check_no_lookahead(rebuild, prices, features, fixed_cuts)
     if phase == "dev":
         # A property of the code, not of the dates it is run on, so it is
         # tested once, where the researcher can be told. The validation phase
@@ -1602,6 +1684,34 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     for period, summary in zip(periods, fits, strict=True):
         inside = (scored_dates >= period.start) & (scored_dates <= period.end)
         summary["pred_days"] = int(scored_dates[inside & scores.notna().to_numpy()].nunique())
+
+    if live:
+        # Nothing here is compared with what happened next, and nothing is
+        # said about how the fit did: only what was made, and from what.
+        on_list = scores.notna().to_numpy()
+        if listed is not None:
+            on_list = on_list[listed[(dates >= score_start) & (dates <= score_end)]]
+        result = {
+            "phase": phase,
+            "features": names,
+            "n_features": len(names),
+            "n_train_rows": len(fitted.x_used),
+            "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
+            "n_pred_rows": int(scores.notna().sum()),
+            "pred_days": int(scores.dropna().index.get_level_values("date").nunique()),
+            f"{phase}_days": len(scored_days),
+            "pred_coverage": round(float(on_list.mean()), 4) if on_list.size else 0.0,
+            "fit_seconds": round(time.monotonic() - started, 2),
+            "params_used": params,
+            "periods": fits,
+            "isolation": rebuild.isolation,
+        }
+        stored = scores.rename("score").reset_index()
+        stored["ticker"] = stored["ticker"].map(real_ticker)
+        stored = stored.sort_values(["date", "ticker"], ignore_index=True)
+        stored.to_parquet(out_dir / PREDICTION_FILES[phase], index=False)
+        result["ok"] = True
+        return result
 
     def make_predictions(history: pd.DataFrame) -> pd.Series:
         """The scores from a price history: the unit the referee replays.

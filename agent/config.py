@@ -338,6 +338,13 @@ class AgentConfig:
     def report_path(self) -> Path:
         return self.workdir / "report.md"
 
+    # The record of daily predictions of the model that is followed here, for
+    # the human (see agent/predict.py). The agent has no file access here,
+    # and strategy code may not read it.
+    @property
+    def predictions_dir(self) -> Path:
+        return self.workdir / "predictions"
+
     def ensure_dirs(self) -> None:
         for path in (self.sandbox_dir / "strategies", self.runs_dir, self.prices_path.parent):
             path.mkdir(parents=True, exist_ok=True)
