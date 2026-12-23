@@ -68,6 +68,21 @@ universe = "stocks"
 # cache must have them (`python -m data.sharadar --add-fundamentals`). A
 # session with them counts as another dataset than one without.
 fundamentals = false
+# Give the researcher the company events next to the prices: days since the
+# company last announced results or reported another material event, how the
+# price reacted to the results, how many directors and officers bought or sold
+# its shares, as they were known on each day, and its sector and industry.
+# The cache must have them (`python -m data.sharadar --add-events`). Like the
+# financials, a session with them counts as another dataset than one without.
+events = false
+# Give the researcher the scores of company announcements next to the prices:
+# what a language model read in each company's results press release (tone,
+# surprise, outlook, hype, risk), as known on each day. The cache must have
+# them: `python -m data.edgar`, `python -m agent.text_scoring`, then
+# `python -m data.edgar --build`. The model that gave the scores may know how
+# these companies fared later, so a result that rests on them can look better
+# than it is; the report and the auditor say so. Another dataset, as above.
+announcements = false
 
 [audit]
 # A second model reviews the shortlist for leaks, snooping and bugs.

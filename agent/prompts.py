@@ -93,6 +93,108 @@ needs a mechanism of its own, not a fix. Do not single out companies by the size
 either: a threshold in dollars picks out names as surely as a ticker does.
 """
 
+# Added to the strategy file contract when the panel has the company events.
+EVENTS_RULES = """
+`prices` also has the company events, one column each, on the same rows:
+{columns}
+{rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
+you use the close of t. Source: {source}. What this means for your code:
+- The days_since_ columns count up by the calendar and drop back to a low number (the \
+calendar days since the filing: 1, or 3 after a weekend) on the trading day after a new \
+filing. They are blank when the company reported no such event in the last year, which is \
+the usual case for most kinds: read a blank as "no event". (A column is also blank where \
+the source knows nothing: in its first year, for a company it does not cover, and after its \
+last record.) Turn the column into a feature on purpose, such as an indicator \
+(`days_since_trouble <= 60`) or a decay (`np.exp(-days / 30)` with blanks as 0). What \
+becomes of a blank you leave in a feature depends on the model. linear, ridge, lasso, \
+elasticnet, mlp and custom models get the median of the day in its place, which says "an \
+event some typical time ago". lightgbm gets the blank as it is and may split on it. A signal \
+leaves the feature out of that ticker's average, and a ticker whose features are all blank \
+gets no score: a signal on a raw days_since_ column ranks only the few tickers with an event.
+- Events are rare. On most days most tickers have none of a kind, so a feature built on one \
+kind says something about few tickers, and a model can use it only next to features that cover \
+everyone. The counts (filings_90d and the insider_ columns) are zeros when nothing was \
+filed, and blank only where the source does not cover the company or the day.
+- earnings_reaction is a return. It is known from the trading day after the announcement and \
+repeats unchanged until the next one, about a quarter later. Whatever it says should fade over \
+weeks: use it together with days_since_earnings, and do not treat a reaction of three months \
+ago like one of yesterday.
+- Insider amounts in dollars are skewed and grow with the size of the company. Use the number \
+of people, or divide the dollars by the dollars traded (close * volume, averaged over some \
+months) or by marketcap when the panel has it, and rank or winsorise across the day's tickers. \
+Sales are common and mostly routine, because pay comes in shares. Purchases are rare.
+- sector and industry are for comparing a company with its peers: demean, rank or z-score a \
+feature within the group of the day, for example \
+`day = x.index.get_level_values("date")` and then \
+`x - x.groupby([day, prices["sector"]]).transform("mean")`. \
+Rows without a label drop out of such a group and need a fallback (the whole day's \
+cross-section), and so do groups of only a few tickers; industry is fine-grained, so prefer \
+sector unless the list is large. The codes are reshuffled for every strategy file and mean \
+nothing: never use one as a feature, compare it with a number, or treat one group differently \
+from another, whether you pick it by its code or by what its data looks like. These two \
+columns are the exception to the rule above: they are the labels companies carry today, set \
+back only where a change of industry is on record, so they are not strictly what was known on \
+the day. That is one more reason to use them for grouping and nothing else.
+- The records carry no text and no detail. One kind of event lumps different things together \
+(officer_change does not say who left or joined, agreement not what was agreed), so expect \
+weak and noisy signals.
+- The hindsight rule applies here as everywhere: take the direction of a signal from its \
+mechanism, as it would have been argued before the dev period, not from what you remember of \
+how such companies went on to do.
+"""
+
+# Added to the strategy file contract when the panel has the announcement scores.
+ANNOUNCEMENTS_RULES = """
+`prices` also has scores of the companies' own announcements, one column each, on the same rows:
+{columns}
+{rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
+you use the close of t. Source: {source}. What this means for your code:
+- What the numbers are. A language model read the press release of each announcement, with \
+the company's name, its stock symbol and the calendar years hidden as far as plain rules \
+can find them, and answered with whole numbers: tone, surprise and outlook from -2 to 2, \
+hype and risk from 0 to 2. They are one model's reading, coarse (three or five levels) and \
+noisy. Rank or z-score them across the day's tickers, and expect a weak signal.
+- This is the one group of columns made by a model that may know the future. The model that \
+gave the scores was trained on text written after most of these announcements, so it may \
+have recognised a company and its quarter in spite of the hiding, and scored the text with \
+what happened next in mind. Nothing in your code can detect or undo that. A dev result that \
+rests on these columns is weaker evidence than the same result from prices: say in the \
+hypothesis that the strategy uses them, keep them next to features that do not have this \
+problem, and when a run does well, train the same file without them once to see how much \
+of the result they carry.
+- The earn_text_ scores are those of the latest results announcement. They appear on the \
+trading day after it was filed and repeat unchanged until the next one, about a quarter \
+later. Whatever a text says should fade over weeks: use a score together with \
+earn_text_age (an indicator such as `earn_text_age <= 30`, or a decay such as \
+`np.exp(-age / 30)`), and do not treat a text of three months ago like one of yesterday.
+- Companies write about themselves, and nearly always favourably. The level of the tone says \
+less than how it compares: with the company's own last announcement (earn_text_tone_change), \
+with the other companies of the day, or with the hype in the same text.
+- Blanks. The earn_text_ score columns are blank when the company has not announced results \
+in the last months, and also when its latest announcement had no press release that could be \
+scored, while earn_text_age is still counted. If the list above has news_text_ columns: \
+their means are blank when there was no other announcement in the window, and \
+news_text_count is then 0. Every column is blank for a company whose announcements could \
+not be looked up. Decide on purpose what a blank becomes. Left in a feature, it depends on \
+the model: linear, ridge, lasso, elasticnet, mlp and custom models get the median of the \
+day in its place; lightgbm gets the blank as it is and may split on it; a signal leaves the \
+feature out of that ticker's average, and a ticker whose features are all blank gets no score.
+- If the panel also has the company events: earn_text_age and days_since_earnings count \
+from the same announcement and can differ by a day or two, because the two sources date a \
+filing differently around weekends and late filings. Use one of them, not their difference.
+- The hindsight rule applies with more force here than anywhere: take the direction of a \
+signal from its mechanism, as it would have been argued before the dev period (good news \
+that prices take in slowly, hype that disappoints later), and do not turn a sign around \
+because dev disagreed.
+"""
+
+# The text on each group of columns (agent/column_groups.py), by the name of its switch.
+GROUP_RULES = {
+    "fundamentals": FUNDAMENTALS_RULES,
+    "events": EVENTS_RULES,
+    "announcements": ANNOUNCEMENTS_RULES,
+}
+
 # Added when the researcher is shown the library (--recall).
 RECALL_RULES = f"""
 # Earlier research
@@ -251,19 +353,17 @@ def scoring_rules_for(session: Session) -> str:
     return LONG_SHORT_SCORING.format(rank_by=cfg.rank_by)
 
 
-def fundamentals_rules_for(session: Session) -> str:
-    """The part of the contract on company financials, or "" for a session without them."""
-    backend = session.backend
-    if not session.config.fundamentals or not backend.fundamentals_columns:
-        return ""
-    columns = "\n".join(
-        f"- {name}: {meaning}" for name, meaning in backend.fundamentals_columns.items()
-    )
-    return FUNDAMENTALS_RULES.format(
-        columns=columns,
-        rule=backend.fundamentals_rule.rstrip("."),
-        source=backend.fundamentals_source.rstrip("."),
-    )
+def group_rules_for(session: Session) -> str:
+    """The parts of the contract on the groups of columns this session has, or ""."""
+    parts = []
+    for group in session.column_groups():
+        columns = "\n".join(f"- {name}: {meaning}" for name, meaning in group.columns.items())
+        parts.append(
+            GROUP_RULES[group.spec.key].format(
+                columns=columns, rule=group.rule.rstrip("."), source=group.source.rstrip(".")
+            )
+        )
+    return "".join(parts)
 
 
 def custom_model_rules(session: Session) -> str:
@@ -330,7 +430,7 @@ def system_prompt(session: Session) -> str:
     changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
     if session.backend.cost_note:
         changing_list_rules += DOLLAR_VOLUME_RULES.format(cost_note=session.backend.cost_note)
-    fundamentals_rules = fundamentals_rules_for(session)
+    group_rules = group_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
     keep_going_rules = KEEP_GOING_RULES if cfg.keep_going else ""
@@ -393,7 +493,7 @@ volume (adjusted). It covers every ticker from the first date to the end of vali
 tickers are {session.backend.universe_note(cfg.universe)}. Return a \
 DataFrame on the same index with one numeric column per feature (at most 100). \
 See {BASELINE_FILE} for a working example.
-{changing_list_rules}{fundamentals_rules}
+{changing_list_rules}{group_rules}
 The ticker level holds opaque ids (id000, id001, ...), not names, and the ids are reshuffled for \
 every strategy file. Group by them freely; never key anything on a particular id.
 

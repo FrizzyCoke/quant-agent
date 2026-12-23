@@ -46,9 +46,11 @@ from . import config as config_module
 from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
 from .book import baseline_label, book_of_baseline, rules_text
+from .column_groups import SPECS
 from .config import (
     ALLOWED_TOOLS,
     BOOK_CHOICES,
+    COLUMN_GROUPS,
     DEFAULT_BOOK,
     DEFAULT_UNIVERSE,
     FILE_TOOLS,
@@ -513,6 +515,12 @@ def _file_in_library(session: Session, console: Console) -> None:
         )
 
 
+def say_column_groups(console: Console, config: AgentConfig) -> None:
+    """One line per group of columns: whether this session's panel has it."""
+    for key, spec in SPECS.items():
+        console.say(f"[harness] {spec.label}: {'yes' if getattr(config, key) else 'no'}")
+
+
 def open_session(config: AgentConfig, console: Console) -> Session:
     """Create the session, load its prices and say what it will work on."""
     session = Session.create(config)
@@ -520,7 +528,7 @@ def open_session(config: AgentConfig, console: Console) -> Session:
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {config.universe}")
     console.say(f"[harness] book: {rules_text(config.book, None)}")
-    console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
+    say_column_groups(console, config)
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] dev periods: {dev_periods_line(session)}")
     console.say(f"[harness] workspace: {config.workdir}")
@@ -653,14 +661,14 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
         raise ValueError(
             f"{run_id} was made on exactly the data this command selects, so training it again "
             "would only repeat its result. A rerun is for new data: build the new price cache "
-            "first, or give the --universe, --tickers, --start or --fundamentals of the data "
-            "to test on."
+            "first, or give the --universe, --tickers, --start, --fundamentals, --events or "
+            "--announcements of the data to test on."
         )
     console.say(f"[harness] rerun of {run_id} from {source.workdir}, unchanged")
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {session.backend.universe_note(config.universe)}")
     console.say(f"[harness] book: {rules_text(config.book, source.record.trade_rules)}")
-    console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
+    say_column_groups(console, config)
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] dev periods: {dev_periods_line(session)}")
     console.say(f"[harness] workspace: {config.workdir}")
@@ -762,7 +770,7 @@ def data_settings(config: AgentConfig) -> dict[str, Any]:
         "tickers": config.tickers,
         "start": config.start,
         "demo": config.demo,
-        "fundamentals": config.fundamentals,
+        **{key: getattr(config, key) for key in COLUMN_GROUPS},
         # Not data, but it decides which runs a later command can compare
         # just as the data does: a buy-only result is never set beside a
         # long-short one.
@@ -855,12 +863,13 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
     if not args.demo and recorded.get("demo") is True:
         config.demo = True
         taken.append("demo prices")
-    # A log from before sessions recorded this had no financials in its panel.
-    fundamentals = recorded.get("fundamentals", False)
-    if args.fundamentals is None and isinstance(fundamentals, bool):
-        if fundamentals != config.fundamentals:
-            taken.append("with company financials" if fundamentals else "prices only")
-        config.fundamentals = fundamentals
+    # A log from before sessions recorded a group had none of it in its panel.
+    for key, spec in SPECS.items():
+        was = recorded.get(key, False)
+        if getattr(args, key) is None and isinstance(was, bool):
+            if was != getattr(config, key):
+                taken.append(f"with {spec.label}" if was else f"without {spec.label}")
+            setattr(config, key, was)
     return taken
 
 
@@ -880,7 +889,7 @@ FLAG_FIELDS = {
     "universe": "universe",
     "book": "book",
     "start": "start",
-    "fundamentals": "fundamentals",
+    **{key: key for key in COLUMN_GROUPS},
     "baseline": "baseline",
     "audit": "audit",
     "audit_model": "audit_model",
@@ -987,13 +996,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "Default: every ticker of that universe in the price cache.",
     )
     parser.add_argument("--start", help="First date to load, YYYY-MM-DD. Default: all history.")
-    parser.add_argument(
-        "--fundamentals",
-        action=argparse.BooleanOptionalAction,
-        help="Give strategies the company financials (sales, profit, debt, market value, as "
-        "known on each day) next to the prices. The cache must have them: python -m "
-        "data.sharadar --add-fundamentals. With --demo they are simulated (default: no).",
-    )
+    for key, spec in SPECS.items():
+        parser.add_argument(
+            f"--{key}",
+            action=argparse.BooleanOptionalAction,
+            help=f"Give strategies the {spec.label} ({spec.examples}) next to the prices. "
+            f"The cache must have them: {spec.build}. With --demo they are simulated "
+            "(default: no).",
+        )
     parser.add_argument(
         "--baseline",
         action=argparse.BooleanOptionalAction,
@@ -1235,7 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
                     "existing report was left as it is. Either the prices were downloaded "
                     "again since, or the runs were made by an earlier version of the code, or "
                     "the session used another --universe, --tickers, --start, --fundamentals, "
-                    "--book or --demo: in "
+                    "--events, --announcements, --book or --demo: in "
                     "that last case, give the same flags. Results on other data cannot be "
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."

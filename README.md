@@ -9,7 +9,8 @@ Read-only research. Nothing here places trades.
 
 ```
 data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list),
-               and company financials as they were known on each day (Sharadar)
+               and company financials, company events and insider trades as they were known
+               on each day (Sharadar), and company announcements from the SEC
 referee/       locked splits, the sealed test period, evaluate(), the rules that turn scores into
                positions, look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
@@ -721,7 +722,7 @@ The columns (`data.fundamentals.COLUMNS`), all in US dollars:
 from data.loader import load_fundamentals, load_prices, with_fundamentals
 
 panel = with_fundamentals(load_prices(), load_fundamentals())
-earnings_yield = panel["netinc"] / panel["marketcap"]   # how cheap a stock is for what it earns
+earnings_yield = panel["netinc"] / panel["marketcap"]  # how cheap a stock is for what it earns
 ```
 
 Things to know:
@@ -765,6 +766,262 @@ Things to know:
 - **Size.** For a cache of about 5 million rows the financials build took 5 seconds and the
   two files about 130 MB here, on made-up reports of the real size. The time goes to building
   the prices again (about two minutes) and to the download.
+
+### Company events and insider trades
+
+Financials change four times a year. In between, things happen at a company: it announces its
+results, a senior officer leaves, it writes down an acquisition, its own directors buy its
+shares. `python -m data.sharadar --add-events` adds what is on record of that to a Sharadar
+cache, as a third table with one row per row of the prices. It reads two Sharadar tables, the
+**events** table (in the Fundamentals and Bundle plans) and the **insiders** table (in the
+Investors and Bundle plans), so it needs the **Bundle** or both of those plans, and the ticker
+list and actions table that every plan has.
+
+```bash
+# Add the events to the cache that is there, without touching its prices:
+python -m data.sharadar --add-events
+# Or, starting from nothing: download and build prices and events together
+# (add --fundamentals for the financials too).
+python -m data.sharadar --events
+# Then let the research agent use them (or set events = true in settings.toml):
+python -m agent.run --goal "..." --events --workdir runs/events1
+python -m agent.run --goal "..." --events --fundamentals --workdir runs/everything1
+```
+
+What the tables hold, and what they do not:
+
+- **Events are a date and a code, without text.** A company must report a material event to the
+  SEC on form 8-K within four business days. Sharadar's table has one row per company and
+  filing day with the numbers of the items in the report, such as 2.02 "results of operations"
+  or 5.02 "departure or appointment of directors or officers". It does not say who left, what
+  was agreed or whether the news was good.
+- **Insider trades are a filing with a person, a side and an amount.** Directors and officers
+  report their trades in their company's shares on form 4, within two business days. Only
+  purchases and sales on the open market are read. Share grants, option exercises, shares
+  withheld for tax and gifts are not decisions to buy or sell, and holders of more than 10% who
+  are neither director nor officer are mostly funds.
+- **Industries come from the ticker list**: Sharadar's sector (11 of them) and the 48
+  industries of Fama and French.
+
+The same rule as for the financials: **a record may be used only from the moment the public
+could read it.**
+
+- **A filing counts from the day after it was filed.** A row dated `t` counts filings made
+  *before* `t`. The day of the event or of the trade, which is earlier, is never used for
+  timing.
+- **A trade is counted once, from its first filing.** When a form is filed again with
+  corrections, the table keeps both filings. What a person did on one day is counted from the
+  first filing that reports it, with the numbers of that filing, since those were what the
+  public knew.
+- **Events fade.** After 365 days an event no longer shows.
+- **Checked on the finished table.** The build hides every filing made on or after a date and
+  every price after it, builds the table again, and compares, for a sample of 200 tickers at
+  three dates (`data.events.check_point_in_time`). The dates are chosen among days on which
+  those companies filed something, because only such a day can show a filing used a day too
+  early. A table that fails is not written. The same rules are also written a second time as
+  slow, plain loops, and the tests compare the two on random tables
+  (`tests/test_events_reference.py`).
+- **Sealed like the prices.** Rows from 2024 on go into a file of their own behind the same seal,
+  and the build prints counts for the open period only.
+
+The columns (`data.events.COLUMNS`):
+
+| Column | What it is |
+| --- | --- |
+| `days_since_earnings` | Calendar days since the company last announced its results (item 2.02) |
+| `earnings_reaction` | The stock's return over the three trading days around that announcement (the day before the filing, the day of it, the day after), minus the median stock's return over the same days. Both columns change on the trading day after the filing, when that return is complete |
+| `days_since_officer_change` | ... since a director or senior officer left, joined or got a new pay arrangement (item 5.02; the record does not say which) |
+| `days_since_agreement`, `days_since_acquisition`, `days_since_new_debt` | ... since the company signed a material agreement of any kind (1.01), completed buying or selling a business or large assets (2.01), took on a material debt (2.03) |
+| `days_since_writeoff`, `days_since_equity_sale` | ... since it announced restructuring costs or wrote down assets (2.05, 2.06), sold new shares privately (3.02) |
+| `days_since_trouble` | ... since one of: bankruptcy (1.03), a debt called in early (2.04), a delisting warning (3.01), a notice that a report will be late (form NT), earlier statements that can no longer be relied on (4.02), a change of auditor (4.01) |
+| `days_since_activist`, `days_since_takeover` | ... since an investor disclosed more than 5% with possible plans for the company (Schedule 13D); since a tender offer or a change of control (5.01) |
+| `filings_90d` | Days in the last 90 on which the company filed an 8-K, whatever it was about |
+| `insider_buyers_90d`, `insider_sellers_90d`, `insider_buyers_365d`, `insider_sellers_365d` | How many different directors and officers bought, or sold, on the open market, in filings of the last 90 or 365 days |
+| `insider_buy_usd_90d`, `insider_sell_usd_90d` | What those purchases and sales came to in dollars, last 90 days |
+| `sector`, `industry` | The company's sector and industry as code numbers, for comparing a company with its peers |
+
+The `days_since_` columns are blank when there was no such event in the last year. The counts
+are zeros when nothing was filed. They are blank where the table cannot say: before it begins,
+for a company it has no row of at all, and on days after its last record.
+
+```python
+from data.loader import load_events, load_prices
+
+panel = load_prices().join(load_events())
+cluster_buying = panel["insider_buyers_90d"] >= 3  # three or more insiders bought in 90 days
+```
+
+Things to know:
+
+- **The prices do not change**, and **nothing reads the events unless asked**, exactly as for
+  the financials: `--add-events` builds the prices again in memory, compares them with the
+  cache and writes only the two events files, and a session without `--events` works on the
+  panel it had before.
+- **The reaction to results is the one column made from prices.** The 8-K with the results is
+  usually filed on the day of the press release, before the open or after the close, so the
+  three days around the filing day hold the market's first reaction whichever it was. The
+  column shows from the day after the filing, when the first reaction is over. What a strategy
+  can still use is whether the price keeps drifting the same way afterwards.
+- **Sector codes are hidden from the researcher.** A strategy sees `sector` and `industry` as
+  numbers that are reshuffled for every strategy file, like the ticker ids, so it can compare a
+  bank with other banks and cannot pick "technology" by its number. An LLM knows which sectors
+  did well. Code could still tell sectors apart by their data (the largest one, the one that
+  moves with oil); the researcher is told not to and the auditor to look for it. The names
+  behind the stored codes are in `meta.json`, for you.
+- **Blank is not zero.** Sharadar's insiders table has no row of any kind for some companies,
+  mostly ones that stopped trading before about 2010 (found on its ticker list: under a tenth
+  of the companies whose prices end before 2008, nearly all of those still trading in 2010).
+  For such a company "no insider bought" is not known, so its insider columns are blank. The
+  build prints how many companies that is. Research that starts before about 2010 should keep
+  in mind that a blank there goes with a company that did not survive.
+- **Download the events with the prices.** If the events or insiders file ends before the
+  prices do, because the prices were downloaded again later, the rows after its last record
+  are blank and the build prints a warning. `python -m data.sharadar --add-events` downloads
+  both tables again.
+- **A fund on the board counts as an insider.** A trade that several owners report, such as a
+  fund and its manager, counts once for each of them.
+- **Industries are mostly today's.** The labels are those of the ticker list as it stands now.
+  Where Sharadar's actions table records that a company's SIC code changed, the days before the
+  change get the label that most companies with the old code have. A company whose business
+  changed without such a record carries today's label throughout, and the check above does not
+  cover these two columns.
+- **What the build could not be tested on.** The free sample of both tables covers one company
+  (Apple), which is what the layouts and the code lists were checked against. The whole tables,
+  and with them rare things such as records of a changed SIC code, have only been met as
+  made-up files in the tests. The build prints what it read and what it set aside: have a look
+  at those numbers on the first real run.
+- **Expect little from each column.** These are public filings that many people read, with no
+  text and no detail. The research on them finds small effects, strongest for purchases by
+  several insiders at once and for the drift after results, and weaker in large, heavily
+  traded companies than in small ones.
+
+### Company announcements, scored by a language model
+
+Events are a date and a code. The text behind them is public too: when a company announces
+its quarterly results it files the press release with the SEC, on form 8-K, and the SEC's
+EDGAR site gives it away. Three commands turn those texts into numbers per stock and day.
+The texts are free; the scoring uses a Claude model, so it costs usage or money once.
+
+```bash
+# 0. Once: the SEC asks who is downloading. Put your name and email in .env:
+#      SEC_USER_AGENT=Your Name you@example.com
+# 1. Download the results announcements of the stocks in the Sharadar cache (hours; it can
+#    be stopped and started again, and goes on where it was):
+python -m data.edgar
+python -m data.edgar --status                     # what is downloaded and scored so far
+# 2. Look before you spend anything:
+python -m agent.text_scoring --show 3             # three texts exactly as the model is sent them
+python -m agent.text_scoring --check-hiding 200   # are names and years really hidden?
+python -m agent.text_scoring --estimate           # how many texts, tokens and dollars
+# 3. Score them (asks before it starts; can be stopped and started again):
+python -m agent.text_scoring
+# 4. Build the daily table next to the prices, and use it:
+python -m data.edgar --build
+python -m agent.run --goal "..." --announcements --workdir runs/texts1
+```
+
+Try the whole chain on a small piece first: `python -m data.edgar --limit 20`, then
+`--show 3`, `--check-hiding 20` and `python -m agent.text_scoring --limit 20`.
+
+**What is scored, and how.** Every text gets the same fixed instruction
+(`data.announcements.PROMPT`) and the model answers with five whole numbers:
+
+| Score | Range | What it is |
+|---|---|---|
+| tone | -2 to 2 | how good or bad the news is for the company, as the text tells it |
+| surprise | -2 to 2 | results against what the company or the market expected, as far as the text says |
+| outlook | -2 to 2 | what the company says about the time ahead |
+| hype | 0 to 2 | promotional language beyond what the figures in the text support |
+| risk | 0 to 2 | problems named: write-offs, lawsuits, restatements, doubts about funding |
+
+This is a fixed step, not an agent: the model has no tools, does not see the other texts, and
+its answer is checked and saved as it is, never repaired. An answer that is not five numbers
+in range is asked for once more and otherwise left out. The scores are stored under the model,
+the version of the instruction and the length of text shown, so another model or a changed
+instruction starts a new set and never mixes with the old one.
+
+**The warning that comes with these numbers.** The model that reads a press release of 2015
+was trained on text written years later. If it recognises the company and the quarter, it may
+score the text knowing how things went on, and a backtest would then look better than the
+signal is ([Glasserman and Lin, 2023](https://arxiv.org/abs/2309.17322) measured this). So
+before a text is sent, the company's names (present and former, from the SEC and from
+Sharadar), its stock symbols, links, phone numbers and calendar years are replaced:
+"Acme Holdings (NASDAQ: ACME) reported 2017 revenue" becomes "the Company ([symbol]) reported
+year T revenue". Tables of figures are left out. That reduces the problem and does not remove
+it. The hiding is done by plain rules that have to tell a name from an ordinary word ("Target
+said" from "our target", "Fifth Third" from "third quarter") and a year from a count ("2017
+revenue" from "2000 jobs"), and they err on both sides. A well-known company can be
+recognised from what it sells, and a name written differently from both sources' records (a
+nickname, a product, "BNY" for Bank of New York Mellon) stays visible. `--check-hiding`
+counts how often a word of the recorded names or a four-digit year still shows, with
+examples. It cannot see a nickname, a year written with two digits, or an ordinary word
+that was replaced by mistake, so read a few texts with `--show` as well. **Only announcements published after the scoring
+model's training ended are free of this doubt.** With the default split that is the sealed test
+period at the earliest, not dev or validation. The researcher is told, the auditor is told to
+treat any result that rests on these columns as a standing concern, and the report says so
+wherever the columns were available.
+
+**The daily table** (`data.announcements.COLUMNS`; `--build` writes `announcements.parquet`
+and, behind the seal, `announcements_test.parquet`):
+
+| Column | Meaning |
+|---|---|
+| `earn_text_tone`, `earn_text_surprise`, `earn_text_outlook`, `earn_text_hype`, `earn_text_risk` | the five scores of the company's latest results announcement |
+| `earn_text_tone_change` | its tone minus the tone of the results announcement before it (blank if that was more than 135 days earlier or has no score) |
+| `earn_text_age` | calendar days since it was filed |
+| `news_text_tone`, `news_text_outlook`, `news_text_risk`, `news_text_count` | only with `--kinds earnings,other`: means over the other press releases of the last 30 days, and how many there were (0 when none) |
+
+- **A row dated t uses only announcements with an SEC filing date before t**, the same rule
+  as for the financials. Most results come out after the close or before the open, so the
+  market's first reaction is over by the time a score appears; what is left to find is slow.
+  The build checks the finished table by hiding later announcements and building it again.
+- **Results scores are used for 120 days**, then blank. If the latest results announcement
+  had no press release that could be scored, the scores are blank (they do not fall back to
+  the quarter before) and `earn_text_age` is still counted. A second filing without a
+  scoreable text within 45 days of a scored one (slides, a correction) belongs to the same
+  quarter and changes nothing.
+- **Blank is not zero.** Every column is blank for a stock whose company the SEC's records
+  could not be matched to, so "nothing was looked at" is never shown as "no news".
+- **Only while a stock is on the tradable list**, and from 265 days before it joins, so
+  that the first rows already know the last results and the one before.
+- **Results announcements only by default** (item 2.02 of form 8-K, about four a year per
+  company). `--kinds earnings,other` on the download and on the scoring adds every other 8-K
+  with a press release, several times as many texts. `--build` takes every kind that has
+  scores; `--build --kinds earnings` keeps the table to the results announcements, for
+  instance after a trial of the others.
+
+**Size and cost.** For about 1,500 stocks since 2007 expect on the order of 120,000 results
+announcements. `--estimate` prints the number for your cache before anything is sent, and
+the job prints what the first 50 texts really took and what the rest will at that rate. With
+the default model (`claude-haiku-5-5`) expect tens of dollars at list prices; the larger
+models cost twenty to forty times as much (`--model`). With an API key in `.env` it is billed
+per token; without one it runs on the Claude login of this machine and counts against that
+plan's usage limits. When a limit is reached the job stops and says so; run it again later.
+`--max-usd` and `--limit` cap one run.
+
+**Stopping and going on.** Everything collected is in one file,
+`data/raw/edgar/announcements.sqlite`, apart from the price cache: lists of filings, texts
+and scores, each saved the moment it arrives. Ctrl-C loses at most the piece in hand, and
+nothing is downloaded or paid for twice. One command at a time writes to the file. A rebuild
+of the price cache (`python -m data.sharadar`) removes the daily table, because it belongs to
+one set of prices, and keeps the archive: `python -m data.edgar` then fetches what the new
+prices need and `--build` makes the table again without scoring anything twice.
+`python -m data.edgar --refresh` looks for announcements filed since the last download.
+
+What this does not do:
+
+- **Press releases only.** Not the call with analysts, not the annual report, not news
+  written by others. An 8-K that only attaches slides, or whose press release is a PDF or a
+  picture, has no text here and its scores are blank.
+- **One SEC number per ticker.** Sharadar's ticker list gives one. A company that was
+  reorganised under a new legal entity has its earlier filings under the old number, and
+  they are not found.
+- **The filing day, not the hour.** A release filed before the open is used a day later
+  than it could be. That is the safe side.
+- **Not checked against real filings at scale.** The reader of the SEC's formats is tested on
+  made-up filings in the real layout and on the live list of filings of five companies. The
+  SEC refuses downloads of the texts themselves without a real name and email, so run the
+  20-announcement trial above and look at `--show` before the long download.
 
 ## Baselines
 
@@ -821,6 +1078,14 @@ A research result is interesting only if it beats these on the same split.
 - **Buy-only books stay invested.** No rule moves money to cash on a view of the market, so a buy-only
   strategy falls with the market in a crash, about as far as the market does. What is measured
   is whether it picks better stocks, not whether it avoids bad years.
+- **Events are coarse and public.** See
+  [Company events and insider trades](#company-events-and-insider-trades): a date and a code
+  without text, used from the day after the filing, and industries that are mostly today's.
+- **Announcement scores come from a model that may know the future.** See
+  [Company announcements, scored by a language model](#company-announcements-scored-by-a-language-model):
+  names and years are hidden from it, which reduces the problem and does not remove it. A
+  result that rests on those columns is a hypothesis until it holds on announcements from
+  after the scoring model's training.
 - **Costs are simple.** A cost per dollar traded: flat, or by stock from a rule fitted to
   published spreads (see [Costs](#the-rules-the-referee-applies)). The rule is not a measurement
   of each stock's spread. Spreads widen in a panic (2008, March 2020) and for stocks priced

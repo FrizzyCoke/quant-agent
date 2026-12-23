@@ -384,14 +384,14 @@ class ResearchTools:
         view_dates = view.index.get_level_values("date")
         n_tickers = view.index.get_level_values("ticker").nunique()
         daily = view["close"].groupby(level="ticker").pct_change()
-        # The company financials, when the session has them, are described
-        # in a block of their own below.
-        financials = [
-            col
-            for col in view.columns
-            if session.config.fundamentals and col in backend.fundamentals_columns
+        # The groups of columns the session has besides the prices (company
+        # financials, company events) are described in blocks of their own below.
+        groups = [
+            (group, [col for col in view.columns if col in group.columns])
+            for group in session.column_groups()
         ]
-        price_columns = [col for col in view.columns if col not in financials]
+        added = {col for _, columns in groups for col in columns}
+        price_columns = [col for col in view.columns if col not in added]
         missing = {col: int(view[col].isna().sum()) for col in price_columns}
         lines = [
             f"Source: {backend.name}",
@@ -443,20 +443,23 @@ class ResearchTools:
                 f"tradable rows the middle one is ${middle:,.0f} and one in twenty is below "
                 f"${low:,.0f}. Trading costs depend on it: {costs}."
             )
-        if financials:
-            tradable = view
-            if UNIVERSE_COLUMN in view.columns:
-                tradable = view[view[UNIVERSE_COLUMN].astype(bool)]
-            filled = tradable[financials].notna().mean() if len(tradable) else {}
+        tradable = view
+        if groups and UNIVERSE_COLUMN in view.columns:
+            tradable = view[view[UNIVERSE_COLUMN].astype(bool)]
+        for group, columns in groups:
+            filled = tradable[columns].notna().mean() if len(tradable) else {}
+            label = group.spec.label
+            note = f"{group.spec.note} " if group.spec.note else ""
+            if group.spec.caution:
+                note += f"{group.spec.caution} "
             lines.append(
-                f"Company financials: {len(financials)} more columns on the same rows. "
-                f"{backend.fundamentals_rule}. Source: {backend.fundamentals_source.rstrip('.')}. "
-                "Money is in US dollars. Each column, with the share of tradable rows in this "
+                f"{label[0].upper()}{label[1:]}: {len(columns)} more columns on the same rows. "
+                f"{group.rule}. Source: {group.source.rstrip('.')}. "
+                f"{note}Each column, with the share of tradable rows in this "
                 "selection that have a value:"
             )
             lines += [
-                f"  {col}: {backend.fundamentals_columns[col]} ({filled.get(col, 0.0):.0%})"
-                for col in financials
+                f"  {col}: {group.columns[col]} ({filled.get(col, 0.0):.0%})" for col in columns
             ]
         return _result("\n".join(lines))
 

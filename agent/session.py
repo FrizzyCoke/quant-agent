@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,7 @@ import pandas as pd
 from .book import is_long_only, standard_rules
 from .budget import BudgetTracker
 from .config import MIN_FIT_DAYS, AgentConfig, Period, Splits
-from .interfaces import Backend, BackendError, load_backend
+from .interfaces import Backend, BackendError, ColumnGroup, load_backend
 from .research_log import ResearchLog
 
 
@@ -106,19 +106,39 @@ class Session:
 
         It holds one universe, stocks or ETFs (``config.universe``), so every
         ranking made from it is among assets of one kind. With
-        ``config.fundamentals`` it also has the company financials as further
-        columns, each row holding what was known on its day.
+        ``config.fundamentals``, ``config.events`` or ``config.announcements``
+        it also has the company financials, the company events or the
+        announcement scores as further columns, each row holding what was
+        known on its day.
         """
         if self._prices is None:
             self._prices = self.backend.load_prices(
                 tickers=self.config.tickers,
                 start=self.config.start,
                 universe=self.config.universe,
-                fundamentals=self.config.fundamentals,
+                groups=self.config.column_groups(),
             )
             if self._prices.empty:
                 raise RuntimeError("the data layer returned no prices")
         return self._prices
+
+    def column_groups(self) -> list[ColumnGroup]:
+        """The groups of columns this session's panel has besides the prices.
+
+        Each with the columns the panel really holds: a group may describe
+        more columns than a cache was built with.
+        """
+        groups = self.backend.active_groups(self.config.column_groups())
+        if not groups:
+            return groups
+        held = set(map(str, self.prices().columns))
+        return [
+            replace(
+                group,
+                columns={name: text for name, text in group.columns.items() if name in held},
+            )
+            for group in groups
+        ]
 
     def dev_periods(self) -> tuple[Period, ...]:
         """The dev periods this session's prices are long enough for, in order.

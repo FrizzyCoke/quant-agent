@@ -248,6 +248,80 @@ def book_brief(session: Session) -> str:
     return text + TRADE_RULES_NOTE
 
 
+# Added to "How the result was produced" when the panel has the company events.
+EVENTS = """\
+- prices also has company events as columns ({columns}). The harness, not the strategy, \
+decides what a row holds. {rule}. So reading such a column on its own row, or on earlier rows \
+of the same ticker, is not look-ahead. The days_since_ columns are blank when there was no \
+such event in the last year; earnings_reaction is the stock's return around its latest results \
+against the median stock's, known from the trading day after the filing. The counts are \
+zeros when nothing was filed and blank where the source does not cover the company or the day. \
+sector and industry are codes without meaning, reshuffled for every strategy file, given for \
+grouping. They are the exception to the rule: the labels are those companies carry today, set \
+back only where a change of industry is on record. Source: {source}.
+"""
+
+# Added to the list of where to look, in the same case.
+EVENTS_CHECKS = """\
+- Events used with hindsight: a signal, or its sign, that has no argument except that it did \
+well in the years being scored. A sector or industry code used as a feature, compared with a \
+number, or treated differently from the other codes, or a group picked out by what its data \
+looks like (the largest one, the one that moves with some other series) and then favoured: \
+the codes are for grouping only, and which industries went on to do well is widely known.
+- Blank days_since_ values left as they are in a feature. What becomes of them depends on \
+the model: linear, ridge, lasso, elasticnet, mlp and custom models get the median of the day, \
+so "no such event" becomes "an event some typical time ago"; a signal leaves the feature out \
+of that ticker's average and gives no score to a ticker whose features are all blank, so it \
+may rank only the few tickers with an event (look at the share of rows with a score); \
+lightgbm gets the blank as it is, which is fine. Insider amounts in dollars used as levels, \
+which mostly measure the size of the company.
+"""
+
+# Added to "How the result was produced" when the panel has the announcement scores.
+ANNOUNCEMENTS = """\
+- prices also has scores of company announcements as columns ({columns}). The harness, not \
+the strategy, decides what a row holds. {rule}. So reading such a column on its own row, or \
+on earlier rows of the same ticker, is not look-ahead by date. The numbers themselves are \
+another matter. They come from whole numbers that a language model gave after reading the \
+company's press release, with the company's name, its symbol and the calendar years hidden \
+as far as plain rules can find them: tone, surprise and outlook from -2 to 2, hype and risk \
+from 0 to 2 (the news_text_ columns are means of several, and earn_text_tone_change is a \
+difference of two). Source: {source}. That \
+model was trained on text written after most of these announcements. It may have recognised \
+a company and its quarter in spite of the hiding and scored the text knowing what followed, \
+and no check of the harness can see that: the replay checks cover dates, not what the scorer \
+knew. Only announcements published after that model's training ended are free of this doubt, \
+and the periods scored here are almost certainly before it.
+"""
+
+# Added to the list of where to look, in the same case.
+ANNOUNCEMENTS_CHECKS = """\
+- Announcement scores in the features (any column that begins earn_text_ or news_text_). \
+This is a standing concern under leakage, however clean the code is: give leakage at least \
+"concern" for any strategy whose result rests on these columns, say so in the summary, and \
+say how much rests on them (are they the only features, or a few among price features; does \
+the case file show the same idea without them). It is not a "fail" by itself. Make it worse \
+when the signal looks like the scorer's hindsight more than like news: a direction that has \
+no argument except that it did well, a result much stronger than such coarse scores could \
+plausibly give, or a result that holds in the early periods and fades towards the latest one \
+(the scorer knows older events best).
+- The scores used as if they stayed fresh: a text of three months ago weighted like one of \
+yesterday (no use of earn_text_age), or blank scores left in a feature without a decision. \
+What becomes of a blank depends on the model: linear, ridge, lasso, elasticnet, mlp and \
+custom models get the median of the day, lightgbm gets the blank as it is, and a signal \
+leaves the feature out and gives no score to a ticker whose features are all blank.
+"""
+
+# What the auditor is told of each group of columns (agent/column_groups.py), by the name of
+# its switch: how the columns came about, and where to look.
+GROUP_NOTES = {"fundamentals": FUNDAMENTALS, "events": EVENTS, "announcements": ANNOUNCEMENTS}
+GROUP_CHECKS = {
+    "fundamentals": FUNDAMENTALS_CHECKS,
+    "events": EVENTS_CHECKS,
+    "announcements": ANNOUNCEMENTS_CHECKS,
+}
+
+
 def system_prompt(session: Session, blend: bool = False) -> str:
     """The auditor's brief. ``blend`` adds the part on a run made of other runs."""
     splits = session.splits
@@ -255,15 +329,15 @@ def system_prompt(session: Session, blend: bool = False) -> str:
     changing_list = CHANGING_LIST.format(note=note) if note else ""
     cost_note = session.backend.cost_note
     costs = PER_STOCK_COSTS.format(note=cost_note) if cost_note else ""
-    backend = session.backend
+    # Named for the first group there was; they hold the text on every group of columns.
     fundamentals = fundamentals_checks = ""
-    if session.config.fundamentals and backend.fundamentals_columns:
-        fundamentals = FUNDAMENTALS.format(
-            columns=", ".join(backend.fundamentals_columns),
-            rule=backend.fundamentals_rule.rstrip("."),
-            source=backend.fundamentals_source.rstrip("."),
+    for group in session.column_groups():
+        fundamentals += GROUP_NOTES[group.spec.key].format(
+            columns=", ".join(group.columns),
+            rule=group.rule.rstrip("."),
+            source=group.source.rstrip("."),
         )
-        fundamentals_checks = FUNDAMENTALS_CHECKS
+        fundamentals_checks += GROUP_CHECKS[group.spec.key]
     return f"""You are an independent auditor of quantitative research. Another model, the \
 researcher, searched for a cross-sectional equity signal by writing small Python strategy files \
 and having a harness train and score them. The best few were shortlisted. You are given one of \

@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .config import COLUMN_GROUPS
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # Python 3.10 has no TOML reader of its own
@@ -60,7 +62,8 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "universe": ("universe", _TEXT),
         "tickers": ("tickers", _NAMES),
         "start": ("start", _TEXT),
-        "fundamentals": ("fundamentals", _SWITCH),
+        # One switch per group of columns: fundamentals, events, announcements.
+        **{key: (key, _SWITCH) for key in COLUMN_GROUPS},
     },
     "audit": {
         "enabled": ("audit", _SWITCH),

@@ -428,6 +428,110 @@ the columns and how the table is built. What matters for the agent:
   once per phase; see [Run time](#run-time) for what the periods add.) A
   slower machine may need a higher `--train-timeout`.
 
+### Company events and insider trades
+
+With `--events` (or `events = true` under `[data]` in `settings.toml`) the panel
+has 20 more columns about what happened at each company: how long ago it
+announced its results and how the stock reacted, how long ago an officer
+changed, a write-off, a new debt or a takeover bid was reported, how many of
+its directors and officers bought or sold its shares lately and for how much,
+and which sector and industry it belongs to. It combines with `--fundamentals`;
+either works without the other.
+
+```bash
+python -m data.sharadar --add-events                # once: add them to the price cache
+python -m agent.run --goal "..." --events --workdir runs/events1
+python -m agent.run --goal "..." --events --fundamentals --workdir runs/everything1
+python -m agent.run --demo --events --goal "..."    # try it on simulated companies first
+```
+
+The main README
+([Company events and insider trades](../README.md#company-events-and-insider-trades))
+lists the columns and how the table is built. What matters for the agent:
+
+- **Each row holds only what was filed before that day.** A filing counts from
+  the day after it was made, and the day of the event or the trade is never
+  used. The harness places the filings, so the look-ahead checks cover these
+  columns as they cover prices: with history cut at a date, later filings are
+  gone and a feature that changes is rejected. Sector and industry are the
+  exception: they are the labels companies carry today, set back only where a
+  change is on record. The researcher and the auditor are told.
+- **Sector and industry are code numbers that change with every strategy
+  file**, like the ticker ids. The same companies share a code within one run,
+  so a strategy can subtract an industry's average or rank inside an industry.
+  It cannot favour "technology" or "energy", because it cannot tell which code
+  that is, and a number that worked in one file means another sector in the
+  next. This matters because the LLM knows which sectors did well in these
+  years. Nothing in the code check forbids a line such as `sector == 3`: it is
+  legal Python and picks an arbitrary sector, which the researcher's rules and
+  the auditor's checks both say. As with ticker ids, a strategy could still
+  recognise a sector from its data (the one whose stocks move with the oil
+  price, say); the auditor is asked to look for that.
+- **The researcher is told** what each column means and what it does not (a
+  code without text: "an officer changed", not who or why), that a blank
+  `days_since_` column means "nothing in the last year" and what each kind of
+  model does with a blank left in a feature (the day's median for the linear
+  models and the MLP, the blank itself for LightGBM, no score from a `signal`
+  for a ticker whose features are all blank), that insider sales are far more
+  common than purchases and mostly routine, and that choosing an event because
+  it is known to have worked in these years is hindsight. The auditor is told
+  the same and has checks for it.
+- **A session with events is another dataset** than one without, as with the
+  financials: its runs are ranked among themselves, the baseline is trained
+  again there, and `--report-only` and the other offline commands pick the
+  setting up from the workspace's log. The count of earlier tries covers all
+  kinds.
+- **Without the flag nothing changes.** The panel, its identity and every
+  earlier result are as they were.
+- **With `--demo`** filings, trades and industries are simulated and go through
+  the real code that decides what is known on which day.
+
+### Announcement scores
+
+With `--announcements` (or `announcements = true` under `[data]` in
+`settings.toml`) the panel has the scores a language model gave each company's
+results press release: tone, surprise, outlook, hype and risk of the latest
+one, how the tone changed against the quarter before, and how many days ago it
+was filed. It combines with `--fundamentals` and `--events`.
+
+```bash
+python -m data.edgar                                  # once: download the announcements
+python -m agent.text_scoring                          # once: score them (shows the size first)
+python -m data.edgar --build                          # once: the daily table, next to the prices
+python -m agent.run --goal "..." --announcements --workdir runs/texts1
+python -m agent.run --demo --announcements --goal "..."   # try it on simulated scores first
+```
+
+The main README
+([Company announcements, scored by a language model](../README.md#company-announcements-scored-by-a-language-model))
+has the three commands, the columns, the cost and the limits. What matters for
+the agent:
+
+- **The scoring is not part of a research session.** `agent/text_scoring.py`
+  is a fixed step that runs once, before any research: the same instruction
+  for every text, no tools, five numbers back. The researcher never sees a
+  text and cannot ask for another score. It gets finished columns.
+- **Each row holds only announcements filed before that day**, placed by the
+  harness, so the look-ahead checks cover these columns as they cover prices.
+- **The model that gave the scores may have known what happened next.** That
+  is a different kind of leak from a wrong date, and no check of the harness
+  can see it. Names, symbols and years were hidden from the scorer; that
+  reduces it. So: the researcher is told to say when a strategy uses these
+  columns, to keep them next to features without this problem, and to train a
+  good run once more without them; the auditor is told to give leakage at
+  least "concern" for any result that rests on them and to say how much does;
+  and the report carries a caution wherever the columns were available. Treat
+  such a result as a hypothesis until it holds on announcements from after
+  the scoring model's training.
+- **Which columns exist depends on what was scored.** A cache built from
+  results announcements only has the seven `earn_text_` columns; the four
+  `news_text_` columns appear when other announcements were scored too. The
+  session describes the columns its panel has.
+- **A session with the scores is another dataset** than one without, as with
+  the other groups, and **without the flag nothing changes**.
+- **With `--demo`** the scores are simulated. No text exists and no model is
+  asked; they go through the real code that decides what is known on which day.
+
 ### Options
 
 The defaults are the built-in ones. `settings.toml` can change each of them.
@@ -447,10 +551,12 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--universe` | `stocks` | What is ranked: `stocks` or `etfs`. One session ranks one kind; see "Stocks and ETFs" above. |
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--fundamentals` | off | Give strategies the company financials next to the prices. The cache must have them (`python -m data.sharadar --add-fundamentals`); with `--demo` they are simulated. `--no-fundamentals` turns it off over a settings file that has it on. See [Company financials](#company-financials). |
+| `--events` | off | Give strategies the company events, insider trades and industry codes next to the prices. The cache must have them (`python -m data.sharadar --add-events`); with `--demo` they are simulated. `--no-events` turns it off over a settings file that has it on. See [Company events and insider trades](#company-events-and-insider-trades). |
+| `--announcements` | off | Give strategies the scores a language model gave each company's results press release, next to the prices. The cache must have them (`python -m data.edgar --build`, after the download and the scoring); with `--demo` they are simulated. `--no-announcements` turns it off over a settings file that has it on. See [Announcement scores](#announcement-scores). |
 | `--max-turns` | `200` | Safety cap on agent turns. |
 | `--train-timeout` | `1800` | Seconds allowed for each of the two phases of a training run (dev, then validation). See [Run time](#run-time). |
 | `--no-baseline` | off | Skip the baseline. For a long-short session only (its baseline is 12-1 momentum): a buy-only session is read against the market and refuses to start without it. `--baseline` turns it back on over a settings file that has it off. |
-| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, demo), unless a flag says otherwise. |
+| `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, events, announcement scores, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
 | `--no-audit` | off | Skip the audit of the shortlist when the session ends. `--audit` turns it back on over a settings file that has it off. |
 | `--audit-model` | `claude-opus-5-5` | The auditor. A stronger model than the researcher's, and a different one, on purpose: it reads a few short case files, so it costs little, and it is less likely to share the researcher's blind spots. |
@@ -1062,6 +1168,8 @@ ranking, and a comparison with a size-weighted index.
 | Using what the LLM remembers (hindsight) | Strategy code sees tickers as shuffled ids, so a table of "stocks that did well" has nothing to attach to. The shuffle depends on a secret kept outside the sandbox and on the strategy file's text, so an id learned in one run does not carry to an edited file. The static check rejects date-like text (`"2020-02-20"`, `"2020"`), any number from 1900 up or text with digits passed to a date function (`pd.Timestamp`, `to_datetime`, ...), and attributes that read the year or the absolute date (`.year`, `.strftime`, `.to_period`, `.asi8`, ...). Month, quarter and weekday stay available. |
 | Look-ahead | Two replay checks in every training process, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the first window a model is fitted on, the middle of the days that are scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, the model of each period, smoothing) on prices cut at two dates inside the scored days and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
 | Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
+| Events and insider trades used before they were public, or a sector picked by name | With `--events`, the harness builds the columns: a row counts only filings made before that day, never by the day of the event or the trade, and the build tests this on the finished table by hiding later filings and comparing. The replay checks above cover the columns in a training run. Sector and industry reach strategy code as numbers reshuffled for every strategy file, so a sector cannot be picked by its number. Telling sectors apart by their data is not prevented by code: the researcher's rules forbid it and the auditor looks for it. |
+| Announcement scores given with hindsight | With `--announcements`, the dates are guarded like any other column: a row counts only announcements filed before that day, and the build tests the finished table by hiding later ones. What the scoring model knew is not something code can check. The company's names, symbols, links and calendar years are replaced before a text is sent, as far as plain rules can find them (`python -m agent.text_scoring --check-hiding` counts what still shows of the names and four-digit years it knows), the scorer gets no tools and no date, and each text is a request of its own. What remains is said out loud: the researcher's rules, the auditor's checks (leakage is at least a concern for a result that rests on these columns) and a caution in the report. |
 | A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
 | The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. One thing no restatement by powers of two can see: the digits of an adjusted price or volume (whether a volume is a whole number, whether a price is on the cent grid) tell that an adjustment was made. The auditor is told to fail code that reads them. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
@@ -1481,7 +1589,7 @@ workspace from then was scored that way. What happens to it:
   the period boundaries. For results from before, "this same data" is
   therefore judged by what the session recorded about its prices (universe,
   number of tickers, first and last day, the rule for the stock list, with or
-  without financials). A newer download of the same list cannot be told apart
+  without financials and events). A newer download of the same list cannot be told apart
   that way, which errs on the side of counting a look.
 - **A rerun.** `--rerun OLD_WORKDIR RUN_ID` trains an earlier configuration
   under today's rules, periods included. That is the way to see what an old
@@ -1543,6 +1651,7 @@ not take it out of the library: the tries were made either way.
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |
 | `prompts.py` | System prompt and kickoff message. |
 | `demo_data.py` | Simulated prices, and simulated company reports, for `--demo` and the tests. |
+| `text_scoring.py` | The fixed scoring step for company announcements: one instruction, one request per text, five numbers back. Not part of a research session; run once before `--announcements` (`python -m agent.text_scoring`). |
 
 ## Design notes
 
