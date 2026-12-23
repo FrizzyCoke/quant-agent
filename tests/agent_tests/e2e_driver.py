@@ -94,6 +94,43 @@ def full_script(cfg):
     return [lambda body, b=b: [dict(x) for x in b] for b in blocks]
 
 
+def buy_only_script(cfg):
+    """A buy-only session: one model, then the same scores traded by other rules."""
+    sandbox = cfg.sandbox_dir
+    blocks = [
+        [tool_use(Q + "load_data")],
+        [tool_use("Write", file_path=str(sandbox / "strategies/idea.py"), content=LOOKBACKS)],
+        [
+            tool_use(
+                Q + "train_model",
+                strategy_file="strategies/idea.py",
+                model="signal",
+                params={"weights": {"m24": 1.0}},
+                hypothesis=HYPOTHESIS,
+            )
+        ],
+        [tool_use(Q + "evaluate", run_id="r002")],
+        [
+            tool_use(
+                Q + "trade_rules",
+                run_id="r002",
+                hold=0.4,
+                rebalance_every=5,
+                hypothesis="two-year momentum moves slowly: hold more names and trade weekly",
+            )
+        ],
+        # The side of the book is the session's: not a setting of the tool.
+        [tool_use(Q + "trade_rules", run_id="r002", side="long_short", band=0.5, hypothesis="x")],
+        # The market baseline has no ranking to trade.
+        [tool_use(Q + "trade_rules", run_id="r001", hold=0.4, hypothesis="x")],
+        [tool_use(Q + "read_research_log")],
+        [{"type": "text", "text": "Done."}],
+        [{"type": "text", "text": "Still done."}],
+        [{"type": "text", "text": CLOSING}],
+    ]
+    return [lambda body, b=b: [dict(x) for x in b] for b in blocks]
+
+
 # What an earlier researcher wrote, in another workspace and on other data.
 EARLIER_HYPOTHESIS = "eighteen months of momentum, an earlier idea"
 EARLIER_NOTE = "Eighteen-month momentum held on dev in the first workspace."
@@ -192,9 +229,14 @@ def main() -> None:
             recall=scenario == "recall",
             references=scenario == "recall",
         )
+    if scenario == "buy_only":
+        # Three dev periods, and a slow signal that the wider book carries past the market.
+        overrides.update(book="long_only", start="2010-01-01", max_runs=4)
     cfg = make_config(workdir, **overrides)
     if scenario == "full":
         steps = full_script(cfg)
+    elif scenario == "buy_only":
+        steps = buy_only_script(cfg)
     elif scenario in ("scratch", "recall"):
         steps = library_script(cfg)
     else:
@@ -244,6 +286,15 @@ def main() -> None:
         "report": cfg.report_path.read_text(encoding="utf-8"),
         "evil_exists": (cfg.state_dir / "evil.txt").exists(),
         "runs": sorted(session.log.runs()),
+        "trade_rules": {
+            run_id: [record.trade_rules, record.based_on]
+            for run_id, record in session.log.runs().items()
+        },
+        "validation_rules": {
+            run_id: record.validation.get("rules")
+            for run_id, record in session.log.runs().items()
+            if record.validated
+        },
         "runs_used": session.budget.runs_used,
         "estimated_usd": session.budget.estimated_usd,
         "reported_usd": session.budget.reported_usd,
