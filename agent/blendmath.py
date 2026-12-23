@@ -15,6 +15,9 @@ are applied to:
   periods before it;
 * for validation, they are chosen from all of dev.
 
+A recipe that leaves nothing to choose (every member kept, with equal weights
+or with the weights the researcher stated) is the same in every period.
+
 That is the same rule the models themselves follow (fitted again before each
 period, on the past only), one level up. It makes the last dev period a fair
 check of a recipe's choices: they were made without it.
@@ -82,6 +85,11 @@ class Recipe:
     def plain(self) -> bool:
         """The plain mean: every member of the pool, the same weight, in every period."""
         return self.top_k is None and self.weights == "equal"
+
+    @property
+    def fixed(self) -> bool:
+        """Nothing in it depends on results: the same members and weights in every period."""
+        return self.top_k is None and self.weights != "fit"
 
     def as_plain(self) -> Recipe:
         """The plain mean of the same pool, normalised and smoothed the same way."""
@@ -346,10 +354,10 @@ def compositions(
 
     ``returns``: the daily dev returns of every pool member, one column each.
     ``periods``: the dev periods, in order. See the top of this file for the
-    rule. A plain recipe has nothing to choose and is the same throughout.
+    rule. A recipe with nothing to choose is the same throughout.
     """
-    if recipe.plain:
-        same = equal_weights(recipe)
+    if recipe.fixed:
+        same = recipe.explicit_weights or equal_weights(recipe)
         return [dict(same) for _ in periods], dict(same)
     per_period = [equal_weights(recipe)]  # nothing earlier than the first period
     for i in range(1, len(periods)):

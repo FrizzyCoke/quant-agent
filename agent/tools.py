@@ -17,6 +17,22 @@ import anyio
 import numpy as np
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from .blend import (
+    asked_for_text,
+    check_lines,
+    composition_lines,
+    is_blend,
+    make_blend,
+)
+from .blendmath import (
+    DEFAULT_MAX_CORRELATION,
+    MAX_MEMBERS,
+    MIN_MEMBERS,
+    NORMALISE_CHOICES,
+    SELECT_CHOICES,
+    WEIGHT_CHOICES,
+    parse_recipe,
+)
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .library import earlier_search
@@ -122,6 +138,81 @@ EVALUATE_SCHEMA = {
         "run_id": {"type": "string", "description": "A run id returned by train_model, e.g. r003."}
     },
     "required": ["run_id"],
+    "additionalProperties": False,
+}
+
+BLEND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "members": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": MIN_MEMBERS,
+            "maxItems": MAX_MEMBERS,
+            "description": (
+                "The pool: run ids of runs you have trained, e.g. ['r003', 'r007', 'r009']. "
+                "Not blends."
+            ),
+        },
+        "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                "Keep only the best k of the pool. The harness picks them again before each "
+                "period, from the periods before it. Omit to keep every member."
+            ),
+        },
+        "select_by": {
+            "type": "string",
+            "enum": list(SELECT_CHOICES),
+            "description": (
+                "With top_k, what ranks the pool: the mean of a member's Sharpe over earlier "
+                "periods (mean, default), or that mean less its standard deviation across "
+                "them (mean_minus_std), which prefers a member that did evenly."
+            ),
+        },
+        "max_correlation": {
+            "type": "number",
+            "description": (
+                "With top_k: a member whose daily returns correlate above this with one "
+                f"already kept is passed over. Default {DEFAULT_MAX_CORRELATION}; 1 turns it off."
+            ),
+        },
+        "weights": {
+            "anyOf": [
+                {"type": "string", "enum": list(WEIGHT_CHOICES)},
+                {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+            ],
+            "description": (
+                "equal (default): every kept member the same. fit: weights fitted before each "
+                "period to the kept members' daily returns in earlier periods, none negative, "
+                "pulled half-way to equal. Or an object giving your own weight for each "
+                "member, e.g. {'r003': 2, 'r007': 1}."
+            ),
+        },
+        "normalise": {
+            "type": "string",
+            "enum": list(NORMALISE_CHOICES),
+            "description": (
+                "How each member's scores are put on one scale, day by day, before they are "
+                "averaged: rank (default) or zscore."
+            ),
+        },
+        "smooth_halflife": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": MAX_SMOOTH_HALFLIFE,
+            "description": (
+                "Half-life in days of an exponential average applied to the blended scores "
+                "of each ticker. 0 (default) means none. The members keep their own smoothing."
+            ),
+        },
+        "hypothesis": {
+            "type": "string",
+            "description": "One or two sentences: why these members, and what you expect.",
+        },
+    },
+    "required": ["members", "hypothesis"],
     "additionalProperties": False,
 }
 
@@ -425,10 +516,17 @@ class ResearchTools:
         return await self._guarded(work)
 
     def _evaluate(self, args: dict[str, Any]) -> dict[str, Any]:
-        session = self.session
         run_id = str(args.get("run_id", "")).strip()
         with self._lock:
-            record, cached = evaluate_run(session, run_id)
+            record, cached = evaluate_run(self.session, run_id)
+        lines = self._dev_lines(record, cached)
+        if is_blend(record):
+            lines += check_lines(record)
+        return _result("\n".join(lines) + self._budget())
+
+    def _dev_lines(self, record: RunRecord, cached: bool) -> list[str]:
+        """A run's dev result as the researcher reads it. Dev only, every line of it."""
+        session = self.session
         metrics = record.metrics or {}
         splits = session.splits
         n_periods = len(session.dev_periods())
@@ -511,6 +609,34 @@ class ResearchTools:
                 "distinct configurations that beat the baseline on dev and scores them on "
                 "validation. You will not see those results."
             )
+        return lines
+
+    # ------------------------------------------------------------------
+    async def blend(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._blend, args)
+
+        return await self._guarded(work)
+
+    def _blend(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        recipe = parse_recipe(args, MAX_SMOOTH_HALFLIFE)
+        with self._lock:
+            outcome = make_blend(session, recipe, str(args.get("hypothesis", "")))
+        record = outcome.record
+        if not outcome.ok or record is None:
+            return _result(outcome.message + self._budget(), is_error=True)
+        lines = [
+            outcome.message,
+            f"Asked for: {asked_for_text(record)}.",
+            "Who is in it. Members and weights are settled before each period, from the "
+            "periods before it, and for validation from all of dev:",
+            *composition_lines(record),
+            *self._dev_lines(record, cached=outcome.reused),
+            *check_lines(record),
+            "A blend is a configuration like any other: it used a training run and it counts "
+            "as a try.",
+        ]
         return _result("\n".join(lines) + self._budget())
 
     # ------------------------------------------------------------------
@@ -586,6 +712,19 @@ def build_server(session: Session):
             "split cannot be scored from here at all.",
             EVALUATE_SCHEMA,
         )(tools.evaluate),
+        tool(
+            "blend",
+            "Combine trained runs into one: their stored dev scores are put on one scale day "
+            "by day and averaged, and the result is scored on dev like any run. You name the "
+            "pool and how to combine it (all or the best top_k, equal, fitted or your own "
+            "weights, the smoothing). Whatever depends on results is settled by the harness "
+            "before each period from earlier periods only. Two checks on the last dev period "
+            "follow: a recipe that is not ahead of the plain mean of its pool there is "
+            "replaced by the plain mean, and a blend that is not ahead of its best member "
+            "there takes no place on the shortlist. Uses one training run from the budget "
+            f"and counts as a try. Needs {MIN_MEMBERS} to {MAX_MEMBERS} members.",
+            BLEND_SCHEMA,
+        )(tools.blend),
         tool(
             "read_research_log",
             "Read the research log: every configuration tried so far (including in earlier "
