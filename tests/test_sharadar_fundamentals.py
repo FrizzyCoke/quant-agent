@@ -416,6 +416,30 @@ def test_financials_can_be_added_to_a_cache_built_before_dollar_volume_was_store
     pd.testing.assert_frame_equal(load_fundamentals(), added)
 
 
+def test_a_cache_with_dollar_volume_that_does_not_state_its_volume_is_refused(
+    prices_only, raw, cache_dir, tmp_path, capsys
+):
+    """A cache of an unfinished version: the column is there, volume is on the old basis."""
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    half, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(half, cache_dir)
+    meta = store.read_meta()
+    del meta["volume"]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
+    assert store.has_dollar_volume() and not store.volume_matches_prices()
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    capsys.readouterr()
+    assert add(folder) == 2
+    said = capsys.readouterr().err
+    assert "unfinished version" in said and "downloaded again" not in said
+    assert f"--skip-download --fundamentals --size {SIZE} --watchlist {WATCHLIST}" in said
+    assert price_files(cache_dir) == before and not store.has_fundamentals()
+
+
 def test_adding_and_building_together_give_the_same_tables(
     prices_only, raw, cache_dir, tmp_path, monkeypatch
 ):

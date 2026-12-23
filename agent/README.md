@@ -300,7 +300,7 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--tickers`, `--start` | all | Restrict the tickers (all from the chosen universe; one of the other kind is refused) or the history. |
 | `--fundamentals` | off | Give strategies the company financials next to the prices. The cache must have them (`python -m data.sharadar --add-fundamentals`); with `--demo` they are simulated. `--no-fundamentals` turns it off over a settings file that has it on. See [Company financials](#company-financials). |
 | `--max-turns` | `200` | Safety cap on agent turns. |
-| `--train-timeout` | `900` | Seconds allowed for each of the two phases of a training run (dev, then validation). See [Run time](#run-time). |
+| `--train-timeout` | `1800` | Seconds allowed for each of the two phases of a training run (dev, then validation). See [Run time](#run-time). |
 | `--no-baseline` | off | Skip the baseline. For a long-short session only (its baseline is 12-1 momentum): a buy-only session is read against the market and refuses to start without it. `--baseline` turns it back on over a settings file that has it off. |
 | `--report-only` | off | Rebuild the report from the log without running the agent. Does not score anything. Like the next two commands, it works on the data the workspace's last session used (universe, tickers, start, financials, demo), unless a flag says otherwise. |
 | `--score-shortlist` | off | Score the current shortlist on validation, rebuild the report and exit, without running the agent. For after a session that was cut short. |
@@ -438,9 +438,29 @@ validation phase:
 | lightgbm | 49 + 65 = 114 s | 65 + 78 = 143 s | 4.0 GB |
 | mlp | 125 + 150 = 274 s | 244 + 443 = 687 s | 4.0 GB |
 
-`--train-timeout` is a limit for each phase, and its default went from 300 to
-900 seconds so that a neural net on a panel this size fits inside it. On a
-slower machine give it more (`--train-timeout 1800`). The validation phase is
+The same on the caches `python -m data.sharadar` builds now, with real ticker
+lifetimes from 2007 and made-up prices, the features built on wide tables (one
+column per ticker), which is the quick and memory-hungry way. Seconds for both
+phases together:
+
+| Tradable list (rows in the cache) | ridge | lightgbm | mlp | Peak memory |
+|---|---|---|---|---|
+| 500 (6.1 million, `--size 500`) | 157 s | 159 s | 602 s | 6.7 GB |
+| 1,500 (10.8 million, the default) | 332 s | 366 s | 1,930 s | 12.1 GB |
+
+Three times the tradable rows cost about twice the time for a ridge or a tree
+model and three times for the neural net, and not quite twice the memory. Most
+of the memory is the strategy's own feature tables, not the model: the same
+features built per ticker (`groupby(level="ticker")`) took 212 s and 4.9 GB
+for the ridge at 500 and 472 s and 8.6 GB at 1,500, slower and lighter. A
+machine with 16 GB that is also running other things is at its limit with the
+default list; build the cache with `--size 1000` or `--size 500` there.
+
+`--train-timeout` is a limit for each phase, and its default is 1,800 seconds
+(it was 900) so that a neural net on the default list fits inside it: its dev
+phase took 902 seconds and its validation phase about 1,000 here. On a slower
+machine give it more (`--train-timeout 3600`). One call of the training tool
+may last as long as both phases together. The validation phase is
 the longer one because its fit windows are the longest, and it runs for every
 training run although only the shortlist's scores are ever looked at; fitting
 it only for the shortlist would save about half the time and is not done yet.
@@ -892,7 +912,7 @@ ranking, and a comparison with a size-weighted index.
 | Look-ahead | Two replay checks in every training process, before its scores are kept. First the features are re-computed on history cut at four dates (two early ones, the end of the first window a model is fitted on, the middle of the days that are scored) and compared: if a past value changes when the future is removed, the run is rejected. Then the referee's own `check_no_lookahead` replays the whole pipeline (features, the model of each period, smoothing) on prices cut at two dates inside the scored days and compares the finished scores. Both are done in the process that scores dev and again in the one that scores validation. Each replay executes the strategy file from scratch, so nothing remembered from an earlier pass can be handed back. |
 | Company numbers used before they were public | With `--fundamentals`, the harness builds the financials columns, not the strategy: a row holds the latest report filed before that day, as first reported, never a later correction. The build tests this on the finished table by hiding all later filings and comparing. In a training run the replay checks above then cover these columns like prices: cutting history at a date removes every report filed after it. |
 | A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
-| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. One thing it lets through knowingly: a dividend scales earlier prices and not volume, so `close * volume` of adjusted prices understates the dollars traded a little for stocks that paid dividends later. That is small next to the spread of trading volume across stocks, and refusing it would leave no measure of liquidity. |
+| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any feature changes. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. One thing no restatement by powers of two can see: the digits of an adjusted price or volume (whether a volume is a whole number, whether a price is on the cent grid) tell that an adjustment was made. The auditor is told to fail code that reads them. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
 | Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. A check by name stops what it knows of; see the first limit below. |

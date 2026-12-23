@@ -212,7 +212,7 @@ class AgentConfig:
     horizon: int = MAX_HORIZON
     rank_by: str = "sharpe"
     shortlist: int = DEFAULT_SHORTLIST
-    train_timeout_s: int = 900
+    train_timeout_s: int = 1800
     universe: str = DEFAULT_UNIVERSE
     # Buy-only, or long and short (see BOOK_CHOICES).
     book: str = DEFAULT_BOOK

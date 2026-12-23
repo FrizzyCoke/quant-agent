@@ -42,7 +42,7 @@ rank_by = "sharpe"
 shortlist = 3
 # Seconds allowed for each of the two phases of a training run (dev, then
 # validation). A run fits the model before every period: four times for dev.
-train_timeout_s = 900
+train_timeout_s = 1800
 # Train the baseline first (the market when buy-only, else 12-1 momentum).
 # Runs are judged against it.
 baseline = true

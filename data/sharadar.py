@@ -141,7 +141,7 @@ LEAD_IN = pd.Timedelta(days=730)
 
 # How the cache's ``volume`` is adjusted, as meta.json records it. A cache
 # without the entry was written before it existed, on the split-only basis.
-VOLUME_BASIS = "close x volume is the dollars traded"
+VOLUME_BASIS = store.VOLUME_BASIS
 SPLIT_VOLUME_BASIS = "adjusted for splits only"
 
 RANK_WINDOW = 252  # trading days of dollar volume behind each ranking
@@ -1162,6 +1162,16 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
         print(
             f"There is no Sharadar price cache in {directory} to add the financials to. Build "
             "prices and financials together: `python -m data.sharadar --fundamentals`.",
+            file=sys.stderr,
+        )
+        return 2
+    if store.has_dollar_volume(directory) and not store.volume_matches_prices(directory):
+        print(
+            f"The price cache in {directory} has a `dollar_volume` column but does not say "
+            "that its volume goes with its prices: it was built by an unfinished version of "
+            "this loader and should not be used. Build prices and financials again from the "
+            "files you have: `python -m data.sharadar --skip-download --fundamentals --size "
+            f"{meta['universe_size']} --watchlist {meta['watchlist_size']}`.",
             file=sys.stderr,
         )
         return 2

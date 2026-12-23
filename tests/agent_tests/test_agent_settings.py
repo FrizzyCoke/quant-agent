@@ -9,8 +9,9 @@ import pytest
 import agent.run
 import agent.settings
 from agent.config import AgentConfig
-from agent.run import config_from, main, parse_args
+from agent.run import build_options, config_from, main, parse_args, tool_timeout_ms
 from agent.runner import SandboxGuard
+from agent.session import Session
 from agent.settings import (
     API_KEY_VAR,
     LAYOUT,
@@ -20,6 +21,7 @@ from agent.settings import (
     load_settings,
     read_env_file,
 )
+from agent_tests.helpers import make_config
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULTS = {f.name: f.default for f in dataclasses.fields(AgentConfig)}
@@ -293,3 +295,19 @@ def test_a_run_uses_the_key_file_without_ever_showing_the_key(tmp_path, monkeypa
     assert main(["--goal", "g", "--demo", "--workdir", str(tmp_path / "ws")]) == 0
     assert env_file.resolve() in seen["config"].protected_dirs
     assert f"from the {API_KEY_VAR} environment variable" in capsys.readouterr().out
+
+
+# --- how long one tool call may take --------------------------------------------------
+
+
+def test_a_tool_call_may_last_as_long_as_both_phases_of_a_training_run():
+    """A run that stays inside its limit in each phase is never given up on."""
+    cfg = dataclasses.replace(config_for("--goal", "g"), train_timeout_s=1000)
+    assert tool_timeout_ms(cfg) == (1000 + 1000 + 120) * 1000
+    assert tool_timeout_ms(config_for("--goal", "g")) >= 2 * DEFAULTS["train_timeout_s"] * 1000
+
+
+def test_the_session_is_started_with_that_wait(tmp_path):
+    session = Session.create(make_config(tmp_path, train_timeout_s=77))
+    options = build_options(session, server=None)
+    assert options.env["MCP_TOOL_TIMEOUT"] == str((77 + 77 + 120) * 1000)
