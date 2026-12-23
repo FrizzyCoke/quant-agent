@@ -566,7 +566,7 @@ The columns (`data.fundamentals.COLUMNS`), all in US dollars:
 from data.loader import load_fundamentals, load_prices, with_fundamentals
 
 panel = with_fundamentals(load_prices(), load_fundamentals())
-earnings_yield = panel["netinc"] / panel["marketcap"]   # how cheap a stock is for what it earns
+earnings_yield = panel["netinc"] / panel["marketcap"]  # how cheap a stock is for what it earns
 ```
 
 Things to know:

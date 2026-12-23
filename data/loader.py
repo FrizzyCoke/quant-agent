@@ -1,6 +1,6 @@
-"""Load cached prices, and company financials when the cache has them.
+"""Load cached prices, and company financials and events when the cache has them.
 
-This is the only way research code should read either.
+This is the only way research code should read any of them.
 """
 
 from __future__ import annotations
@@ -63,6 +63,25 @@ def load_fundamentals(
     return _select(
         store.read_open_fundamentals,
         lambda: store.read_sealed_fundamentals("load test-period financials"),
+        tickers,
+        start,
+        end,
+        include_test,
+    )
+
+
+def load_events(tickers=None, start=None, end=None, *, include_test: bool = False) -> pd.DataFrame:
+    """Return company events and insider trades as known on each day, indexed by (date, ticker).
+
+    One row per row of ``load_prices``, with the columns described in
+    ``data.events.COLUMNS``. A row dated t counts only filings made before
+    t, so it can be used like a price of that day. The arguments, and the
+    seal on the test period, are those of ``load_prices``. Raises
+    ``FileNotFoundError`` when the cache has no company events.
+    """
+    return _select(
+        store.read_open_events,
+        lambda: store.read_sealed_events("load test-period company events"),
         tickers,
         start,
         end,

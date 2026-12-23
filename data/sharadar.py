@@ -6,6 +6,9 @@ Run:  python -m data.sharadar                  download the files, then build th
                                                add company financials to the cache that is
                                                there, without changing its prices
       python -m data.sharadar --fundamentals   download and build prices and financials
+      python -m data.sharadar --add-events     add company events and insider trades to the
+                                               cache that is there, likewise
+      python -m data.sharadar --events         download and build prices and company events
 
 The Yahoo cache (data/download.py) holds 40 companies that are large today. A
 list picked that way has survivorship bias: every company on it is known, with
@@ -60,6 +63,18 @@ identity, and results made on it stay comparable. It needs the price files
 the cache was built from: if they were downloaded again since, the prices
 differ and the command says so.
 
+Company events and insider trades
+---------------------------------
+Sharadar's events table (in the Fundamentals and Bundle plans) lists the
+reports of material events each company filed, by day and kind, and its
+insiders table (Investors and Bundle plans) the trades of directors and
+officers in their own company's shares. ``--add-events`` and ``--events`` turn
+both, with the industry of each company from the ticker list, into a daily
+table next to the prices, the same way as the financials: ``data.events`` has
+the rules and the columns, ``data.sharadar_events`` reads the files.
+``--add-events`` leaves the prices alone and needs the price files the cache
+was built from.
+
 The data is licensed for personal use. It must not be committed or shared
 (data/raw and data/cache are in .gitignore), and under Sharadar's terms a
 subscriber who paid for less than twelve months deletes both folders within 30
@@ -112,6 +127,13 @@ SPLIT_CLOSE = "split_close"
 # A report's own market value (Sharadar's, on the filing day) and ours may
 # differ by this much before the report counts as a mismatch.
 MARKETCAP_TOLERANCE = 0.05
+# The plans that include each table that is not in the Prices plan, for the
+# message when Sharadar refuses a download.
+TABLE_PLANS = {
+    FUNDAMENTALS_TABLE: "Fundamentals or Bundle",
+    "events": "Fundamentals or Bundle",
+    "insiders": "Investors or Bundle",
+}
 PAGE_ROWS = 100_000  # the most rows Sharadar's query interface returns at a time
 _MAX_PAGES = 20
 SOURCE = "Sharadar"
@@ -210,7 +232,7 @@ def _response(table: str, key: str, query: dict, opener) -> Iterator:
             said = ""
         hint = ""
         if error.code in (401, 403):
-            plan = "Fundamentals or Bundle" if table == FUNDAMENTALS_TABLE else "Prices or Bundle"
+            plan = TABLE_PLANS.get(table, "Prices or Bundle")
             hint = f" Check the key, and that the plan is {plan} with full history."
         raise SharadarError(
             f"Sharadar refused the '{table}' download (HTTP {error.code}). "
@@ -362,6 +384,17 @@ _TEXT_COLUMNS = frozenset(
         "datekey",
         "reportperiod",
         "calendardate",
+        # The events and insiders tables, and the industry of a company.
+        "eventcodes",
+        "ownername",
+        "isdirector",
+        "isofficer",
+        "transactiondate",
+        "securityadcode",
+        "transactioncode",
+        "siccode",
+        "sector",
+        "famaindustry",
     }
 )
 
@@ -988,10 +1021,10 @@ def same_prices(built: pd.DataFrame, cached: pd.DataFrame) -> bool:
     )
 
 
-def _add_to_meta(directory: Path, summary: dict) -> None:
-    """Record the financials in meta.json, next to what it says about the prices."""
+def add_to_meta(directory: Path, summary: dict, key: str = "fundamentals") -> None:
+    """Record a table built next to the prices in meta.json, under ``key``."""
     meta = store.read_meta(directory)
-    meta["fundamentals"] = {
+    meta[key] = {
         "built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
         **summary,
     }
@@ -1009,33 +1042,56 @@ def _download_fundamentals(raw: Path) -> bool:
     return True
 
 
-def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
-    """Add the financials to the cache in ``directory`` without changing its prices."""
+def is_sharadar_cache(directory: Path) -> bool:
+    """Whether ``directory`` holds a price cache built by this module, with how it was built."""
     meta = store.read_meta(directory)
     settings = [meta.get(name) for name in ("start", "universe_size", "watchlist_size")]
-    if (
-        not str(meta.get("source", "")).startswith(SOURCE)
-        or not (directory / store.PRICES_FILE).is_file()
-        or any(value is None for value in settings)
-    ):
+    return (
+        str(meta.get("source", "")).startswith(SOURCE)
+        and (directory / store.PRICES_FILE).is_file()
+        and all(value is not None for value in settings)
+    )
+
+
+def rebuild_cached_prices(
+    raw: Path, directory: Path, *, split_close: bool = False
+) -> pd.DataFrame | None:
+    """The whole price panel of the cache in ``directory``, built again from the files in ``raw``.
+
+    A table that goes next to the prices (financials, company events) needs
+    one row per price row, the sealed test period included, and the sealed
+    file is not read for that. So the panel is built again in memory, the way
+    meta.json says the cache was built, and compared with the cache: the open
+    period row by row, the sealed period by the row count and the last day
+    recorded at the time. The prices on disk are not touched.
+
+    Returns the panel as ``build`` gives it (with the ``SPLIT_CLOSE`` helper
+    column when asked). Returns None, with the reason printed, when
+    ``directory`` holds no Sharadar cache, or when the files in ``raw`` no
+    longer give the prices that are in it.
+    """
+    if not is_sharadar_cache(directory):
         print(
-            f"There is no Sharadar price cache in {directory} to add the financials to. Build "
-            "prices and financials together: `python -m data.sharadar --fundamentals`.",
+            f"There is no Sharadar price cache in {directory} to add to. Build the prices "
+            "first, or together with what you want to add: `python -m data.sharadar "
+            "--fundamentals` or `python -m data.sharadar --events`.",
             file=sys.stderr,
         )
-        return 2
-    if download and not _download_fundamentals(raw):
-        return 2
-    print("building the prices again in memory, to line the financials up with them ...")
+        return None
+    meta = store.read_meta(directory)
     prices, rebuilt = build(
         raw,
         start=str(meta["start"]),
         size=int(meta["universe_size"]),
         watchlist=int(meta["watchlist_size"]),
         categories=tuple(meta.get("categories") or CATEGORIES),
-        split_close=True,
+        split_close=split_close,
     )
-    split_close = prices.pop(SPLIT_CLOSE)
+    cached = store.read_open_prices()
+    helper = [SPLIT_CLOSE] if split_close else []
+    # A cache written before a column existed is still the same prices.
+    newer = [name for name in prices.columns if name not in cached.columns and name not in helper]
+    compared = prices.drop(columns=[*newer, *helper])
     before_test = prices.index.get_level_values("date") < TEST_START
     # The open period is compared row by row. The sealed period is not read
     # here; the row count and the last day recorded when the cache was built
@@ -1043,20 +1099,36 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
     same_shape = all(
         meta.get(name) in (None, rebuilt[name]) for name in ("rows", "first_date", "last_date")
     )
-    if not same_shape or not same_prices(prices[before_test], store.read_open_prices()):
+    if not same_shape or not same_prices(compared[before_test], cached):
         print(
             f"The price files in {raw} do not give the prices that are in the cache: they "
-            "were downloaded again, or changed, since the cache was built. The financials "
+            "were downloaded again, or changed, since the cache was built. What is added "
             "must line up with the prices row for row, so nothing was written.\n"
-            "To build both from the files you have now: `python -m data.sharadar "
-            "--skip-download --fundamentals`. That gives a new dataset: results made on the "
-            "old cache are kept, and ranked apart from new ones.",
+            "To build everything from the files you have now: `python -m data.sharadar "
+            "--skip-download`, with --fundamentals or --events to insist on those. That "
+            "gives a new dataset: results made on the old cache are kept, and ranked apart "
+            "from new ones.",
             file=sys.stderr,
         )
+        return None
+    return prices.drop(columns=newer)
+
+
+def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
+    """Add the financials to the cache in ``directory`` without changing its prices."""
+    if not is_sharadar_cache(directory):
+        rebuild_cached_prices(raw, directory)  # says why not
         return 2
+    if download and not _download_fundamentals(raw):
+        return 2
+    print("building the prices again in memory, to line the financials up with them ...")
+    prices = rebuild_cached_prices(raw, directory, split_close=True)
+    if prices is None:
+        return 2
+    split_close = prices.pop(SPLIT_CLOSE)
     panel, summary = build_fundamentals(raw, prices, split_close)
     store.save_fundamentals(panel, directory)
-    _add_to_meta(directory, summary)
+    add_to_meta(directory, summary)
     print(format_fundamentals_summary(summary))
     print(f"saved to {directory}. The prices were not changed.")
     return 0
@@ -1138,15 +1210,35 @@ def main(argv=None) -> int:
         help="download only the fundamentals table and add the company financials to the "
         "cache that is there. The prices are not downloaded again and do not change",
     )
+    parser.add_argument(
+        "--events",
+        action="store_true",
+        help="also download the events and insiders tables (Bundle plan) and build the "
+        "company events and insider trades with the prices",
+    )
+    parser.add_argument(
+        "--add-events",
+        action="store_true",
+        help="download only the events and insiders tables and add the company events to the "
+        "cache that is there. The prices are not downloaded again and do not change",
+    )
     args = parser.parse_args(argv)
     if args.size < 1 or (args.watchlist is not None and args.watchlist < args.size):
         parser.error("--size must be at least 1 and --watchlist at least --size")
     raw = raw_dir() if args.raw_dir is None else args.raw_dir
     directory = store.data_dir()
 
-    if args.add_fundamentals:
+    # Imported here: it builds on this module.
+    from data import sharadar_events
+
+    if args.add_fundamentals or args.add_events:
         try:
-            return add_fundamentals(raw, directory, download=not args.skip_download)
+            # Both at once: the tables are downloaded once more for the second, never the prices.
+            if args.add_fundamentals:
+                code = add_fundamentals(raw, directory, download=not args.skip_download)
+                if code or not args.add_events:
+                    return code
+            return sharadar_events.add_events(raw, directory, download=not args.skip_download)
         except SharadarError as error:
             print(error, file=sys.stderr)
             return 2
@@ -1159,9 +1251,10 @@ def main(argv=None) -> int:
                 return 2
             print("downloading the ticker list from Sharadar ...", flush=True)
             download_tickers(key, raw)
-            # The fundamentals table before the large price table, so that a
-            # plan without it fails early.
+            # The fundamentals, events and insiders tables before the large
+            # price table, so that a plan without them fails early.
             extra = (FUNDAMENTALS_TABLE,) if args.fundamentals else ()
+            extra += sharadar_events.TABLES if args.events else ()
             for table in (WHOLE_TABLES[0], *extra, *WHOLE_TABLES[1:]):
                 print(f"downloading the '{table}' table from Sharadar ...", flush=True)
                 download_table(table, key, raw)
@@ -1189,6 +1282,18 @@ def main(argv=None) -> int:
                 # Nobody asked for financials in this run: a file that cannot be
                 # read must not stand between the user and their prices.
                 skipped = error
+        # The same for the company events: built whenever their files are there.
+        events_panel, events_skipped = None, None
+        if args.events or all(has_raw(raw, table) for table in sharadar_events.TABLES):
+            try:
+                events_panel, events_summary = sharadar_events.build_events(raw, prices)
+            except SharadarError as error:
+                if args.events:
+                    raise SharadarError(
+                        f"{error}\nNothing was written. To build the prices without the "
+                        "company events, run the command again without --events."
+                    ) from error
+                events_skipped = error
     except SharadarError as error:
         print(error, file=sys.stderr)
         return 2
@@ -1199,6 +1304,7 @@ def main(argv=None) -> int:
     report = check_prices(prices)
     # Financials belong to one set of prices: the old ones go before the new prices come.
     removed = store.remove_fundamentals(directory)
+    removed_events = store.remove_events(directory)
     store.save_prices(prices, directory)
     _write_meta(summary, bool(report["ok"]), directory)
 
@@ -1207,7 +1313,7 @@ def main(argv=None) -> int:
     print(format_report(open_report))
     if panel is not None:
         store.save_fundamentals(panel, directory)
-        _add_to_meta(directory, fundamentals_summary)
+        add_to_meta(directory, fundamentals_summary)
         print(format_fundamentals_summary(fundamentals_summary))
     elif skipped is not None:
         print(f"The company financials were NOT built: {skipped}")
@@ -1218,6 +1324,22 @@ def main(argv=None) -> int:
         print(
             "The company financials that were in the cache were built for the old prices and "
             "were removed. To have them again: `python -m data.sharadar --add-fundamentals`."
+        )
+    if events_panel is not None:
+        store.save_events(events_panel, directory)
+        add_to_meta(directory, events_summary, "events")
+        print(sharadar_events.format_events_summary(events_summary))
+    elif events_skipped is not None:
+        print(f"The company events were NOT built: {events_skipped}")
+        print("The prices are complete without them.")
+        if removed_events:
+            print(
+                "The company events that were in the cache, built for the old prices, were removed."
+            )
+    elif removed_events:
+        print(
+            "The company events that were in the cache were built for the old prices and "
+            "were removed. To have them again: `python -m data.sharadar --add-events`."
         )
     print(f"saved to {directory}")
     if open_report["ok"] and not report["ok"]:
@@ -1232,4 +1354,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the imported module, not this copy of it: data.sharadar_events
+    # imports data.sharadar, and an error it raises must be the SharadarError
+    # that ``main`` catches.
+    from data.sharadar import main as _main
+
+    sys.exit(_main())
