@@ -312,8 +312,8 @@ class Backend:
         """
         if self.recent_fn is None:
             raise BackendError(
-                "the data layer has no load_recent, which daily predictions read the latest "
-                "prices with"
+                "this backend was not given the data layer's load_recent, which only daily "
+                "predictions (agent.predict) read the latest prices with"
             )
         if universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
@@ -475,12 +475,16 @@ def read_splits(referee_splits: Any = None) -> Splits:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
 
 
-def load_backend(demo_cache: Path | None = None) -> Backend:
+def load_backend(demo_cache: Path | None = None, *, with_recent: bool = False) -> Backend:
     """Wire up the data layer and the referee.
 
     With ``demo_cache`` set, simulated prices are written there and the data
     layer is pointed at them for this process. The loader and the referee are
     the real ones either way.
+
+    ``with_recent`` is for ``agent.predict`` alone: it gives the backend the
+    function that reads prices up to the latest day, test period included, as
+    inputs for a prediction. A research session's backend does not have it.
     """
     try:
         import importlib
@@ -586,6 +590,6 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         changing_list=changing_list,
         cost_note=cost_note,
         groups=groups,
-        recent_fn=getattr(loader, "load_recent", None),
+        recent_fn=getattr(loader, "load_recent", None) if with_recent else None,
         live_period_fn=getattr(referee_splits, "live_period", None),
     )

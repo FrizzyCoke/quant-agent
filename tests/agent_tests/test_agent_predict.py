@@ -41,13 +41,15 @@ from data.seal import PREDICTION_INPUTS, SealedTestError
 from referee.portfolio import build_book
 
 SETTINGS = dict(start="2010-01-01", max_runs=30, book="long_only")
-FITTED, SLOW, FAST, BLEND, SMOOTH_BLEND, OTHER_RULES = (
+FITTED, SLOW, FAST, BLEND, SMOOTH_BLEND, OTHER_RULES, TREES, LONG_BLEND = (
     "r002",
     "r003",
     "r004",
     "r005",
     "r006",
     "r007",
+    "r008",
+    "r009",
 )
 DAY1, DAY2, DAY3, DAY4 = "2025-06-02", "2025-06-03", "2025-06-04", "2025-06-05"
 
@@ -88,7 +90,22 @@ def made(tmp_path_factory):
         assert outcome.ok, outcome.message
     outcome = apply_rules(session, FITTED, {"hold": 0.3, "keep": 0.5, "weighting": "rank"}, "h")
     assert outcome.ok, outcome.message
-    assert list(session.log.runs()) == [f"r{n:03d}" for n in range(1, 8)]
+    # Trees, whose fit depends on the order of the rows; and a blend with a
+    # fitted member that is smoothed over months, across the days models change.
+    outcome = train(
+        session,
+        TrainRequest(
+            strategy_file=momentum,
+            model="lightgbm",
+            params={"n_estimators": 30, "num_leaves": 7},
+            hypothesis="h",
+        ),
+    )
+    assert outcome.ok, outcome.message
+    recipe = parse_recipe({"members": [FITTED, SLOW], "smooth_halflife": 20.0}, MAX_SMOOTH_HALFLIFE)
+    outcome = make_blend(session, recipe, "slow blend")
+    assert outcome.ok, outcome.message
+    assert list(session.log.runs()) == [f"r{n:03d}" for n in range(1, 10)]
     return config
 
 
@@ -113,7 +130,9 @@ def picks_of(workdir, day):
 def open_session(workdir, tmp_path, **overrides):
     """A session on the workspace with the panel predictions are made from, on disk."""
     config = make_config(tmp_path, **{**SETTINGS, **overrides})
-    session = Session.create(config, load_backend(config.state_dir / "demo_cache"))
+    session = Session.create(
+        config, load_backend(config.state_dir / "demo_cache", with_recent=True)
+    )
     panel = session.backend.load_recent_prices(tickers=config.tickers, start=config.start)
     path = config.state_dir / predict.WORK_DIR / "prices.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,17 +142,17 @@ def open_session(workdir, tmp_path, **overrides):
 
 
 # --- the scores are the tested ones -------------------------------------------------
-@pytest.mark.parametrize("run_id", [FITTED, SLOW, BLEND, OTHER_RULES])
+@pytest.mark.parametrize("run_id", [FITTED, SLOW, BLEND, OTHER_RULES, TREES])
 def test_the_live_path_makes_the_scores_the_run_was_tested_with(workdir, tmp_path, run_id):
     """Fed the days of validation, the code that makes tomorrow's scores gives
     back, to the last digit, what the run stored when it was trained."""
     session, prices_path, days = open_session(workdir, tmp_path)
     following, sources = predict.prepare_following(session.config, run_id, 1)
-    last = session.splits.validation_periods[-1]
     stored = load_predictions(session, run_id, "validation")
-    for day in ("2022-03-15", "2023-11-24"):  # early in the period, and its last day
+    # In the first period, on the first day of the second, early in it, and on its last day.
+    for day in ("2020-06-01", "2022-01-03", "2022-03-15", "2023-11-24"):
         made_scores, _ = predict.make_scores(
-            session, following, sources, prices_path, days, Period(last.fit_end, last.start, day)
+            session, following, sources, prices_path, days, pd.Timestamp(day)
         )
         new = predict.scores_on(made_scores, pd.Timestamp(day))
         old = stored.xs(pd.Timestamp(day), level="date").dropna()
@@ -151,7 +170,7 @@ def test_the_check_at_the_start_compares_scores_with_scores(workdir, tmp_path):
         following, sources = predict.prepare_following(session.config, run_id, 1)
         check = predict.self_check(session, following, sources, prices_path, days)
         assert check["status"] == "passed" and check["day"] == "2023-11-24"
-        assert check["stocks_compared"] == check["stocks_stored"] == 12
+        assert check["stocks_compared"] == check["stocks_stored"] == check["stocks_made"] == 12
         # A blend's own smoothing starts from six half-lives back here and
         # from the start of validation in the stored scores: all but equal.
         assert check["rank_correlation"] == 1.0 if exact else check["rank_correlation"] > 0.99
@@ -190,13 +209,7 @@ def test_the_fit_is_a_live_job_with_the_guards_of_a_training_run(workdir, tmp_pa
     assert period == Period("2023-11-26", "2024-01-01", "2025-12-31")
     research = tmp_path / "research_cache"
     scores, fits = predict.make_scores(
-        session,
-        following,
-        sources,
-        prices_path,
-        days,
-        Period(period.fit_end, period.start, "2025-06-02"),
-        [research],
+        session, following, sources, prices_path, days, pd.Timestamp("2025-06-02"), [research]
     )
     job = seen["job"]
     assert job["phase"] == "live" and job["model"] == "ridge" and job["seed"] == 0
@@ -217,7 +230,9 @@ def test_the_fit_is_a_live_job_with_the_guards_of_a_training_run(workdir, tmp_pa
     # What the process reports: what was made and from how much, and nothing
     # about how well the model fitted or what mattered to it.
     result = json.loads(
-        (session.config.state_dir / predict.WORK_DIR / FITTED / "result.json").read_text()
+        (
+            session.config.state_dir / predict.WORK_DIR / f"{FITTED}-2024-01-01" / "result.json"
+        ).read_text()
     )
     assert set(result) == {
         "phase",
@@ -235,7 +250,14 @@ def test_the_fit_is_a_live_job_with_the_guards_of_a_training_run(workdir, tmp_pa
         "ok",
     }
     assert result["ok"] and result["phase"] == "live" and result["pred_coverage"] == 1.0
-    assert fits == [{"run": FITTED, "n_train_rows": result["n_train_rows"], "n_features": 2}]
+    assert fits == [
+        {
+            "run": FITTED,
+            "fit_end": "2023-11-26",
+            "n_train_rows": result["n_train_rows"],
+            "n_features": 2,
+        }
+    ]
     dates = scores.index.get_level_values("date")
     assert dates.min() == pd.Timestamp("2024-01-01") and dates.max() == pd.Timestamp("2025-06-02")
 
@@ -497,7 +519,7 @@ def test_an_entry_saved_after_the_close_is_late_and_later_books_leave_it_out(wor
     assert run(workdir, "--as-of", DAY2, now=too_late) == 1
     assert "LATE" in capsys.readouterr().out
     late = record_of(workdir)[-1]
-    assert late["signal_date"] == DAY2 and late["on_time"] is False and late["clock"] == "real"
+    assert late["signal_date"] == DAY2 and late["on_time"] is False and late["clock"] == "given"
     assert "Saved late" in (workdir / "predictions" / "latest.md").read_text()
     # One second before the close is in time.
     just = datetime(2025, 6, 5, 19, 59, 59, tzinfo=timezone.utc)
@@ -733,6 +755,9 @@ def test_what_cannot_be_followed_is_refused_with_a_reason(workdir, tmp_path, cap
         (["--run", FITTED, "--as-of", "soon"], "--as-of must be a date"),
         (["--run", FITTED, "--as-of", DAY1, "--update"], "need no download"),
         (["--run", FITTED, "--train-timeout", "0"], "at least 1 second"),
+        # Made-up prices end in 2025: without a day to pretend, the one entry
+        # that could be made would be the last, and late.
+        (["--run", FITTED], "Say which day to pretend it is"),
     ]
     for argv, message in cases:
         assert run(workdir, *argv) == 2, argv
@@ -801,6 +826,7 @@ def test_real_prices_are_read_from_a_folder_of_their_own(real_workspace, tmp_pat
     assert (live / "cache" / store.TEST_ACCESS_LOG).is_file()
     following = predict.read_following(config.workdir / "predictions")
     assert following["data"]["demo"] is False and following["check"]["status"] == "passed"
+    assert following["settings_from"] == "the run's session"
 
 
 def test_update_builds_the_folder_with_the_research_caches_stock_list(
@@ -810,11 +836,19 @@ def test_update_builds_the_folder_with_the_research_caches_stock_list(
     live = tmp_path / "live"
     calls = []
 
-    def fake_run(command, cwd, env, check):
-        calls.append((command, env[store.DATA_DIR_ENV_VAR]))
-        return type("Done", (), {"returncode": 0})()
+    def loader(code, writes_cache=True):
+        """Stands in for `python -m data.sharadar`: ends with ``code``."""
 
-    monkeypatch.setattr(predict.subprocess, "run", fake_run)
+        def fake_run(command, cwd, env, check):
+            calls.append((command, env[store.DATA_DIR_ENV_VAR]))
+            if writes_cache:
+                meta = {"built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+                (live / "cache" / store.META_FILE).write_text(json.dumps(meta))
+            return type("Done", (), {"returncode": code})()
+
+        return fake_run
+
+    monkeypatch.setattr(predict.subprocess, "run", loader(0))
     with pytest.raises(predict.PredictError, match="was not built by it"):
         predict.update_live_data(live, research, [])
     (research / store.META_FILE).write_text(
@@ -845,17 +879,369 @@ def test_update_builds_the_folder_with_the_research_caches_stock_list(
     ]
     # Built in the folder of its own, never in the research cache.
     assert data_dir == str(live / "cache") and data_dir != str(research)
+    # The loader itself takes these arguments: with nothing downloaded it gets
+    # as far as looking for its files (2), not stopping on an unknown flag.
+    from data import sharadar
+
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(tmp_path / "scratch_cache"))
+    assert sharadar.main([*command[3:], "--skip-download"]) == 2
+
     with pytest.raises(predict.PredictError, match="announcement scores"):
         predict.update_live_data(live, research, ["announcements"])
-
-    monkeypatch.setattr(
-        predict.subprocess, "run", lambda *a, **k: type("Done", (), {"returncode": 2})()
-    )
+    monkeypatch.setattr(predict.subprocess, "run", loader(2))
     with pytest.raises(predict.PredictError, match=r"download or the build .* failed"):
         predict.update_live_data(live, research, [])
-    monkeypatch.setattr(
-        predict.subprocess, "run", lambda *a, **k: type("Done", (), {"returncode": 1})()
-    )
+    # The loader ends with 1 when it wrote the cache and its checks found problems ...
+    monkeypatch.setattr(predict.subprocess, "run", loader(1))
     assert predict.update_live_data(live, research, []) == [
         "the loader's checks found problems in the downloaded prices"
     ]
+    # ... and so does a loader that crashed. Then the cache is not from this
+    # run, whatever was in the folder before, and nothing is predicted from it.
+    old = {"built_at_utc": "2026-12-01T00:00:00+00:00"}
+    (live / "cache" / store.META_FILE).write_text(json.dumps(old))
+    for code in (0, 1):
+        monkeypatch.setattr(predict.subprocess, "run", loader(code, writes_cache=False))
+        with pytest.raises(predict.PredictError, match="are not from this run"):
+            predict.update_live_data(live, research, [])
+
+
+# --- found by the independent review -------------------------------------------------
+def test_the_order_of_two_tickers_does_not_depend_on_the_others():
+    names = [f"S{n:02d}" for n in range(30)]
+    places = runner.shuffled_places(names, seed=5)
+    assert sorted(places) == list(range(30)) and list(places) != list(range(30))
+    assert list(runner.shuffled_places(names, seed=6)) != list(places)  # the seed decides
+    order = [names[i] for i in np.argsort(places)]
+    for extra in (["A00"], ["S99", "M50", "A00"]):
+        more = sorted(names + extra)
+        again = runner.shuffled_places(more, seed=5)
+        kept = [more[i] for i in np.argsort(again) if more[i] in names]
+        assert kept == order, extra
+    fewer = [name for name in names if name not in ("S03", "S17")]
+    left = [fewer[i] for i in np.argsort(runner.shuffled_places(fewer, seed=5))]
+    assert left == [name for name in order if name in fewer]
+
+
+def test_a_stock_that_comes_into_view_later_does_not_change_an_earlier_fit(
+    workdir, tmp_path, monkeypatch
+):
+    """Real prices downloaded later hold stocks the research cache did not.
+    Trees are fitted row by row, in the order of the hidden ticker ids, so a
+    new ticker must not reshuffle the others: the scores of the run's own
+    stocks stay the ones it stored, to the last digit."""
+    from agent.interfaces import Backend
+
+    real = Backend.load_recent_prices
+
+    def one_more(self, tickers=None, **kwargs):
+        panel = real(self, tickers=[*tickers, "S20"], **kwargs)
+        late = (panel.index.get_level_values("ticker") == "S20") & (
+            panel.index.get_level_values("date") < "2024-03-01"
+        )
+        return panel[~late]
+
+    monkeypatch.setattr(Backend, "load_recent_prices", one_more)
+    session, prices_path, days = open_session(workdir, tmp_path)
+    panel = pd.read_parquet(prices_path)
+    assert panel.index.get_level_values("ticker").nunique() == 13
+    following, sources = predict.prepare_following(session.config, TREES, 1)
+    check = predict.self_check(session, following, sources, prices_path, days)
+    assert check["status"] == "passed" and check["rank_correlation"] == 1.0
+    assert check["stocks_made"] == check["stocks_stored"] == 12
+    made_scores, _ = predict.make_scores(
+        session, following, sources, prices_path, days, pd.Timestamp("2023-11-24")
+    )
+    stored = load_predictions(session, TREES, "validation")
+    pd.testing.assert_series_equal(
+        predict.scores_on(made_scores, pd.Timestamp("2023-11-24")).sort_index(),
+        stored.xs(pd.Timestamp("2023-11-24"), level="date").dropna().sort_index(),
+        check_names=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_a_blend_smoothed_over_months_is_carried_across_a_change_of_model(
+    workdir, tmp_path, monkeypatch
+):
+    """Six half-lives of 20 days reach far behind the day a period's model
+    was fitted up to. Early in a period the blend's average therefore runs
+    over scores of the model before, as it does in a test."""
+    session, prices_path, days = open_session(workdir, tmp_path)
+    following, sources = predict.prepare_following(session.config, LONG_BLEND, 1)
+    assert following["recipe"]["blend"]["smooth_halflife"] == 20.0
+    stored = load_predictions(session, LONG_BLEND, "validation")
+
+    def compare(day):
+        made_scores, fits = predict.make_scores(
+            session, following, sources, prices_path, days, pd.Timestamp(day)
+        )
+        new = predict.scores_on(made_scores, pd.Timestamp(day)).sort_index()
+        old = stored.xs(pd.Timestamp(day), level="date").dropna().sort_index()
+        assert list(new.index) == list(old.index)
+        return new, old, fits, made_scores.index.get_level_values("date").min()
+
+    # A week into the second period: both models of each member are fitted.
+    new, old, fits, first = compare("2022-01-10")
+    assert [(fit["run"], fit["fit_end"]) for fit in fits] == [
+        (FITTED, "2019-11-26"),
+        (FITTED, "2021-11-26"),
+        (SLOW, "2019-11-26"),
+        (SLOW, "2021-11-26"),
+    ]
+    assert first == days[days.searchsorted(pd.Timestamp("2022-01-10")) - 120]
+    # The stored average runs from the start of validation, this one over six
+    # half-lives: they differ by the weight of what lies further back, 1/64.
+    assert (new - old).abs().max() < 0.02 and new.rank().corr(old.rank()) > 0.99
+    # Without the earlier model the average would start at the new period, a week old.
+    cold = predict.blend_scores(
+        {
+            name: load_predictions(session, name, "validation").loc["2022-01-01":"2022-01-10"]
+            for name in (FITTED, SLOW)
+        },
+        [((pd.Timestamp("2022-01-01"), pd.Timestamp("2022-01-10")), {FITTED: 0.5, SLOW: 0.5})],
+        "rank",
+    )
+    cold = predict.scores_on(predict.smooth_scores(cold, 20.0), pd.Timestamp("2022-01-10"))
+    assert (cold.sort_index() - old).abs().max() > 5 * (new - old).abs().max()
+
+    # Late in the period one model serves, and the average has all it needs.
+    new, old, fits, first = compare("2023-11-24")
+    assert [fit["fit_end"] for fit in fits] == ["2021-11-26", "2021-11-26"]
+    assert first == pd.Timestamp("2022-01-03") and (new - old).abs().max() < 1e-7
+    # At the start of validation there is no model before: a cold start, as in the test.
+    new, old, fits, first = compare("2020-01-10")
+    assert len(fits) == 2 and first == pd.Timestamp("2020-01-01")
+    assert (new - old).abs().max() < 1e-12
+
+
+def test_a_blend_smoothed_over_months_can_be_followed(workdir):
+    assert run(workdir, "--run", LONG_BLEND, "--as-of", "2024-01-10") == 0
+    following = predict.read_following(workdir / "predictions")
+    assert following["check"]["status"] == "passed"
+    entry = record_of(workdir)[-1]
+    # The walk begins with the test period: no model from before it is asked.
+    assert [(fit["run"], fit["fit_end"]) for fit in entry["fits"]] == [
+        (FITTED, "2023-11-26"),
+        (SLOW, "2023-11-26"),
+    ]
+
+
+def test_no_model_is_followed_until_its_first_scores_exist(workdir, monkeypatch, capsys):
+    def fails(*args, **kwargs):
+        raise predict.PredictError("the model of r002 could not be fitted: out of memory")
+
+    monkeypatch.setattr(predict, "make_scores", fails)
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 2
+    assert "could not be fitted" in capsys.readouterr().err
+    assert not (workdir / "predictions").exists()
+
+
+def test_the_description_of_the_model_is_part_of_the_record(three_days, capsys):
+    folder = three_days / "predictions"
+    path = folder / "following.json"
+    following = json.loads(path.read_text())
+    following["rules"]["hold"] = 0.5  # a wider book, after the fact
+    path.write_text(json.dumps(following, indent=2) + "\n")
+    assert run(three_days, "--verify") == 1
+    out = capsys.readouterr().out
+    assert "following.json is not the description that was written" in out
+    assert run(three_days, "--as-of", DAY4) == 2
+    assert "not as it was written" in capsys.readouterr().err
+    assert not (folder / "picks" / f"{DAY4}.csv").exists()
+
+
+def test_the_weights_of_a_blend_keep_their_order(workdir):
+    assert run(workdir, "--run", BLEND, "--as-of", DAY1, "--no-check") == 0
+    text = (workdir / "predictions" / "following.json").read_text()
+    assert text.index(f'"{SLOW}": 0.5') < text.index(f'"{FAST}": 0.5')
+    following = predict.read_following(workdir / "predictions")
+    assert list(following["recipe"]["blend"]["weights"]) == [SLOW, FAST]
+
+
+def test_the_end_of_the_record_taken_off_cleanly_is_what_the_fingerprint_is_for(three_days, capsys):
+    """The chain says nothing about what came after its last line. The
+    fingerprint of the last line, kept somewhere else, does."""
+    folder = three_days / "predictions"
+    head = predict.record_head(folder)
+    write_lines(folder, lines_of(folder)[:-1])
+    (folder / "picks" / f"{DAY3}.csv").unlink()
+    assert run(three_days, "--verify") == 0
+    assert head not in capsys.readouterr().out
+
+
+def test_a_record_cut_off_by_a_crash_can_be_repaired(three_days, capsys):
+    folder = three_days / "predictions"
+    whole = (folder / "record.jsonl").read_bytes()
+    assert run(three_days, "--repair") == 0
+    assert "nothing was taken off" in capsys.readouterr().out
+    assert (folder / "record.jsonl").read_bytes() == whole
+
+    # The power went while the fourth day's line was being written ...
+    (folder / "record.jsonl").write_bytes(whole + b'{"kind":"picks","signal_da')
+    assert run(three_days, "--verify") == 1
+    assert "--repair" in capsys.readouterr().out
+    assert run(three_days, "--repair") == 0
+    out = capsys.readouterr().out
+    assert "an unfinished last line" in out and "as it was written again" in out
+    lines = lines_of(folder)
+    assert b"\n".join(lines[:4]) + b"\n" == whole
+    repair = json.loads(lines[4])
+    assert repair["kind"] == "repair" and repair["taken_off"] == ["an unfinished last line"]
+    assert (folder / repair["kept_in"]).read_bytes() == b'{"kind":"picks","signal_da\n'
+    assert predict.verify_record(folder) == ([], [])
+
+    # ... or after the line was written and before its picks file was whole.
+    assert run(three_days, "--as-of", DAY4) == 0
+    (folder / "picks" / f"{DAY4}.csv").write_bytes(b"")
+    assert run(three_days, "--verify") == 1
+    capsys.readouterr()
+    assert run(three_days, "--repair") == 0
+    assert f"the entry of {DAY4}" in capsys.readouterr().out
+    assert predict.verify_record(folder) == ([], [])
+    assert [e["kind"] for e in record_of(three_days)] == [
+        "follow",
+        "picks",
+        "picks",
+        "picks",
+        "repair",
+        "repair",
+    ]
+    # The day can be saved again, and the book goes on from the third day.
+    assert run(three_days, "--as-of", DAY4) == 0
+    three, four = picks_of(three_days, DAY3), picks_of(three_days, DAY4)
+    assert (four["previous_weight"] == three["weight"].reindex(four.index).fillna(0)).all()
+    assert predict.verify_record(folder) == ([], [])
+
+
+def test_a_run_whose_session_is_not_in_the_log_is_followed_with_a_warning(workdir, capsys):
+    log = workdir / "state" / "research_log.jsonl"
+    lines = log.read_text().splitlines()
+    start = next(line for line in lines if '"kind": "session"' in line)
+    # The settings of another, later session stand in, and the person is told.
+    other = json.loads(start)
+    other["session"] = "another1"
+    lines.remove(start)
+    log.write_text("\n".join([*lines, json.dumps(other)]) + "\n")
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1) == 0
+    assert "the log does not say which session made r002" in capsys.readouterr().out
+    following = predict.read_following(workdir / "predictions")
+    assert following["settings_from"] == "the last session of the workspace"
+
+    # With no session's settings at all there is nothing to go by.
+    shutil.rmtree(workdir / "predictions")
+    log.write_text("\n".join(lines) + "\n")
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1) == 2
+    assert "does not say which data r002 was made on" in capsys.readouterr().err
+    assert not (workdir / "predictions").exists()
+
+
+def test_a_wider_stock_list_than_the_run_was_tested_on_fails_the_check(
+    workdir, tmp_path, monkeypatch
+):
+    session, prices_path, days = open_session(workdir, tmp_path, tickers=None)
+    following, sources = predict.prepare_following(session.config, SLOW, 1)
+    check = predict.self_check(session, following, sources, prices_path, days)
+    # Every stored score is matched, among three times as many stocks.
+    assert check["stocks_compared"] == check["stocks_stored"] == 12
+    assert check["stocks_made"] == 40 and check["status"] == "failed"
+
+
+def test_prices_of_a_day_in_progress_are_refused(real_workspace, capsys):
+    config, research, run_id = real_workspace
+    # The made-up prices end on 2025-12-31. At 10:00 in New York that day's close is ahead.
+    morning = datetime(2025, 12, 31, 15, 0, tzinfo=timezone.utc)
+    code = run(config.workdir, "--run", run_id, "--data-dir", str(research), now=morning)
+    assert code == 2
+    assert "a day whose close is still to come" in capsys.readouterr().err
+    assert not (config.workdir / "predictions").exists()
+    evening = datetime(2025, 12, 31, 22, 0, tzinfo=timezone.utc)
+    assert run(config.workdir, "--run", run_id, "--data-dir", str(research), now=evening) == 0
+    assert record_of(config.workdir)[-1]["on_time"] is True
+
+
+def test_prices_with_no_new_day_are_reported_once_their_close_has_passed(real_workspace, capsys):
+    config, research, run_id = real_workspace
+    evening = datetime(2025, 12, 31, 22, 0, tzinfo=timezone.utc)
+    assert run(config.workdir, "--run", run_id, "--data-dir", str(research), now=evening) == 0
+    before = (config.workdir / "predictions" / "record.jsonl").read_bytes()
+    capsys.readouterr()
+    # The next morning the predictions are still ahead of their close: all is well.
+    morning = datetime(2026, 1, 2, 14, 0, tzinfo=timezone.utc)
+    assert run(config.workdir, "--data-dir", str(research), now=morning) == 0
+    assert "MIND" not in capsys.readouterr().out
+    # A day later the same prices mean a day is going missing: said, and not with a 0.
+    stale = datetime(2026, 1, 5, 14, 0, tzinfo=timezone.utc)
+    assert run(config.workdir, "--data-dir", str(research), now=stale) == 1
+    assert "the prices hold no later day" in capsys.readouterr().out
+    assert (config.workdir / "predictions" / "record.jsonl").read_bytes() == before
+
+
+def test_a_held_stock_that_leaves_the_list_is_sold(tmp_path, monkeypatch):
+    """A cache whose stock list changes over time (an ``in_universe`` column),
+    as the Sharadar loader builds it."""
+    from agent.demo_data import make_demo_prices
+
+    panel = make_demo_prices(n_tickers=12)
+    dates = panel.index.get_level_values("date")
+    tickers = panel.index.get_level_values("ticker")
+    panel[store.UNIVERSE_COLUMN] = ~((tickers == "S09") & (dates < "2021-01-01"))
+    research = tmp_path / "research_cache"
+    store.save_prices(panel, research)
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(research))
+    config = make_config(tmp_path, demo=False, tickers=None, **SETTINGS)
+    session = Session.create(config)
+    session.log.append("session", event="start", data=data_settings(config))
+    outcome = train(
+        session,
+        TrainRequest(
+            strategy_file=write_strategy(session, "mom.py", MOMENTUM),
+            model="lightgbm",
+            params={"n_estimators": 30, "num_leaves": 7},
+            hypothesis="h",
+        ),
+    )
+    assert outcome.ok, outcome.message
+
+    yesterday = tmp_path / "live1"
+    store.save_prices(panel[dates <= "2025-12-30"], yesterday)
+    at = datetime(2025, 12, 30, 23, 0, tzinfo=timezone.utc)
+    argv = ["--run", outcome.record.run_id, "--data-dir", str(yesterday)]
+    assert run(config.workdir, *argv, now=at) == 0
+    following = predict.read_following(config.workdir / "predictions")
+    # Trees on a changing list, checked against the scores stored in validation.
+    assert following["check"]["status"] == "passed"
+    assert following["check"]["rank_correlation"] == 1.0
+    first = picks_of(config.workdir, "2025-12-30")
+    held = first.index[first["weight"] > 0]
+    assert len(first) == 12 and len(held) == 2
+
+    # The next day one of the two is off the list.
+    gone = held[0]
+    today = panel.copy()
+    today.loc[(pd.Timestamp("2025-12-31"), gone), store.UNIVERSE_COLUMN] = False
+    live = tmp_path / "live2"
+    store.save_prices(today, live)
+    at = datetime(2025, 12, 31, 23, 0, tzinfo=timezone.utc)
+    assert run(config.workdir, "--data-dir", str(live), now=at) == 0
+    second = picks_of(config.workdir, "2025-12-31")
+    assert len(second) == 12 and second["score"].notna().sum() == 11
+    row = second.loc[gone]
+    assert np.isnan(row["score"]) and np.isnan(row["rank"])
+    assert row["weight"] == 0 and row["previous_weight"] == 0.5 and row["action"] == "sell"
+    assert np.isclose(second["weight"].sum(), 1.0) and (second["weight"] > 0).sum() == 2
+    entry = record_of(config.workdir)[-1]
+    assert entry["n_scored"] == 11 and entry["on_time"] is True
+
+
+def test_a_research_session_has_no_way_to_the_latest_prices(workdir, tmp_path):
+    from agent.interfaces import BackendError
+
+    config = make_config(tmp_path, **SETTINGS)
+    session = Session.create(config)  # as agent.run makes it
+    assert session.backend.recent_fn is None
+    with pytest.raises(BackendError, match="only daily predictions"):
+        session.backend.load_recent_prices(tickers=config.tickers, start=config.start)
+    last = session.prices().index.get_level_values("date").max()
+    assert last < pd.Timestamp(session.splits.test_start)
