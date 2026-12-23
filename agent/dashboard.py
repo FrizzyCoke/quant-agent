@@ -344,6 +344,7 @@ def _dataset(sessions: list[dict[str, Any]], tag: str) -> dict[str, Any]:
                 "last": described.get("last"),
                 "list": _text(described.get("list"), 300),
                 "fundamentals": bool(described.get("fundamentals")),
+                "events": bool(described.get("events")),
                 "splits": described.get("splits"),
             }
     # A log from before sessions described their data: only the settings are known.
@@ -357,6 +358,7 @@ def _dataset(sessions: list[dict[str, Any]], tag: str) -> dict[str, Any]:
                 "tickers": len(tickers) if isinstance(tickers, list) else None,
                 "first": data.get("start"),
                 "fundamentals": bool(data.get("fundamentals")),
+                "events": bool(data.get("events")),
             }
     return {}
 

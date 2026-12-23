@@ -117,6 +117,10 @@ SMOOTH_WARMUP_HALFLIVES = 6
 # of two each ticker's prices are multiplied by (a power of two changes no
 # digit of a floating-point number, so honest features come out the same to
 # the last bit and no tolerance has to be argued over).
+# Columns that label a company's line of business with a code, when the panel
+# has the company events (``data.events.GROUP_COLUMNS``). Which code stands
+# for which sector is hidden from strategy code the way tickers are.
+LABEL_COLUMNS = ("sector", "industry")
 PRICE_COLUMNS = ("open", "high", "low", "close")
 VOLUME_COLUMN = "volume"
 LEVEL_FACTOR_POWERS = (-3, -2, -1, 1, 2, 3)
@@ -733,7 +737,9 @@ def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[st
     Which ticker gets which id is a shuffle decided by ``seed``, which the
     parent derives from a secret and the strategy source. The same file always
     sees the same labels (so a run can be repeated), an edited file sees new
-    ones, and no file can know them in advance.
+    ones, and no file can know them in advance. The codes of the sector and
+    industry columns, when there are any, are reshuffled the same way
+    (``hide_labels``).
     """
     tickers = sorted(prices.index.get_level_values("ticker").unique())
     order = np.random.default_rng(seed).permutation(len(tickers))
@@ -742,7 +748,30 @@ def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[st
         ticker: f"id{position:0{width}d}" for ticker, position in zip(tickers, order, strict=True)
     }
     hidden = prices.rename(index=alias, level="ticker").sort_index()
-    return hidden, {hidden_id: ticker for ticker, hidden_id in alias.items()}
+    return hide_labels(hidden, seed), {hidden_id: ticker for ticker, hidden_id in alias.items()}
+
+
+def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Reshuffle the codes of the sector and industry columns, when the panel has them.
+
+    A sector's code would otherwise be the same in every file, and a
+    researcher who knows which sectors did well could pick them out by
+    number. After the shuffle a code says only which rows belong together:
+    the same rows share a code as before, which code it is depends on
+    ``seed`` like the ticker ids do, and a missing label stays missing.
+    """
+    present = [name for name in LABEL_COLUMNS if name in prices.columns]
+    if not present:
+        return prices
+    prices = prices.copy()
+    for position, name in enumerate(present):
+        values = prices[name].to_numpy(dtype="float64")
+        known = ~np.isnan(values)
+        codes = np.unique(values[known])
+        shuffled = np.random.default_rng([seed, position + 1]).permutation(len(codes))
+        values[known] = shuffled[np.searchsorted(codes, values[known])]
+        prices[name] = values.astype(prices[name].dtype)
+    return prices
 
 
 @dataclass

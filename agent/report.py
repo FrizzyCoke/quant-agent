@@ -22,6 +22,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .column_groups import SPECS
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
@@ -738,7 +739,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
-        f"- Company financials: {financials_line(session)}",
+        *column_group_lines(session),
         f"- Splits: {splits.describe()}",
         f"- Dev periods: {_dev_periods_line(session)}",
         f"- Model: {cfg.model}",
@@ -1006,15 +1007,21 @@ def set_aside_report(session: Session) -> Path | None:
     return kept
 
 
-def financials_line(session: Session) -> str:
-    """Whether strategies could read the company financials, and under which rule."""
-    backend = session.backend
-    if not session.config.fundamentals:
-        return "not used. Strategies saw prices and volume only."
-    return (
-        f"available to strategies, next to prices and volume. {backend.fundamentals_rule}. "
-        f"Source: {backend.fundamentals_source.rstrip('.')}."
-    )
+def column_group_lines(session: Session) -> list[str]:
+    """Per group of columns: whether strategies could read it, and under which rule."""
+    active = {group.spec.key: group for group in session.column_groups()}
+    lines = []
+    for key, spec in SPECS.items():
+        label = f"{spec.label[0].upper()}{spec.label[1:]}"
+        if key not in active:
+            lines.append(f"- {label}: not used.")
+            continue
+        group = active[key]
+        lines.append(
+            f"- {label}: available to strategies, next to prices and volume. {group.rule}. "
+            f"Source: {group.source.rstrip('.')}."
+        )
+    return lines
 
 
 def write_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
