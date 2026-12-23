@@ -35,6 +35,19 @@ In between, three strategies that cheat in known ways (tomorrow's price,
 statistics over the whole history, the level of an adjusted price) are sent
 in and have to be refused.
 
+**Both kinds of book.** The runs are trained and scored as the referee's
+long-short book, which holds no market at all, so that "zero" means zero.
+A research session is buy-only by default (``agent/book.py``), and its book
+is built by other code (``referee/portfolio.py``). So the scores of every
+run are also traded as the standard buy-only book, by the same referee
+call a buy-only session makes, and compared day by day with the market: every
+stock held in equal amounts, the baseline of such a session. On shuffled
+returns a buy-only book has to earn what the market earns and nothing more,
+whatever its scores; the scores of 12-1 momentum are traded a second time by
+rules that use everything the trade_rules tool offers (weights by rank and by
+volatility, a look at the ranking once a week, a band). The column planted a
+day too early has to earn nothing over the market, and the loud one a lot.
+
 What it leaves alone. Nothing after the end of dev is in either copy: the
 prices are cut there before anything is computed, so no price of the
 validation years or of the sealed test is scored, fitted on or shown. (Every
@@ -84,6 +97,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .book import MARKET_RULES, standard_rules
 from .config import DEFAULT_UNIVERSE, MAX_HORIZON, UNIVERSE_CHOICES, AgentConfig
 from .interfaces import Backend, BackendError, load_backend
 from .session import Session
@@ -124,9 +138,12 @@ MIN_NAMES = 5  # tickers a day needs for a rank IC, as in the referee
 # "About zero" means within this many standard errors, for the IC and for the
 # mean daily return before costs. Where there is nothing to find both are
 # averages of numbers with mean zero that do not depend on each other from day
-# to day, so the t-statistics behave. One number crosses 3.5 by chance about
-# once in 2,000 tries; a run looks at about a dozen, so about one sound run in
-# 200 fails a check. Hence the advice to run a failure again with another seed.
+# to day, so the t-statistics behave. The same band is used for a buy-only
+# book's lead over the market, which is such an average too. One number
+# crosses 3.5 by chance about once in 2,000 tries; a run looks at about twenty
+# (some of them move together, being made of the same scores), so about one
+# sound run in 100 fails a check. Hence the advice to run a failure again
+# with another seed.
 ZERO_BAND = 3.5
 # "The same as planted": the IC the pipeline reports for a planted column that
 # is read as it stands, over the IC ``planted_ic`` computes for that column
@@ -146,6 +163,31 @@ LEARNED_BY_A_MODEL = (0.5, 1.1)
 # in either direction would be taught by the early column or by nothing. The
 # runs on the shuffled copy use the horizon of a research session.
 LEARN_HORIZON = 1
+
+# The book the runs are trained and scored as: the referee's own long-short
+# book, which is all the checks above are about.
+BOOK = "long_short"
+# The same scores as a buy-only book, against the market. "Earns what was
+# planted": the loud column's lead over the market, in standard errors, has to
+# be above this. It comes out in the dozens; a book that never got the planted
+# return comes out within a few of zero.
+BUY_ONLY_FOUND = 6.0
+# Trade rules that go through every part of the rule code the standard
+# buy-only book leaves out: weights by rank and by volatility, a look at the
+# ranking once a week with positions drifting in between, and a band. No cap
+# on a position: on a small list a cap leaves cash, and cash trails the market
+# without anything being wrong.
+OTHER_RULES = {
+    "side": "long_only",
+    "hold": 0.3,
+    "keep": 0.5,
+    "weighting": "rank",
+    "risk": "inverse_vol",
+    "rebalance_every": 5,
+    "band": 0.25,
+}
+MOMENTUM_NAME = "12-1 momentum, no fitting"
+OTHER_RULES_NAME = "12-1 momentum again, buy-only by other trade rules"
 
 # The fitted models that can be left out to save time. The tree that memorises
 # always runs: it is the one that shows a model scored on rows it was fitted on.
@@ -544,6 +586,11 @@ class Check:
     planted_ic: float | None = None  # what there was to find
     share_found: float | None = None
     flagged: bool | None = None  # the referee called the result invalid
+    # The same scores as a buy-only book: its return before costs over the
+    # market's, a year, and that lead in standard errors. None: not measured.
+    buy_only_lead: float | None = None
+    buy_only_tstat: float | None = None
+    buy_only_error: str = ""  # why it could not be measured, if it was tried
     seconds: float = 0.0
 
 
@@ -560,6 +607,10 @@ class Task:
     column: str | None = None  # the planted column the result is compared with
     needs: str | None = None  # the model choice it belongs to, if any
     horizon: int | None = None  # label horizon in days; None: the session's
+    # Trade the stored scores of the task of this name as a buy-only book by
+    # ``rules``, without training anything. Expect "market": no lead.
+    scores_of: str | None = None
+    rules: dict[str, Any] | None = None
 
 
 def tasks(models: tuple[str, ...]) -> list[Task]:
@@ -567,7 +618,7 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
     from .training import BASELINE_SOURCE
 
     listed = [
-        Task("shuffled", "12-1 momentum, no fitting", "zero", BASELINE_SOURCE),
+        Task("shuffled", MOMENTUM_NAME, "zero", BASELINE_SOURCE),
         Task("shuffled", "ridge", "zero", HONEST_SOURCE, "ridge", needs="ridge"),
         Task(
             "shuffled",
@@ -586,6 +637,14 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
             MEMORISER_SOURCE,
             "custom",
         ),
+        Task(
+            "shuffled",
+            OTHER_RULES_NAME,
+            "market",
+            "",
+            scores_of=MOMENTUM_NAME,
+            rules=dict(OTHER_RULES),
+        ),
         Task("cheats", "uses the return of the days after", "refused", CHEAT_TOMORROW),
         Task("cheats", "scales with the whole history", "refused", CHEAT_WHOLE_HISTORY),
         Task("cheats", "uses the level of the price", "refused", CHEAT_PRICE_LEVEL),
@@ -593,7 +652,7 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
         Task("planted", "one day too early, read directly", "zero", planted_source(EARLY)),
         Task("planted", "loud signal, read directly", "alarm", planted_source(LOUD)),
     ]
-    for task, column in zip(listed[-3:], PLANTED_COLUMNS, strict=True):
+    for task, column in zip(listed[-3:], PLANTED_COLUMNS, strict=True):  # the three read directly
         task.column = column
     for model, label in (("ridge", "ridge"), ("lightgbm", "lightgbm"), ("mlp", "neural net (mlp)")):
         listed.append(
@@ -623,11 +682,100 @@ def _is_guard(error: str) -> bool:
     return "look-ahead detected" in text or "price level used" in text
 
 
-def run_task(session: Session, task: Task, number: int) -> Check:
+def _gross_returns(
+    session: Session, scores: pd.Series, rules: dict[str, Any], name: str
+) -> pd.Series:
+    """Daily returns before costs of ``scores`` traded by ``rules`` on dev.
+
+    The call a buy-only session makes for every run (``Backend.evaluate``
+    with trade rules), on the copy's own cache: nothing of it is logged
+    where the real research would see it.
+    """
+    from referee.evaluate import read_daily_returns
+
+    path = session.config.returns_dir / f"sanity_{name}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    session.backend.evaluate(
+        scores, "dev", returns_path=path, start=session.dev_start(), rules=dict(rules)
+    )
+    return read_daily_returns(path)["gross"]
+
+
+def market_returns(session: Session) -> pd.Series:
+    """What the market earned each day of dev, before costs: a buy-only session's baseline.
+
+    Every stock gets the same score and the rules hold all of them in equal
+    amounts (``agent.book.MARKET_RULES``), as ``ensure_baseline`` has it.
+    """
+    index = session.prices().index
+    days = index.get_level_values("date")
+    inside = (days >= pd.Timestamp(session.dev_start())) & (
+        days <= pd.Timestamp(session.splits.dev_end)
+    )
+    everything = pd.Series(1.0, index=index[inside], name="score")
+    return _gross_returns(session, everything, MARKET_RULES, "market")
+
+
+def as_buy_only(
+    session: Session,
+    check: Check,
+    run_id: str,
+    market: pd.Series | None,
+    rules: dict[str, Any] | None = None,
+) -> None:
+    """Trade a run's stored scores as a buy-only book and set its lead over the market.
+
+    ``rules`` default to the standard book of a buy-only session. The lead is
+    the mean daily difference before costs, a year, and its t-statistic. Costs
+    are left out on purpose: a book that trades more than the market pays
+    more, which is no sign of anything.
+    """
+    from .training import load_predictions
+
+    if market is None:
+        check.buy_only_error = "the market's own returns could not be worked out"
+        return
+    try:
+        book = _gross_returns(
+            session,
+            load_predictions(session, run_id, "dev"),
+            rules or standard_rules("long_only") or {},
+            run_id,
+        )
+        both = pd.concat({"book": book, "market": market}, axis=1, join="inner").dropna()
+        mean, tstat, n_days = mean_and_tstat((both["book"] - both["market"]).to_numpy())
+        if n_days < 2 or not math.isfinite(tstat):
+            raise ValueError("too few days with a return of both the book and the market")
+        check.buy_only_lead, check.buy_only_tstat = mean * 252.0, tstat
+    except (BackendError, ValueError, KeyError, OSError, RuntimeError) as exc:
+        check.buy_only_error = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:300]
+
+
+def run_rules_task(
+    session: Session, task: Task, run_id: str | None, market: pd.Series | None
+) -> Check:
+    """A check that trains nothing: an earlier run's scores, traded by other rules."""
+    check = Check(task.group, task.name, task.expect, run_id=run_id)
+    started = time.monotonic()
+    if run_id is None:
+        check.detail = (
+            f"needs the scores of '{task.scores_of}', which did not run or was not scored"
+        )
+    else:
+        as_buy_only(session, check, run_id, market, task.rules)
+        check.happened = "error" if check.buy_only_error else "scored"
+        check.detail = check.buy_only_error
+    check.seconds = round(time.monotonic() - started, 1)
+    return check
+
+
+def run_task(session: Session, task: Task, number: int, market: pd.Series | None = None) -> Check:
     """Send one strategy through a training run and the referee, on dev only.
 
     This and ``open_session`` are the two places that touch the pipeline:
-    the same ``train`` and ``evaluate_run`` a research session calls.
+    the same ``train`` and ``evaluate_run`` a research session calls. A run
+    that was scored is then also traded as a buy-only book (``as_buy_only``).
     """
     from .training import RequestError, StrategyError, TrainRequest, evaluate_run, train
 
@@ -671,6 +819,7 @@ def run_task(session: Session, task: Task, number: int) -> Check:
             if check.flagged:
                 check.detail = " ".join("; ".join(map(str, metrics.get("flags") or [])).split())
             check.happened = "scored"
+            as_buy_only(session, check, record.run_id, market)
     except StrategyError as exc:  # refused before anything ran
         check.detail = " ".join(str(exc).split())[:400]
         check.happened = "refused" if _is_guard(str(exc)) else "error"
@@ -690,11 +839,38 @@ def _about_zero(check: Check) -> bool:
     )
 
 
+def _no_lead(check: Check) -> bool:
+    """Whether the buy-only book earned what the market earned, as far as chance allows."""
+    return check.buy_only_tstat is None or abs(check.buy_only_tstat) <= ZERO_BAND
+
+
+LEADS_THE_MARKET = (
+    "as a buy-only book the same scores are more than {band:g} standard errors from what the "
+    "market earned, where there is nothing to find. A leak repeats with another --seed; a "
+    "fluke does not."
+)
+
+
 def judge(check: Check) -> Check:
     """Turn what happened into a verdict: pass, fail, or error when it could not be run."""
     happened = check.happened
     if happened == "error":
         check.verdict = "error"
+        return check
+    if check.buy_only_error and check.expect != "refused":
+        # Half a check is not a pass: the buy-only book could not be built.
+        check.verdict = "error"
+        check.detail = f"the buy-only book could not be scored: {check.buy_only_error}"
+        return check
+    if check.expect == "market":  # stored scores traded by other rules: only the lead counts
+        if check.buy_only_tstat is None:
+            check.verdict = "error"
+            check.detail = check.detail or "the lead over the market was not measured"
+        elif _no_lead(check):
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = LEADS_THE_MARKET.format(band=ZERO_BAND)
         return check
     if check.expect == "refused":
         if happened == "refused":
@@ -719,6 +895,9 @@ def judge(check: Check) -> Check:
     if check.expect == "zero":
         if check.flagged:
             check.verdict = "fail"
+        elif _about_zero(check) and not _no_lead(check):
+            check.verdict = "fail"
+            check.detail = LEADS_THE_MARKET.format(band=ZERO_BAND)
         elif _about_zero(check):
             check.verdict = "pass"
         else:
@@ -748,8 +927,17 @@ def judge(check: Check) -> Check:
             check.verdict = "fail"
             check.detail = differs
     elif check.expect == "alarm":
-        if same and check.flagged:
+        earned = check.buy_only_tstat is None or check.buy_only_tstat >= BUY_ONLY_FOUND
+        if same and check.flagged and earned:
             check.verdict = "pass"
+        elif same and check.flagged:
+            check.verdict = "fail"
+            check.detail = (
+                f"found by the referee, but as a buy-only book it led the market by only "
+                f"{check.buy_only_tstat:+.1f} standard errors (should be above "
+                f"{BUY_ONLY_FOUND:g}): the buy-only book is not holding what the scores rank "
+                "highest, or not earning the return the long-short book earns"
+            )
         elif not same:
             check.verdict = "fail"
             check.detail = f"{differs}. {check.detail}".strip(". ")
@@ -796,6 +984,10 @@ def open_session(base: AgentConfig, folder: Path, with_columns: bool, seed: int 
         train_timeout_s=base.train_timeout_s,
         universe=base.universe,
         fundamentals=with_columns,
+        # Stated, not left to the default: zero has to mean zero, and a
+        # buy-only session cannot go without its baseline. The buy-only book
+        # is checked from the same scores (``as_buy_only``).
+        book=BOOK,
         baseline=False,
         audit=False,
         quiet=True,
@@ -873,6 +1065,11 @@ def _line(check: Check) -> str:
         parts.append(f"Sharpe before costs {check.sharpe_gross:+.2f}{t}")
     if check.share_found is not None and check.expect != "zero":
         parts.append(f"{_share(check)} of the planted IC {check.planted_ic:.4f}")
+    if check.buy_only_lead is not None and check.buy_only_tstat is not None:
+        parts.append(
+            f"buy-only lead over the market {check.buy_only_lead:+.1%} a year "
+            f"(t {check.buy_only_tstat:+.1f})"
+        )
     if check.flagged:
         parts.append("referee: invalid")
     if check.happened == "refused":
@@ -977,9 +1174,12 @@ def run_sanity(
         worlds = make_worlds(prices, seed)
         result.targets = dict(worlds.targets)
         result.names_per_day = round(worlds.names_per_day, 1)
+        # The stock list changes over time in the copy as it does in the
+        # original, and a cache with `dollar_volume` (a trading cost per
+        # stock) is only read when it states what its volume is.
         meta = {
-            key: real_meta[key] for key in ("kind", "universe_note") if real_meta.get(key)
-        }  # the stock list changes over time in the copy as it does in the original
+            key: real_meta[key] for key in ("kind", "universe_note", "volume") if real_meta.get(key)
+        }
         for name, panel, extra in (
             ("shuffled", worlds.shuffled, None),
             ("planted", worlds.planted, worlds.columns),
@@ -998,6 +1198,7 @@ def run_sanity(
             if only is None or any(piece in task.name for piece in only)
         ]
         number = 0
+        run_ids: dict[str, str] = {}  # task name -> the run whose scores it left
         for name in ("shuffled", "planted"):
             groups = ("shuffled", "cheats") if name == "shuffled" else ("planted",)
             mine = [task for task in todo if task.group in groups]
@@ -1017,10 +1218,21 @@ def run_sanity(
                             planted_close, column_tables[column], allowed, LAG[column], scored_days
                         )
                         result.planted[column] = found
+                market: pd.Series | None = None
+                if any(task.expect != "refused" for task in mine):
+                    try:
+                        market = market_returns(session)
+                    except (BackendError, ValueError, KeyError, OSError, RuntimeError) as exc:
+                        _say(quiet, f"[sanity] the market's returns could not be worked out: {exc}")
                 for task in mine:
                     number += 1
                     _say(quiet, f"[sanity] {number}/{len(todo)} {task.group}: {task.name} ...")
-                    check = run_task(session, task, number)
+                    if task.scores_of is not None:
+                        check = run_rules_task(session, task, run_ids.get(task.scores_of), market)
+                    else:
+                        check = run_task(session, task, number, market)
+                        if check.happened == "scored" and check.run_id:
+                            run_ids[task.name] = check.run_id
                     # An early signal is judged against zero; the others
                     # against what their column really has on these days.
                     if task.column is not None:
@@ -1101,8 +1313,12 @@ def report(result: Result) -> str:
         "returns they are paid; t is a value divided by its standard error, so within "
         f"{ZERO_BAND:g} of zero is what chance alone gives. In-sample IC is the same "
         "correlation on the rows the model was fitted on: training accuracy next to "
-        "validation accuracy. About one sound run in 200 fails a zero check by chance: a "
-        "failure that comes back with another `--seed` is real, one that does not was chance.",
+        "validation accuracy. The buy-only columns trade the same scores as the standard "
+        "buy-only book of a research session (the best fifth of the ranking in equal amounts) "
+        "and give its return before costs over the market's, where the market is every stock "
+        "on the list in equal amounts; its t is read like the others. About one sound run in "
+        "100 fails a zero check by chance: a failure that comes back with another `--seed` is "
+        "real, one that does not was chance.",
         "",
     ]
     if result.left_behind:
@@ -1115,12 +1331,17 @@ def report(result: Result) -> str:
         group: [check for check in result.checks if check.group == group]
         for group in ("shuffled", "cheats", "planted")
     }
+    buy_only = [
+        ("buy-only lead over the market, a year", lambda c: _fmt(c.buy_only_lead, "{:+.1%}")),
+        ("t", lambda c: _fmt(c.buy_only_tstat, "{:+.1f}")),
+    ]
     scores = [
         ("in-sample IC", lambda c: _fmt(c.train_ic)),
         ("dev IC", lambda c: _fmt(c.ic)),
         ("t", lambda c: _fmt(c.ic_tstat, "{:+.1f}")),
         ("dev Sharpe before costs", lambda c: _fmt(c.sharpe_gross, "{:+.2f}")),
         ("t", lambda c: _fmt(c.gross_tstat, "{:+.1f}")),
+        *buy_only,
     ]
     if by_group["shuffled"]:
         lines += [
@@ -1128,8 +1349,12 @@ def report(result: Result) -> str:
             "",
             "Each day's returns were dealt out again among the tickers at random, so nothing "
             "known on one day says anything about the next. A model can still memorise its "
-            "training rows (in-sample IC above zero); on dev it must score nothing. Anything "
-            "else is the future reaching the scores.",
+            "training rows (in-sample IC above zero); on dev it must score nothing, and as a "
+            "buy-only book it must earn what the market earns and no more. Anything else is "
+            "the future reaching the scores or the positions. The row that trades momentum "
+            "by other trade rules trains nothing: it sends the same scores through the rest "
+            "of the trade rules (weights by rank and by volatility, a look at the ranking "
+            "once a week, a band).",
             "",
             *_table(
                 by_group["shuffled"],
@@ -1168,8 +1393,9 @@ def report(result: Result) -> str:
         low, high = LEARNED_BY_A_MODEL
         wanted = {
             "found": "exactly the planted IC, and accepted",
-            "zero": "about zero: it pays before the trade",
-            "alarm": "exactly the planted IC, and the referee's alarm rings",
+            "zero": "about zero, and no lead over the market: it pays before the trade",
+            "alarm": "exactly the planted IC, the referee's alarm rings, and the buy-only "
+            f"book leads the market by more than {BUY_ONLY_FOUND:g} standard errors",
             "learned": f"{low:.0%} to {high:.0%} of the planted IC",
         }
         lines += [
@@ -1202,6 +1428,7 @@ def report(result: Result) -> str:
                     ("dev IC", lambda c: _fmt(c.ic)),
                     ("share of planted", _share),
                     ("dev Sharpe before costs", lambda c: _fmt(c.sharpe_gross, "{:+.2f}")),
+                    *buy_only,
                     ("referee", lambda c: "invalid" if c.flagged else "valid"),
                     ("result", _result_word),
                 ],
@@ -1223,6 +1450,9 @@ def report(result: Result) -> str:
         "at validation is used; the step runs the same code as dev on later dates.",
         "- A strategy written on purpose to get round the guards. Part 2 sends the three "
         "plain cases the guards are built for.",
+        "- Trade rules beyond the two sets tried here, and trading costs. The buy-only "
+        "books are compared with the market before costs, and the cost per stock of a "
+        "Sharadar cache is not checked by this command (its tests do that).",
         "- What the researcher model remembers about the years it is tested on.",
         "",
     ]
@@ -1260,7 +1490,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=",".join(MODEL_CHOICES),
         help=f"Which fitted models to include, comma separated (default all: "
         f"{', '.join(MODEL_CHOICES)}). The neural net is the slow one. Momentum without "
-        "fitting and the tree that memorises always run.",
+        "fitting, the same by other trade rules and the tree that memorises always run.",
     )
     parser.add_argument(
         "--settings",

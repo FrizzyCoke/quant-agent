@@ -1194,7 +1194,20 @@ def is_sharadar_cache(directory: Path) -> bool:
     )
 
 
-def unfinished_volume_cache(directory: Path) -> bool:
+def _same_list(meta: dict, insist: str = "") -> str:
+    """The command that builds everything again with the stock list the cache has.
+
+    ``insist`` is the flag of the table that was being added (``--fundamentals``,
+    ``--events``), so that the way out builds that table too or says why not.
+    """
+    flag = f" {insist}" if insist else ""
+    return (
+        f"`python -m data.sharadar --skip-download{flag} --size {meta.get('universe_size')} "
+        f"--watchlist {meta.get('watchlist_size')}`"
+    )
+
+
+def unfinished_volume_cache(directory: Path, insist: str = "") -> bool:
     """Whether the cache has `dollar_volume` without the marker that its volume fits its prices.
 
     Such a cache was built by an unfinished version of this loader: on it,
@@ -1208,15 +1221,14 @@ def unfinished_volume_cache(directory: Path) -> bool:
         f"The price cache in {directory} has a `dollar_volume` column but does not say "
         "that its volume goes with its prices: it was built by an unfinished version of "
         "this loader and should not be used. Build it again from the files you have: "
-        f"`python -m data.sharadar --skip-download --size {meta.get('universe_size')} "
-        f"--watchlist {meta.get('watchlist_size')}`.",
+        f"{_same_list(meta, insist)}.",
         file=sys.stderr,
     )
     return True
 
 
 def rebuild_cached_prices(
-    raw: Path, directory: Path, *, split_close: bool = False
+    raw: Path, directory: Path, *, split_close: bool = False, insist: str = ""
 ) -> pd.DataFrame | None:
     """The whole price panel of the cache in ``directory``, built again from the files in ``raw``.
 
@@ -1230,7 +1242,8 @@ def rebuild_cached_prices(
     Returns the panel as ``build`` gives it (with the ``SPLIT_CLOSE`` helper
     column when asked). Returns None, with the reason printed, when
     ``directory`` holds no Sharadar cache, or when the files in ``raw`` no
-    longer give the prices that are in it.
+    longer give the prices that are in it. ``insist`` is the flag of the
+    table being added, for the command the message proposes.
     """
     if not is_sharadar_cache(directory):
         print(
@@ -1240,7 +1253,7 @@ def rebuild_cached_prices(
             file=sys.stderr,
         )
         return None
-    if unfinished_volume_cache(directory):
+    if unfinished_volume_cache(directory, insist):
         return None
     meta = store.read_meta(directory)
     prices, rebuilt = build(
@@ -1273,10 +1286,9 @@ def rebuild_cached_prices(
             "were downloaded again, or changed, since the cache was built. What is added "
             "must line up with the prices row for row, so nothing was written.\n"
             "To build everything from the files you have now, with the list as it is in the "
-            f"cache: `python -m data.sharadar --skip-download --size {meta['universe_size']} "
-            f"--watchlist {meta['watchlist_size']}`, with --fundamentals or --events to "
-            "insist on those. That gives a new dataset: results made on the old cache are "
-            "kept, and ranked apart from new ones.",
+            f"cache: {_same_list(meta, insist)}. Financials and company events are built "
+            "with the prices whenever their files are there. That gives a new dataset: "
+            "results made on the old cache are kept, and ranked apart from new ones.",
             file=sys.stderr,
         )
         return None
@@ -1288,12 +1300,12 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
     if not is_sharadar_cache(directory):
         rebuild_cached_prices(raw, directory)  # says why not
         return 2
-    if unfinished_volume_cache(directory):
+    if unfinished_volume_cache(directory, "--fundamentals"):
         return 2
     if download and not _download_fundamentals(raw):
         return 2
     print("building the prices again in memory, to line the financials up with them ...")
-    prices = rebuild_cached_prices(raw, directory, split_close=True)
+    prices = rebuild_cached_prices(raw, directory, split_close=True, insist="--fundamentals")
     if prices is None:
         return 2
     split_close = prices.pop(SPLIT_CLOSE)

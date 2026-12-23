@@ -53,11 +53,20 @@ from typing import Any
 
 import anyio
 
+from .book import bar as bar_of
+from .book import baseline_label
 from .config import BLEND_MODEL, AgentConfig
 from .library import flat, fmt, settings_line
 from .paired import lead_test
 from .recall import MARK
-from .research_log import ResearchLog, RunRecord, latest_baseline, on_data, ranked
+from .research_log import (
+    ResearchLog,
+    RunRecord,
+    latest_baseline,
+    on_data,
+    own_rules_note,
+    ranked,
+)
 from .session import Session
 from .training import allow_training, shield_from_console, stop_training
 
@@ -638,15 +647,26 @@ def _verdicts(log: ResearchLog) -> dict[str, str]:
 
 
 def _settings(record: RunRecord) -> str:
-    return settings_line(
+    """A run's model and settings in a line, with a blend's members and its trade rules."""
+    status = None
+    if record.blend is not None:
+        # How its checks on the last dev period came out: dev only, as the log tool shows it.
+        status = {
+            "confirmed": record.blend.get("confirmed") is True,
+            "fell_back": bool(record.blend.get("fell_back")),
+        }
+    line = settings_line(
         {
             "model": record.model,
+            "strategy_file": record.strategy_file,
+            "blend": status,
             "target": record.target,
             "horizon": record.horizon,
             "smooth_halflife": record.smooth_halflife,
             "params": record.params,
         }
     )
+    return line + own_rules_note(record)
 
 
 @dataclass
@@ -697,7 +717,7 @@ def _file_line(session: Session, entry: FileSummary, baseline: RunRecord | None)
     if entry.best is not None:
         value = entry.best.metric(metric)
         text += f", best {entry.best.run_id} with dev {metric} {fmt(value)}"
-        base = baseline.metric(metric) if baseline is not None else None
+        base = bar_of(baseline, metric)
         if base is not None:
             text += f" (lead {fmt(value - base, 2, True)}"
             test = lead_test(session, entry.best, baseline, "dev")
@@ -720,7 +740,8 @@ class _Tried:
         self.metric = session.config.rank_by
         self.runs = on_data(session.log.runs(), session.data_tag())
         self.baseline = latest_baseline(self.runs)
-        self.base = self.baseline.metric(self.metric) if self.baseline is not None else None
+        # What a run has to beat: the baseline's own figure (0 for the market's IC).
+        self.base = bar_of(self.baseline, self.metric)
         self.verdicts = _verdicts(session.log)
         self.rounds = so_far(session.log).round_of
         self.best_first = [r for r in ranked(self.runs, self.metric) if not r.baseline]
@@ -780,7 +801,7 @@ def render_tried(session: Session) -> str:
     ]
     if found.baseline is not None:
         lines += [
-            f"The 12-1 momentum baseline ({found.baseline.run_id}): "
+            f"The baseline ({baseline_label(found.baseline)}, {found.baseline.run_id}): "
             f"dev {found.metric} {fmt(found.base)}.",
             "",
         ]
@@ -1081,7 +1102,7 @@ def _round_header(session: Session, number: int, state: SearchSoFar) -> str:
         best = order[0]
         text += f". Best on dev: {best.run_id}, {metric} {fmt(best.metric(metric))}"
         if baseline is not None:
-            text += f" (baseline {fmt(baseline.metric(metric))})"
+            text += f" (baseline {fmt(bar_of(baseline, metric))})"
     cfg = session.config
     return text + f". This round: up to {cfg.max_runs} runs and ${cfg.budget_usd:.2f}."
 

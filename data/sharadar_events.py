@@ -517,14 +517,14 @@ def add_events(raw: Path, directory: Path, *, download: bool) -> int:
     if not base.is_sharadar_cache(directory):
         base.rebuild_cached_prices(raw, directory)  # says why not
         return 2
-    if base.unfinished_volume_cache(directory):
+    if base.unfinished_volume_cache(directory, "--events"):
         return 2
     if download and not _download(raw):
         return 2
     for table in TABLES:
         base.find_raw(raw, table)  # a missing file is said before the minutes of building
     print("building the prices again in memory, to line the company events up with them ...")
-    prices = base.rebuild_cached_prices(raw, directory)
+    prices = base.rebuild_cached_prices(raw, directory, insist="--events")
     if prices is None:
         return 2
     panel, summary = build_events(raw, prices)
