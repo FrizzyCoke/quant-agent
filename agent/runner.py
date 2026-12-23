@@ -149,14 +149,23 @@ LEVEL_FACTOR_POWERS = (-3, -2, -1, 1, 2, 3)
 # double or half.
 LEVEL_FACTOR_LOG_RANGE = (0.1, 0.7)
 # With such a factor honest features no longer come out the same to the last
-# bit. Two tickers with exactly the same return stop being tied in a ranking,
-# and a ratio over a window in which the price never moved is rounding noise
-# over rounding noise. So a feature is refused in the second pass only when
-# more than this share of its values move, and more than this many.
-LEVEL_MOVED_SHARE = 0.01
+# bit. Two quantities that were exactly equal can stop being so: a close that
+# sat exactly half way between high and low, two tickers tied in a ranking.
+# And features worked out in single precision (PyTorch's default) carry the
+# rounding of the multiplication in their seventh digit. So in the second
+# pass a value counts as moved only when it moves by more than a thousandth
+# (digits read off a price move by all of their size), and a feature is
+# refused only when more than this share of its values move, and more than
+# this many. A feature that reads digits moves wherever a stock's history
+# has been adjusted, which is most of the rows of most stocks.
+LEVEL_MOVED_SHARE = 0.05
 LEVEL_MOVED_MIN = 10
+LEVEL_ANY_RTOL, LEVEL_ANY_ATOL = 1e-3, 1e-3
 # How close two computations of one feature value must be to count as the
-# same (relative, absolute).
+# same: relative to the value, and relative to the typical size of the
+# feature's values (``typical_size``), which is what "about zero" is measured
+# against. An absolute allowance would wave through any feature whose values
+# are all tiny, whatever they are made of.
 SAME_RTOL, SAME_ATOL = 1e-6, 1e-10
 # Which numbers of the secret seed are used for what: the two restatements of
 # the price level and the days at which history is cut.
@@ -464,21 +473,41 @@ def replay_cut_dates(days: pd.Index, periods: list[Any], seed: int) -> list[Any]
     cuts: list[Any] = []
     for period in periods:
         inside = days[(days >= period.start) & (days <= period.end) & (days < days[-1])]
-        take = min(per_period, len(inside))
-        if take:
-            cuts += [inside[i] for i in rng.choice(len(inside), size=take, replace=False)]
+        # One day from each of per_period equal stretches, so that the two
+        # days of a single period cannot both fall at its start, before a
+        # strategy that needs a long history has scored anything.
+        edges = np.linspace(0, len(inside), min(per_period, len(inside)) + 1).round().astype(int)
+        cuts += [
+            inside[int(rng.integers(low, high))]
+            for low, high in itertools.pairwise(edges)
+            if high > low
+        ]
     return sorted(set(cuts))
 
 
-def moved_values(again: pd.Series, before: pd.Series) -> tuple[int, int]:
+def typical_size(values: np.ndarray) -> float:
+    """The median size of the values that are neither missing nor zero; 1 if there are none."""
+    sizes = np.abs(values[np.isfinite(values)])
+    sizes = sizes[sizes > 0]
+    if not len(sizes):
+        return 1.0
+    if len(sizes) > 200_000:
+        sizes = sizes[:: len(sizes) // 100_000]
+    return float(np.median(sizes))
+
+
+def moved_values(
+    again: pd.Series, before: pd.Series, rtol: float = SAME_RTOL, atol: float = SAME_ATOL
+) -> tuple[int, int]:
     """How many values of a feature differ between two computations, and of how many.
 
     A value that is missing both times is not counted. One that is missing
-    only once has moved.
+    only once has moved. ``atol`` is in units of the typical size of the
+    values of ``before``.
     """
     a = again.to_numpy(dtype="float64")
     b = before.to_numpy(dtype="float64")
-    same = np.isclose(a, b, rtol=SAME_RTOL, atol=SAME_ATOL, equal_nan=True)
+    same = np.isclose(a, b, rtol=rtol, atol=atol * typical_size(b), equal_nan=True)
     counted = ~(np.isnan(a) & np.isnan(b))
     return int((~same).sum()), int(counted.sum())
 
@@ -710,7 +739,7 @@ def compare_any_level(again: pd.DataFrame, features: pd.DataFrame) -> None:
     _same_columns(again, features, "when the price level of the tickers was changed")
     moved = []
     for col in features.columns:
-        n_moved, n_counted = moved_values(again[col], features[col])
+        n_moved, n_counted = moved_values(again[col], features[col], LEVEL_ANY_RTOL, LEVEL_ANY_ATOL)
         if n_moved > LEVEL_MOVED_MIN and n_moved > LEVEL_MOVED_SHARE * n_counted:
             moved.append(f"{col} ({n_moved / n_counted:.0%} of its values)")
     if moved:
@@ -722,7 +751,8 @@ def compare_any_level(again: pd.DataFrame, features: pd.DataFrame) -> None:
             "falls on whole cents, whether a volume is a whole number of shares, a remainder, "
             "a rounded value. A stock that pays a dividend or splits later has had all its "
             "earlier prices multiplied by an odd factor, so those digits say what happens to "
-            "the stock afterwards. " + LEVEL_HELP
+            "the stock afterwards. (A test of whether two prices are exactly equal that is true "
+            "on many rows is refused for the same reason: allow a small margin.) " + LEVEL_HELP
         )
 
 
@@ -760,8 +790,9 @@ def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, 
       number of cents" says whether a dividend or a split is still to come.
       A power of two keeps that property; any other factor destroys it.
       Here honest features are no longer the same to the last bit (see
-      ``LEVEL_MOVED_SHARE``), so a feature is refused only when more than a
-      small share of its values move.
+      ``LEVEL_MOVED_SHARE``), so a value counts as moved only when it moves
+      by more than a thousandth, and a feature is refused only when more
+      than a twentieth of its values move.
 
     Together: the future is in the one constant that each ticker's history
     has been multiplied by. A feature that is the same whatever that constant
@@ -1126,15 +1157,24 @@ def import_for(source: str, n_threads: int) -> None:
     strategy's own import to report, except PyTorch, which has a message of
     its own.
     """
+    import_libraries(source)
+    if "torch" in imported_packages(source):
+        warm_up_torch(n_threads)
+
+
+def import_libraries(source: str) -> None:
+    """Import, and no more than import, the heavy libraries a strategy file uses.
+
+    Safe before a fork: nothing is computed, so no library has started the
+    threads that a forked copy of this process would be left without.
+    """
     wanted = imported_packages(source)
-    for name in ("scipy", "sklearn", "lightgbm"):
+    for name in ("scipy", "sklearn", "lightgbm", "torch"):
         if name in wanted:
             try:
                 importlib.import_module(name)
             except ImportError:
-                pass
-    if "torch" in wanted:
-        warm_up_torch(n_threads)
+                pass  # the strategy's own import reports it
 
 
 def warm_up_torch(n_threads: int) -> None:
@@ -1244,6 +1284,10 @@ def start_builds(
 
     why = "switched off"
     if mode != "off":
+        if mode == "fork":
+            # Forked workers get the libraries with the rest of this
+            # process's memory: loaded once, here, instead of once in each.
+            import_libraries(source)
         try:
             return isolated.Isolated(
                 prices,
@@ -1337,9 +1381,12 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         for cut in fixed_cut_dates(days, first_fit_days)
         if days[0] <= cut < days[-1] and cut not in secret_cuts
     ]
-    specs = [{"kind": "full"}, *(cut_spec(cut) for cut in [*fixed_cuts, *secret_cuts])]
+    # In the order they will be asked for, which is the order spawned workers
+    # are told to get ready in.
+    specs = [{"kind": "full"}, *(cut_spec(cut) for cut in fixed_cuts)]
     if phase == "dev":
         specs += level_specs(ticker_seed + 1)
+    specs += [cut_spec(cut) for cut in secret_cuts]
     rebuild = held["rebuild"] = start_builds(prices, source, code, specs, job)
 
     # Import everything heavy before the guard goes on, so the libraries' own

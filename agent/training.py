@@ -31,6 +31,7 @@ from .book import (
 )
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
+from .isolated import MODES as ISOLATION_MODES
 from .isolated import is_off
 from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
@@ -206,6 +207,24 @@ def ticker_seed(session: Session, source: str) -> int:
     return int(digest[:15], 16)
 
 
+def isolation_setting() -> str | None:
+    """What ``QUANT_AGENT_ISOLATION`` asks for, or None when it is not set.
+
+    Read before a run is counted, so that a misspelt value costs nothing.
+    """
+    value = os.environ.get(ISOLATION_ENV_VAR, "").strip().lower()
+    if not value:
+        return None
+    if value not in ISOLATION_MODES:
+        raise RequestError(
+            f"the environment variable {ISOLATION_ENV_VAR} is {value!r}; it must be one of "
+            f"{', '.join(ISOLATION_MODES)}, or not set"
+        )
+    return value
+
+
+# How long to wait for the pipes of a training process that was killed.
+KILLED_WAIT_S = 10.0
 _WARNED_NOT_ISOLATED = False
 
 
@@ -344,7 +363,12 @@ def _launch(
             _, stderr = process.communicate(json.dumps({"ticker_seed": seed}), timeout=timeout_s)
         except subprocess.TimeoutExpired:
             _end(process)
-            process.communicate()
+            try:
+                # Not for ever: whatever the process started may hold its
+                # pipes open for a while after it is gone.
+                process.communicate(timeout=KILLED_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
             return None, "", False
         except BaseException:
             _end(process)
@@ -479,6 +503,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     else:
         strategy_file = request.strategy_file
     check_source(source)
+    isolation = isolation_setting()
     for package, how in missing_packages(source).items():
         raise RequestError(
             f"this strategy imports {package}, which is not installed on this machine "
@@ -561,8 +586,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "protected_dirs": [str(p) for p in session.protected_dirs()],
         "private_dirs": [str(p) for p in _private_dirs()],
     }
-    if os.environ.get(ISOLATION_ENV_VAR):
-        job["isolation"] = os.environ[ISOLATION_ENV_VAR].strip().lower()
+    if isolation:
+        job["isolation"] = isolation
     seed = ticker_seed(session, source)
 
     if not request.baseline:

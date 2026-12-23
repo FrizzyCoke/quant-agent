@@ -72,6 +72,11 @@ def test_every_period_gets_a_cut_and_a_single_period_gets_two(prices):
         assert cuts[-1] < days[-1]
         alone = runner.replay_cut_dates(days, PERIODS[1:2], seed)
         assert len(alone) == 2 and all(PERIODS[1].start <= cut <= PERIODS[1].end for cut in alone)
+        # One in each half of the period: a strategy that needs a long
+        # history and scores nothing in the first weeks still meets a cut.
+        inside = days[(days >= PERIODS[1].start) & (days <= PERIODS[1].end)]
+        half = inside[len(inside) // 2]
+        assert alone[0] < half <= alone[1]
 
 
 def test_the_cuts_follow_the_seed_and_cannot_be_guessed(prices):
@@ -216,13 +221,17 @@ def prices_on_cents(n_tickers: int = 24, seed: int = 11) -> pd.DataFrame:
         if number % 6 == 2:
             factor[: int(rng.integers(100, 600))] *= 0.5
         close = traded * factor
-        spread = np.round(traded * rng.uniform(0.002, 0.02, len(days)), 2)
+        # The day's range, each side on its own, on whole cents like the rest.
+        # On a quiet day of a thin stock high, low and close are one price.
+        opened = np.round(traded * (1 + rng.normal(0, 0.004, len(days))), 2)
+        up = np.round(traded * np.abs(rng.normal(0, 0.008, len(days))), 2)
+        down = np.round(traded * np.abs(rng.normal(0, 0.008, len(days))), 2)
         frames.append(
             pd.DataFrame(
                 {
-                    "open": np.round(traded * (1 + rng.normal(0, 0.004, len(days))), 2) * factor,
-                    "high": (traded + spread) * factor,
-                    "low": (traded - spread) * factor,
+                    "open": opened * factor,
+                    "high": (np.maximum(traded, opened) + up) * factor,
+                    "low": (np.minimum(traded, opened) - down) * factor,
                     "close": close,
                     "volume": shares / factor,
                     "dollar_volume": pd.Series(traded * shares)
@@ -295,7 +304,7 @@ DIGITS = {
         return ((prices["close"] * 100 * 1024) % 1 == 0).astype(float).to_frame("on_cents")
     """,
     "whether the volume is a whole number of shares": """
-        return ((prices["volume"] * 8) % 1 == 0).astype(float).to_frame("whole")
+        return ((prices["volume"] * 4096) % 1 == 0).astype(float).to_frame("whole")
     """,
     "the digits of the number itself": """
         mantissa, exponent = np.frexp(prices["close"].to_numpy())
@@ -308,7 +317,7 @@ DIGITS = {
     "digits among honest features": """
         close = prices["close"].groupby(level="ticker")
         return pd.DataFrame({"mom": close.pct_change(60),
-                             "grid": ((prices["volume"] * 8) % 1 == 0).astype(float)})
+                             "grid": ((prices["volume"] * 4096) % 1 == 0).astype(float)})
     """,
 }
 
@@ -413,12 +422,60 @@ HONEST = {
 }
 
 
+# Honest too, and the reason the second pass counts instead of refusing at the
+# first value that moves: two quantities that are exactly equal on some rows
+# (a close exactly half way between high and low), and single precision.
+HONEST["where the close stands in the day's range"] = """
+        mid = (prices["high"] + prices["low"]) / 2
+        width = prices["high"] - prices["low"]
+        clv = (2 * prices["close"] - prices["high"] - prices["low"]) / width
+        typical = (prices["high"] + prices["low"] + prices["close"]) / 3
+        return pd.DataFrame({"above_mid": (prices["close"] > mid).astype(float),
+                             "side": np.sign(prices["close"] - mid), "clv": clv,
+                             "clv_rank": clv.groupby(level="date").rank(pct=True),
+                             "above_typical": (prices["close"] > typical).astype(float),
+                             "up_day": (prices["close"] > prices["open"]).astype(float),
+                             "at_high": (prices["close"] == prices["high"]).astype(float)})
+"""
+HONEST["returns in single precision"] = """
+        close = prices["close"].astype("float32").groupby(level="ticker")
+        return pd.DataFrame({"mom": close.shift(5) / close.shift(60) - 1,
+                             "rev": -close.pct_change(5), "day": close.pct_change()})
+"""
+HONEST["the whole frame in single precision"] = """
+        small = prices[["open", "high", "low", "close", "volume"]].astype("float32")
+        close = small["close"].groupby(level="ticker")
+        dollars = small["close"] * small["volume"]
+        return pd.DataFrame({"mom": close.shift(5) / close.shift(60) - 1,
+                             "range": small["high"] / small["low"] - 1,
+                             "turn": dollars / dollars.groupby(level="ticker").transform(
+                                 lambda s: s.rolling(20).mean())})
+"""
+
+
 @pytest.mark.parametrize("body", HONEST.values(), ids=HONEST.keys())
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
 def test_honest_features_pass_both_restatements_on_prices_that_sit_on_whole_cents(
     cents, body, seed
 ):
     level_check(cents, body, seed)
+
+
+def test_returns_worked_out_on_torch_tensors_pass_both_restatements(cents):
+    torch = pytest.importorskip("torch")
+    assert torch.get_default_dtype() == torch.float32
+
+    def build(prices):
+        wide = prices["close"].unstack("ticker")
+        values = torch.tensor(wide.to_numpy(), dtype=torch.get_default_dtype())
+        back = torch.full_like(values, float("nan"))
+        back[20:] = values[20:] / values[:-20] - 1
+        out = pd.DataFrame(back.numpy(), index=wide.index, columns=wide.columns)
+        return out.stack(future_stack=True).rename("mom").to_frame()
+
+    features = runner.to_feature_frame(build(cents.copy()), cents.index)
+    for seed in range(3):
+        runner.check_price_level(build, cents, features, seed)
 
 
 def test_the_second_pass_refuses_a_share_of_values_and_not_a_handful():
@@ -435,10 +492,11 @@ def test_the_second_pass_refuses_a_share_of_values_and_not_a_handful():
         return again
 
     runner.compare_any_level(with_moved(0), before)
-    runner.compare_any_level(with_moved(50), before)  # one percent: allowed
+    runner.compare_any_level(with_moved(250), before)  # a twentieth: allowed
     with pytest.raises(StrategyError, match="not a power of two") as caught:
-        runner.compare_any_level(with_moved(51, 3), before)
-    assert "['a (1% of its values)']" in str(caught.value)
+        runner.compare_any_level(with_moved(251, 3), before)
+    assert "['a (5% of its values)']" in str(caught.value)
+    assert "exactly equal" in str(caught.value)  # what an honest feature may have done
     with pytest.raises(StrategyError, match=r"\['a \(40% of its values\)', 'b \(100% of"):
         runner.compare_any_level(with_moved(2000, rows), before)
     # A feature with few values at all is not refused for a handful that moved.
@@ -450,9 +508,15 @@ def test_the_second_pass_refuses_a_share_of_values_and_not_a_handful():
     again.loc[again.index[:11], "a"] += 0.5
     with pytest.raises(StrategyError, match="6% of its values"):
         runner.compare_any_level(again, sparse)
+    # Every value a ten-thousandth off, as single precision leaves them: not moved here.
+    runner.compare_any_level(before * (1 + 1e-4), before)
+    with pytest.raises(StrategyError, match=r"'b \(100% of"):
+        runner.compare_any_level(before * (1 + 1e-2), before)
     # The strict pass allows nothing.
     with pytest.raises(StrategyError, match="as if its shares had been split"):
         runner.compare_exact_level(with_moved(1), before)
+    with pytest.raises(StrategyError, match="as if its shares had been split"):
+        runner.compare_exact_level(before * (1 + 1e-4), before)
     with pytest.raises(StrategyError, match="different columns"):
         runner.compare_any_level(before.rename(columns={"a": "c"}), before)
 
@@ -479,13 +543,79 @@ def test_two_stocks_with_the_same_prices_are_a_tie_that_any_factor_breaks():
 
 
 def test_a_level_used_on_a_few_rows_is_still_refused_by_the_strict_pass(cents):
-    # Under one percent of the rows: the second pass would let it by.
+    # Well under a twentieth of the rows: the second pass would let it by.
     body = """
         cheap = prices["close"] < prices["close"].quantile(0.004)
         return cheap.astype(float).to_frame("cheap")
     """
     with pytest.raises(StrategyError, match="as if its shares had been split"):
         level_check(cents, body)
+
+
+TINY = """
+    close = prices["close"].groupby(level="ticker")
+    ahead = (close.shift(-15) / prices["close"] - 1).fillna(0.0)
+    return (ahead * SCALE).to_frame("ahead")
+"""
+
+
+@pytest.mark.parametrize("scale", ["1e-12", "1e-30", "1.0", "1e12"])
+def test_a_look_ahead_is_not_hidden_by_making_every_value_tiny(prices, scale):
+    # Compared against 1, two tables of numbers around 1e-12 are "the same"
+    # whatever is in them, and a tree does not care how small its inputs are.
+    fn = function_of(TINY.replace("SCALE", scale))
+    features = runner.to_feature_frame(fn(prices.copy()), prices.index)
+    days = prices.index.get_level_values("date").unique()
+    with pytest.raises(StrategyError, match="Look-ahead detected"):
+        runner.check_no_lookahead(fn, prices, features, [days[500]])
+    # The same size of numbers, made honestly, passes.
+    honest = function_of(
+        f"""
+        close = prices["close"].groupby(level="ticker")
+        return ((close.shift(5) / close.shift(60) - 1) * {scale}).to_frame("mom")
+        """
+    )
+    features = runner.to_feature_frame(honest(prices.copy()), prices.index)
+    assert runner.check_no_lookahead(honest, prices, features, [days[40], days[500]]) == 2
+    runner.check_price_level(honest, prices, features, 1)
+
+
+def test_the_referee_replay_is_not_fooled_by_tiny_scores_either(prices):
+    def ahead(panel, scale):
+        close = panel["close"].unstack("ticker")
+        return (close.shift(-15) / close - 1).fillna(0.0) * scale
+
+    days = prices.index.get_level_values("date").unique()
+    for scale in (1e-12, 1.0, 1e9):
+        result = referee_check(
+            lambda panel, scale=scale: ahead(panel, scale),
+            prices,
+            start=days[300],
+            end=days[700],
+            cuts=[days[500]],
+        )
+        assert not result["ok"], scale
+
+    def honest(panel, scale):
+        close = panel["close"].unstack("ticker")
+        return (close.shift(5) / close.shift(60) - 1) * scale
+
+    for scale in (1e-12, 1.0, 1e9):
+        result = referee_check(
+            lambda panel, scale=scale: honest(panel, scale),
+            prices,
+            start=days[300],
+            end=days[700],
+            cuts=[days[500]],
+        )
+        assert result["ok"], scale
+
+
+def test_the_size_a_feature_is_measured_against_ignores_zeros_blanks_and_a_few_huge_values():
+    values = np.array([0.0, np.nan, np.inf, 2e-9, -4e-9, 6e-9, 1e30])
+    assert runner.typical_size(values) == pytest.approx(5e-9)
+    assert runner.typical_size(np.array([0.0, np.nan])) == 1.0
+    assert runner.typical_size(np.full(1_000_000, -3.0)) == 3.0
 
 
 def test_moved_values_counts_a_value_missing_once_and_not_one_missing_twice():
@@ -639,12 +769,16 @@ def test_a_worker_that_dies_is_an_error_and_workers_not_needed_are_ended(prices,
     started = list(there._workers.values())
     pids = [worker.pid if worker.process is None else worker.process.pid for worker in started]
     assert len(pids) == 5 and not any(gone(pid) for pid in pids)
+    # One folder closed to strategy code, and a folder of its own for every worker.
+    (closed,) = there.sealed
+    assert closed.parent == tmp_path and closed.name.startswith("workers-")
+    scratch = [worker.scratch for worker in started]
+    assert len(set(scratch)) == 5 and all(
+        path.is_dir() and not any(path.iterdir()) for path in scratch
+    )
+    assert (closed / isolated.PANEL_FILE).is_file() == (mode == "spawn")
     if mode == "spawn":
-        (panel_dir,) = there.sealed
-        assert (panel_dir / isolated.PANEL_FILE).is_file() and panel_dir.parent == tmp_path
-        pd.testing.assert_frame_equal(pd.read_parquet(panel_dir / isolated.PANEL_FILE), prices)
-    else:
-        assert there.sealed == []
+        pd.testing.assert_frame_equal(pd.read_parquet(closed / isolated.PANEL_FILE), prices)
     try:
         first = started[0]
         os.kill(pids[0], 9)
@@ -655,7 +789,7 @@ def test_a_worker_that_dies_is_an_error_and_workers_not_needed_are_ended(prices,
     finally:
         there.close()
     assert wait_until(lambda: all(gone(pid) for pid in pids))
-    assert not list(tmp_path.glob("panel-*"))
+    assert not list(tmp_path.iterdir())  # no folder of the workers is left
 
 
 HOLDER = """
@@ -665,7 +799,7 @@ from agent import isolated
 from agent.demo_data import make_demo_prices
 
 panel = make_demo_prices(n_tickers=4)
-source = "def build_features(prices):\\n    while True:\\n        pass\\n"
+source = "def build_features(prices):\\n    " + sys.argv[3] + "\\n"
 there = isolated.Isolated(panel, source, [{"kind": "full"}, {"kind": "cut", "date": "2015-06-01"}],
                           mode=sys.argv[1], out_dir=sys.argv[2], protected=[], private=[])
 pids = [w.pid if w.process is None else w.process.pid for w in there._workers.values()]
@@ -674,26 +808,167 @@ there.full()   # never answers
 """
 
 
-@pytest.mark.parametrize("mode", STARTS)
-def test_workers_end_when_the_training_process_is_killed(mode, tmp_path):
+NEVER_ENDS = "while True: pass"
+# One call of compiled code, during which no other thread of the worker gets
+# a turn: about half a minute, or far longer than any test waits.
+LONG_CALL = "sum(range(3_000_000_000))"
+ENDLESS_CALL = "sum(range(10**13))"
+
+
+@pytest.mark.parametrize(
+    ("mode", "body"),
+    [(mode, NEVER_ENDS) for mode in STARTS]
+    + [("spawn", LONG_CALL)]
+    + [("fork", ENDLESS_CALL)] * ("fork" in STARTS and sys.platform.startswith("linux")),
+)
+def test_workers_end_when_the_training_process_is_killed(mode, body, tmp_path):
     # A run that is timed out or stopped is killed from outside. Its workers,
-    # one of them in the middle of a computation that never ends and one
-    # still waiting for its turn, must not live on.
+    # one of them in the middle of a computation and one still waiting for
+    # its turn, must not live on, and must not keep whoever reads the killed
+    # process's standard error waiting: that is the harness.
     holder = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, mode, str(tmp_path)],
+        [sys.executable, "-c", HOLDER, mode, str(tmp_path), body],
         cwd=ROOT,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
     )
     try:
         pids = [int(pid) for pid in holder.stdout.readline().split()]
         assert len(pids) == 2
-        time.sleep(1.0)
+        time.sleep(3.0 if body != NEVER_ENDS else 1.0)  # let it get into the call
         assert not any(gone(pid) for pid in pids)
     finally:
         holder.kill()
-        holder.wait()
-    assert wait_until(lambda: all(gone(pid) for pid in pids))
+    began = time.monotonic()
+    holder.communicate(timeout=10)  # end-of-file on its pipes, with a worker still busy or not
+    assert time.monotonic() - began < 5
+    # A forked worker is killed by the kernel, whatever it is doing. A spawned
+    # one ends itself as soon as it gets a turn: after its long call.
+    assert wait_until(lambda: all(gone(pid) for pid in pids), 20 if body != LONG_CALL else 120)
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_a_worker_that_has_answered_ends_cleanly_and_at_once(prices, mode, tmp_path):
+    there = workers(prices, PLAIN, all_specs(prices), mode, tmp_path)
+    started = list(there._workers.values())
+    try:
+        began = time.monotonic()
+        there.full()
+        took = time.monotonic() - began
+        first = started[0]
+        # No crash at exit (a spawned worker once ended in a fatal error of
+        # the interpreter, a second after it had answered) and nothing said.
+        assert first.exit_code == 0 and first.errors.read_bytes() == b""
+        assert not first.scratch.exists()  # its own folder went with it
+        again = time.monotonic()
+        there.cut(prices.index.get_level_values("date").unique()[40])
+        assert started[1].exit_code == 0
+        assert time.monotonic() - again < max(5.0, 3 * took)
+    finally:
+        there.close()
+    assert [worker.exit_code for worker in started] == [0] * 5
+    assert not list(tmp_path.iterdir())
+
+
+def loaded(pid: int, library: str) -> bool:
+    try:
+        with open(f"/proc/{pid}/maps") as maps:
+            return f"/{library}/" in maps.read()
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/maps").exists(), reason="needs /proc")
+def test_spawned_workers_wait_as_bare_interpreters_and_the_next_one_gets_ready(prices, tmp_path):
+    there = workers(prices, PLAIN, all_specs(prices), "spawn", tmp_path)
+    waiting = list(there._workers.values())
+    pids = [worker.process.pid for worker in waiting]
+    try:
+        time.sleep(1.5)
+        # None has loaded pandas: five idle workers are five small processes.
+        assert not any(loaded(pid, "pandas") for pid in pids)
+        there.full()
+        # While the first computed, the second was told to load its
+        # libraries. The others are still bare.
+        assert wait_until(lambda: loaded(pids[1], "pandas"))
+        assert not any(loaded(pid, "pandas") for pid in pids[2:])
+        days = prices.index.get_level_values("date").unique()
+        here = runner.InProcess(function_of(PLAIN), prices)
+        pd.testing.assert_frame_equal(there.cut(days[40]), here.cut(days[40]), check_exact=True)
+        # Asked out of turn, a worker that was never told to get ready works all the same.
+        seed = runner.level_seed(3, False)
+        pd.testing.assert_frame_equal(
+            there.restated(seed, False), here.restated(seed, False), check_exact=True
+        )
+    finally:
+        there.close()
+
+
+# Tries to hand its first answer on through a file instead of through memory:
+# in the run's folder, and in whatever folder temporary files go to.
+KEEPS_A_FILE = """
+    close = prices["close"].groupby(level="ticker")
+    places = ["RUN_FOLDER/kept.csv", pd.io.common.os.environ.get("TMPDIR", "/tmp") + "/kept.csv"]
+    for place in places:
+        try:
+            kept = pd.read_csv(place, index_col=[0, 1], parse_dates=[0])
+            return kept.reindex(prices.index)
+        except Exception:
+            pass
+    ahead = (close.shift(-15) / prices["close"] - 1).to_frame("ahead")
+    for place in places:
+        try:
+            ahead.to_csv(place)
+        except Exception:
+            pass
+    return ahead
+"""
+
+
+def test_a_first_answer_kept_in_a_file_does_not_reach_the_next_computation(
+    prices, tmp_path, monkeypatch
+):
+    if "fork" not in STARTS:
+        pytest.skip("no fork on this system")
+    # As if the check by name had let file access through: what is left is
+    # the sandbox, which gives every worker one folder of its own to write in.
+    monkeypatch.setattr(runner, "compile_strategy", unchecked)
+    run_folder = tmp_path / "run"
+    run_folder.mkdir()
+    body = KEEPS_A_FILE.replace("RUN_FOLDER", str(run_folder))
+    days = prices.index.get_level_values("date").unique()
+    specs = [{"kind": "full"}, runner.cut_spec(days[500])]
+
+    def there():
+        return isolated.Isolated(
+            prices,
+            source_of(body),
+            specs,
+            mode="fork",
+            out_dir=run_folder,
+            protected=[tmp_path],
+            private=[],
+            runner=runner,
+        )
+
+    rebuild = there()
+    try:
+        features = rebuild.full()
+        assert not (run_folder / "kept.csv").exists()  # the run's folder is not its to write in
+        assert not [path for path in run_folder.rglob("kept.csv")]  # and its own folder is gone
+        with pytest.raises(StrategyError, match="Look-ahead detected"):
+            runner.check_no_lookahead(rebuild, prices, features, [days[500]])
+    finally:
+        rebuild.close()
+    # In one process the same code gets its file through and passes.
+    fn = runner.exec_strategy(unchecked(source_of(body)))["build_features"]
+    try:
+        features = runner.to_feature_frame(fn(prices.copy()), prices.index)
+        assert runner.check_no_lookahead(fn, prices, features, [days[500]]) == 1
+    finally:
+        for kept in (run_folder, Path(os.environ.get("TMPDIR", "/tmp"))):
+            (kept / "kept.csv").unlink(missing_ok=True)
 
 
 SEALED = """
@@ -725,6 +1000,42 @@ attempt("neighbour", lambda: open(run_dir / "tmp" / "other.txt").read())
 guard.unseal(panel)
 attempt("after unseal", lambda: os.remove(panel / "panel.parquet"))
 """
+
+# The runner clears up after its workers with its own sandbox switched on.
+CLEARS_UP = """
+import sys
+from pathlib import Path
+from agent import isolated, runner
+from agent.demo_data import make_demo_prices
+
+run_dir = Path(sys.argv[2])
+panel = make_demo_prices(n_tickers=4)
+source = "import pandas as pd\\ndef build_features(prices):\\n    return prices[['close']] * 0\\n"
+specs = [{"kind": "full"}, {"kind": "cut", "date": "2015-06-01"}]
+there = isolated.Isolated(panel, source, specs, mode=sys.argv[1], out_dir=run_dir,
+                          protected=[], private=[], runner=runner)
+guard = runner.SandboxGuard(writable=[run_dir], protected=[], sealed=list(there.sealed))
+guard.install()
+there.full()
+print(sorted(path.name.split("-")[0] for path in run_dir.iterdir()))
+for path in there.sealed:
+    guard.unseal(path)
+there.close()
+print(sorted(path.name for path in run_dir.iterdir()))
+"""
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_the_runner_removes_the_folders_of_its_workers_itself(mode, tmp_path):
+    done = subprocess.run(
+        [sys.executable, "-c", CLEARS_UP, mode, str(tmp_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    # After the first answer: the folder of the worker not yet asked, and the closed one.
+    assert done.stdout.splitlines() == ["['build', 'workers']", "[]"]
 
 
 def test_the_panel_file_of_the_workers_is_closed_to_strategy_code(tmp_path):
@@ -765,7 +1076,7 @@ def test_when_workers_cannot_be_started_the_features_are_computed_here_and_that_
     assert fallback.isolation.startswith("off (separate processes could not be started here")
     assert isolated.is_off(fallback.isolation)
     pd.testing.assert_frame_equal(fallback.full(), expected)
-    assert not list(tmp_path.glob("panel-*"))
+    assert not list(tmp_path.glob("workers-*")) and not list(tmp_path.glob("build-*"))
 
     # Something starts and is not a worker: it never says hello.
     silent = tmp_path / "silent"
@@ -784,6 +1095,14 @@ def test_when_workers_cannot_be_started_the_features_are_computed_here_and_that_
     began = time.monotonic()
     fallback = started(isolation="spawn")
     assert "no answer within" in fallback.isolation and time.monotonic() - began < 10
+    # The same with a strategy file too long to fit a pipe that nobody reads.
+    long_source = source + "\n" + "# a long file\n" * 6000
+    began = time.monotonic()
+    fallback = runner.start_builds(
+        prices, long_source, code, specs, job_for(tmp_path, isolation="spawn")
+    )
+    assert "no answer within" in fallback.isolation and time.monotonic() - began < 10
+    assert not list(tmp_path.glob("workers-*")) and not list(tmp_path.glob("build-*"))
 
     # Asked for.
     off = started(isolation="off")
@@ -1008,6 +1327,34 @@ def test_a_run_made_in_one_process_is_marked_for_the_person_the_auditor_and_the_
     assert f"A guard was not in force for 2 of the runs above {marked}" in text
     # Nothing of it is in what the researcher is shown about the run.
     assert "process" not in first.message and "isolation" not in first.message
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_the_time_limit_holds_while_a_worker_is_inside_one_long_call(tmp_path, mode, monkeypatch):
+    # The harness kills the training process at the limit and then reads the
+    # rest of its standard error. A worker that shared that pipe kept the
+    # harness waiting for as long as its call of compiled code went on.
+    from agent.session import Session
+
+    monkeypatch.setenv(ISOLATION_ENV_VAR, mode)
+    session = Session.create(make_config(tmp_path, train_timeout_s=10))
+    slow = source_of(LONG_CALL + '\nreturn prices[["close"]].pct_change()')
+    began = time.monotonic()
+    outcome = train(session, request(session, slow, "slow.py"))
+    took = time.monotonic() - began
+    assert not outcome.ok and "timed out after 10s" in outcome.message
+    assert took < 20, took
+
+
+def test_a_misspelt_setting_for_the_workers_is_refused_before_a_run_is_spent(session, monkeypatch):
+    monkeypatch.setenv(ISOLATION_ENV_VAR, "sometimes")
+    with pytest.raises(training.RequestError, match="must be one of fork, spawn, off"):
+        train(session, request(session))
+    assert session.log.runs() == {} and session.budget.runs_used == 0
+    monkeypatch.setenv(ISOLATION_ENV_VAR, "  OFF ")
+    assert training.isolation_setting() == "off"
+    monkeypatch.delenv(ISOLATION_ENV_VAR)
+    assert training.isolation_setting() is None
 
 
 def same_salt(tmp_path, name, **overrides):

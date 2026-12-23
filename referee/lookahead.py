@@ -125,7 +125,9 @@ def check_no_lookahead(
         b = replay.loc[start:cut]
         a, b = a.align(b, join="outer")
         both_missing = a.isna() & b.isna()
-        close_enough = (a - b).abs() <= tolerance * np.maximum(1.0, a.abs())
+        # Relative to the size of the scores. Measured against 1, every score
+        # of a function whose scores are all tiny would count as unchanged.
+        close_enough = (a - b).abs() <= tolerance * np.maximum(min(1.0, _typical_size(a)), a.abs())
         changed = ~(both_missing | close_enough)
         n_changed = int(changed.to_numpy().sum())
         compared_at.append(int((~both_missing).to_numpy().sum()))
@@ -154,6 +156,13 @@ def check_no_lookahead(
         "n_compared": int(sum(compared_at)),
         "violations": violations,
     }
+
+
+def _typical_size(scores: pd.DataFrame) -> float:
+    """The median size of the scores that are neither missing nor zero; 1 if there are none."""
+    sizes = np.abs(scores.to_numpy(dtype="float64", na_value=np.nan).ravel())
+    sizes = sizes[np.isfinite(sizes) & (sizes > 0)]
+    return float(np.median(sizes)) if len(sizes) else 1.0
 
 
 def _given_cuts(cuts, calendar: pd.DatetimeIndex, window: pd.DatetimeIndex) -> pd.DatetimeIndex:
