@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .blend import confirmed
 from .interfaces import BackendError
 from .research_log import RunRecord, latest_baseline, on_data, ranked
 from .runner import VALIDATION_PREDICTIONS
@@ -35,6 +36,14 @@ def contenders(session: Session) -> tuple[list[RunRecord], str | None]:
     order = [r for r in ranked(runs, cfg.rank_by) if not r.baseline]
     if not order:
         return [], "no configuration has a valid dev result"
+    # A blend that was not ahead of its best member on the last dev period
+    # takes no place (see agent/blend.py). The member can stand for itself.
+    order = [r for r in order if confirmed(r)]
+    if not order:
+        return (
+            [],
+            "the only configurations with a valid dev result are blends that were not confirmed",
+        )
     if not cfg.baseline:
         return order, None
     baseline = latest_baseline(runs)

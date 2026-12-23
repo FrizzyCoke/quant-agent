@@ -22,6 +22,7 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
@@ -197,6 +198,51 @@ def _period_table(
         "",
     ]
     return lines
+
+
+def _blend_section(runs: dict[str, RunRecord]) -> list[str]:
+    """Every blend: what was asked for, and how the two checks on the last dev period came out."""
+    blends = [r for r in runs.values() if r.blend is not None and r.status != "failed"]
+    if not blends:
+        return []
+    lines = [
+        "## Blends",
+        "",
+        "A blend is the average of several runs' scores, made by the harness from a recipe "
+        "the researcher gave: the pool of runs, whether all are kept or the best few, the "
+        "weights, the smoothing. Where a recipe leaves a choice to results (the best few, "
+        "fitted weights), the harness made that choice again before each dev period, from the "
+        "periods before it, and for validation from all of dev. The last dev period then "
+        "serves as the check: a recipe that is not ahead of the plain mean of its pool there "
+        "is replaced by the plain mean, and a blend that is not ahead of its best member "
+        "there takes no place on the shortlist. Every blend counts as a try. What the checks "
+        "cannot cover: the researcher chose each pool having seen every member's result in "
+        "every dev period.",
+        "",
+    ]
+    for record in blends:
+        lines.append(f"- **{record.run_id}**: {_cell(asked_for_text(record), 500)}.")
+        lines += [f"  - {line}" for line in check_lines(record)]
+    lines.append("")
+    return lines
+
+
+def _run_identity(record: RunRecord) -> list[str]:
+    """What a run is, for its entry under run details."""
+    if record.blend is None:
+        return [
+            f"- Strategy: `{record.strategy_file}`, code as run in "
+            f"`state/runs/{record.run_id}/strategy.py`",
+            f"- Model: {record.model} ({_cell(_params(record), 300)})",
+            f"- Label: {record.target}, {record.horizon}-day horizon",
+        ]
+    return [
+        f"- A blend of other runs: {_cell(asked_for_text(record), 500)}. The record of what "
+        f"the harness made of it is in `state/runs/{record.run_id}/{BLEND_FILE}`.",
+        "- Who was in it, and with what weight:",
+        *(f"  {line}" for line in composition_lines(record)),
+        *(f"- {line}" for line in check_lines(record)),
+    ]
 
 
 def _validation_section(
@@ -841,6 +887,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append("")
         lines += _period_table(session, order, baseline, metric, "dev")
 
+    lines += _blend_section(runs)
     flagged = [r for r in runs.values() if r.evaluated and not r.valid]
     if flagged:
         lines += ["## Flagged invalid by the referee (not ranked)", ""]
@@ -925,10 +972,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
                 f"### {record.run_id}{' (baseline)' if record.baseline else ''}",
                 "",
                 f"- Status: {status}",
-                f"- Strategy: `{record.strategy_file}`, code as run in "
-                f"`state/runs/{record.run_id}/strategy.py`",
-                f"- Model: {record.model} ({_cell(_params(record), 300)})",
-                f"- Label: {record.target}, {record.horizon}-day horizon",
+                *_run_identity(record),
             ]
             if features:
                 lines.append(f"- Features ({len(features)}): {_cell(', '.join(features), 400)}")

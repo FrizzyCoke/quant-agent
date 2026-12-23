@@ -50,9 +50,6 @@ ALLOWED_IMPORTS = frozenset(
 # Allowed, but not installed with the agent. A strategy that imports one is
 # turned away before it costs a run when the package is missing.
 OPTIONAL_IMPORTS = {"torch": "pip install torch"}
-# Libraries that open files of their own when they start. The runner imports
-# the ones a strategy uses before its sandbox goes on.
-HEAVY_IMPORTS = ("scipy", "lightgbm", "torch")
 
 # Sub-module names that open a route to files, the network or the interpreter.
 BANNED_MODULE_PARTS = frozenset(
@@ -94,6 +91,7 @@ BANNED_MODULE_PARTS = frozenset(
         "classes",
         "ops",
         "fx",
+        "profiler",
         "_C",
     }
 )

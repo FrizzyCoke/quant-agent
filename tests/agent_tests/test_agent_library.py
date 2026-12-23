@@ -585,9 +585,14 @@ def test_recall_shows_earlier_research_and_never_a_validation_result(earlier, tm
     assert earlier_search(later).shown
 
 
+def switched_on(session) -> list[str]:
+    """What prepare_sandbox wrote because a switch asked for it (every session gets examples/)."""
+    return [line for line in prepare_sandbox(session) if not line.startswith("examples/")]
+
+
 def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     session = elsewhere(tmp_path, earlier, references=True)
-    assert prepare_sandbox(session) == ["references/ (ideas.md)"]
+    assert switched_on(session) == ["references/ (ideas.md)"]
     assert (session.config.sandbox_dir / "references" / MARK).is_file()
     copied = session.config.sandbox_dir / "references" / "ideas.md"
     assert copied.read_text() == (REPO / "agent" / "references" / "ideas.md").read_text()
@@ -596,7 +601,7 @@ def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     assert "- Reading list: given to the researcher (`--references`)." in build_report(session)
 
     off = Session.create(dataclasses.replace(session.config, references=False))
-    assert prepare_sandbox(off) == [] and not copied.exists()
+    assert switched_on(off) == [] and not copied.exists()
     assert "Reading list" not in system_prompt(off)
 
     # A folder of that name that the researcher made itself is never deleted: it is left
@@ -604,8 +609,8 @@ def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     own = session.config.sandbox_dir / "references"
     own.mkdir()
     (own / "mine.md").write_text("my own notes")
-    assert prepare_sandbox(off) == [] and (own / "mine.md").is_file()
-    assert prepare_sandbox(session) == ["references/ (ideas.md)"]
+    assert switched_on(off) == [] and (own / "mine.md").is_file()
+    assert switched_on(session) == ["references/ (ideas.md)"]
     assert copied.is_file() and not (own / "mine.md").exists()
     assert (session.config.sandbox_dir / "references_own" / "mine.md").read_text() == "my own notes"
 

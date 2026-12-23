@@ -28,6 +28,10 @@ agent = [
     # Reads settings.toml. Python 3.11 and later have a TOML reader built in.
     "tomli>=2; python_version < '3.11'",
 ]
+# Optional: lets the researcher write neural nets of its own in PyTorch
+# (model "custom"). Without it everything else works, and the researcher is
+# told that PyTorch is not there.
+torch = ["torch>=2.2"]
 
 [tool.setuptools]
 packages = ["data", "referee", "baselines", "agent"]
@@ -35,7 +39,8 @@ packages = ["data", "referee", "baselines", "agent"]
 [tool.setuptools.package-data]
 # The reading list a session can give its researcher (--references), and the
 # page template of the dashboard (python -m agent.dashboard).
-agent = ["references/*.md", "dashboard_page.html"]
+# and the example strategy files every session's researcher is given.
+agent = ["references/*.md", "dashboard_page.html", "examples/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

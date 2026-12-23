@@ -647,9 +647,12 @@ class ResearchTools:
             *composition_lines(record),
             *self._dev_lines(record, cached=outcome.reused),
             *check_lines(record),
-            "A blend is a configuration like any other: it used a training run and it counts "
-            "as a try.",
         ]
+        if not outcome.reused:
+            lines.append(
+                "A blend is a configuration like any other: it used a training run and it "
+                "counts as a try."
+            )
         return _result("\n".join(lines) + self._budget())
 
     # ------------------------------------------------------------------

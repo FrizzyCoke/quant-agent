@@ -78,6 +78,7 @@ def test_full_session_with_guards(tmp_path):
         "Grep",
         "mcp__quant__load_data",
         "mcp__quant__train_model",
+        "mcp__quant__blend",
         "mcp__quant__evaluate",
         "mcp__quant__read_research_log",
         "mcp__quant__write_research_log",

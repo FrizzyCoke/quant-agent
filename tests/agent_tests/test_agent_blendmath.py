@@ -296,6 +296,17 @@ def test_a_plain_recipe_is_the_same_in_every_period():
     assert all(weights == pytest.approx(equal) for weights in [*per_period, for_validation])
 
 
+def test_stated_weights_are_used_as_stated_in_every_period():
+    """Nothing is chosen from results, so the first period is no exception."""
+    frame = daily_returns({"a": (0.001, 0.01), "b": (-0.001, 0.01)}, days=600, seed=4)
+    stated = recipe(members=["a", "b"], weights={"a": 3, "b": 1})
+    assert stated.fixed and not stated.plain
+    per_period, for_validation = compositions(frame, halves(frame, 3), stated)
+    assert per_period == [{"a": 0.75, "b": 0.25}] * 3 and for_validation == {"a": 0.75, "b": 0.25}
+    assert not recipe(members=["a", "b"], weights="fit").fixed
+    assert not recipe(members=["a", "b", "c"], top_k=2).fixed
+
+
 def test_each_period_is_chosen_from_the_periods_before_it():
     """A member that only starts to do well in a period cannot be chosen for that period."""
     frame = daily_returns({"early": (0.0, 0.01), "late": (0.0, 0.01)}, days=600, seed=6)
