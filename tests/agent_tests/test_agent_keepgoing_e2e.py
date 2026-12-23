@@ -87,9 +87,8 @@ def test_rounds_until_the_cap_then_one_look_at_validation(tmp_path):
     splits = [split for _, split in summary["evals"]]
     assert splits.index("validation") == 6 and set(splits[:6]) == {"dev"}
     assert validation_evals(summary) and summary["validation_sharpes"]
-    # The researcher saw none of it, in any round.
-    for sharpe in summary["validation_sharpes"]:
-        assert sharpe not in summary["seen"]
+    # No round was sent anything about validation results. (That a round
+    # started after a look is not shown its numbers is tested with the resume.)
     assert "Validation Sharpe" not in summary["seen"]
 
     # Each round began afresh, was told which round it was and what came before.
@@ -151,6 +150,13 @@ def test_the_same_command_carries_a_search_on(tmp_path):
     # A run that already had its look at validation is not scored there again.
     again = validation_evals(second)
     assert again[: len(looked)] == looked and len(again) == len(set(again))
+    # The round that ran after the first look was shown none of its numbers:
+    # not in its prompts, not in its tool results, not in the history folder.
+    assert first["validation_sharpes"] and second["n_requests"] > 3
+    for sharpe in first["validation_sharpes"]:
+        assert sharpe not in second["seen"]
+        assert sharpe not in second["tried"]
+    assert "Validation Sharpe" not in second["seen"]
 
 
 def press_ctrl_c(tmp_path: Path, presses: int) -> dict:

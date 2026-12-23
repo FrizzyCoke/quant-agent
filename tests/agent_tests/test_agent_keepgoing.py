@@ -262,8 +262,33 @@ def test_a_limit_that_names_its_reset_is_waited_out_until_then():
     stale = {"rate_limit": {"status": "rejected", "resets_at": now - 5}}
     assert wait_after("limit", stale, 1, now) == (keepgoing.LIMIT_WAITS_MIN[0] * 60.0, False)
     # Never longer than the longest limit there is.
-    far = {"rate_limit": {"resets_at": now + 1e9}}
+    far = {"rate_limit": {"status": "rejected", "resets_at": now + 1e9}}
     assert wait_after("limit", far, 1, now) == (keepgoing.MAX_LIMIT_WAIT_S, True)
+    # The reset time of a limit that was not refusing anything is not when a
+    # passing "too many requests" is over.
+    untouched = {"rate_limit": {"status": "allowed_warning", "resets_at": now + 86400}}
+    assert wait_after("limit", untouched, 1, now) == (keepgoing.LIMIT_WAITS_MIN[0] * 60.0, False)
+
+
+@pytest.mark.parametrize(
+    "outcome, trained, kind",
+    [
+        # Not reported as failed, but nothing was trained while a limit refused requests.
+        ({"failed": False, "rate_limit": {"status": "rejected"}}, 0, "limit"),
+        ({"failed": False, "final_text": "You've hit your limit - resets 3pm"}, 0, "limit"),
+        # A round that got its runs in before the limit is a good round.
+        ({"failed": False, "rate_limit": {"status": "rejected"}}, 2, "ok"),
+        # A researcher's own closing summary is not the process's notice.
+        (
+            {"failed": False, "final_text": "No idea is left. " + "x" * 500 + " hit your limit"},
+            0,
+            "ok",
+        ),
+        ({"failed": False, "final_text": "The turn limit was near, so I stopped."}, 0, "ok"),
+    ],
+)
+def test_a_round_that_trained_nothing_under_a_limit_is_a_limit(outcome, trained, kind):
+    assert classify(outcome, trained) == kind
 
 
 def test_waits_grow_with_the_failures_in_a_row():
@@ -317,6 +342,41 @@ def test_the_stop_file_says_finish_or_pause(tmp_path):
     assert stop.requested and stop.finish is False
     stop.clear_file()
     assert not path.exists()
+
+
+def test_the_careful_request_wins_when_several_follow_each_other(tmp_path):
+    path = tmp_path / "STOP"
+    # --stop, and then --pause while the run in progress is left to finish.
+    path.write_text("finish\n")
+    stop = StopRequest(path)
+    assert stop.requested and stop.finish is True
+    path.write_text("pause\n")
+    stop.look(now=True)
+    assert stop.finish is False and "--pause" in stop.reason
+    # A pause is not turned back into a finish.
+    path.write_text("finish\n")
+    stop.look(now=True)
+    assert stop.finish is False
+
+    # Ctrl+C after --stop, or after the time limit: the person is there, so ask.
+    path.write_text("finish\n")
+    for stop in (StopRequest(path), StopRequest(deadline=time.time() - 1)):
+        assert stop.requested and stop.finish is True
+        stop.press()
+        assert stop.finish is None and "Ctrl+C" in stop.reason
+    # But Ctrl+C after --pause stays a pause.
+    path.write_text("pause\n")
+    stop = StopRequest(path)
+    assert stop.requested
+    stop.press()
+    assert stop.finish is False
+
+
+def test_a_request_to_terminate_leaves_like_a_third_ctrl_c():
+    stop = StopRequest()
+    with pytest.raises(KeyboardInterrupt):
+        stop.leave()
+    assert stop.hard and stop.requested
 
 
 def test_the_time_limit_is_a_stop_that_finishes():
@@ -453,8 +513,7 @@ def test_a_usage_limit_is_waited_out_and_the_search_carries_on(tmp_path, rounds,
     assert len(no_waiting) == 2 and all(1700 < seconds < 1900 for seconds in no_waiting)
     waited = [e for e in events(config) if e["event"] == "wait"]
     assert [e["why"] for e in waited] == ["limit", "limit"]
-    # A limit that says when it resets is not counted towards giving up.
-    assert [e["failures"] for e in waited] == [0, 0]
+    assert [e["failures"] for e in waited] == [1, 2]  # limits in a row, for the record
     assert so_far(session.log).state == "finished"  # by the two empty rounds at the end
 
 
@@ -463,13 +522,77 @@ def test_failures_in_a_row_pause_the_search_without_scoring(tmp_path, rounds, no
     config = search_config(tmp_path)
     session, outcome = run_keep_going(config)
 
-    assert len(fake.sessions) == 1 + keepgoing.MAX_FAILURES + 1
-    assert len(no_waiting) == keepgoing.MAX_FAILURES and no_waiting == sorted(no_waiting)
+    assert len(fake.sessions) == 1 + keepgoing.MAX_FAILURES
+    assert len(no_waiting) == keepgoing.MAX_FAILURES - 1 and no_waiting == sorted(no_waiting)
     assert outcome["failed"] and "rounds in a row failed" in outcome["stop_reason"]
     state = so_far(session.log)
     assert state.state == "paused"
     assert not any(e.get("split") == "validation" for e in events(config, "eval"))
     assert "Paused" in config.report_path.read_text()
+
+
+def test_a_usage_limit_without_a_reset_time_is_waited_out_all_the_same(
+    tmp_path, rounds, no_waiting, monkeypatch
+):
+    limited = failing(api_error_status=429)
+    many = keepgoing.MAX_FAILURES + 4
+    fake = rounds(*[limited] * many, tries(1), nothing)
+    session, outcome = run_keep_going(search_config(tmp_path))
+    # More refusals in a row than a failing API would be allowed, and it carried on.
+    assert len(fake.sessions) == many + 3 and not outcome["failed"]
+    assert no_waiting[:4] == [m * 60.0 for m in keepgoing.LIMIT_WAITS_MIN[:4]]
+    assert max(no_waiting) == keepgoing.LIMIT_WAITS_MIN[-1] * 60.0
+    assert so_far(session.log).state == "finished"
+
+    # But not for ever: longer than the longest limit there is, and it pauses.
+    monkeypatch.setattr(keepgoing, "MAX_LIMIT_WAIT_S", -1)
+    fake = rounds(limited)
+    session, outcome = run_keep_going(search_config(tmp_path / "second"))
+    assert len(fake.sessions) == 1 and outcome["failed"]
+    assert "usage limit has been refusing" in outcome["stop_reason"]
+    assert so_far(session.log).state == "paused"
+
+
+def test_a_round_that_breaks_off_unexpectedly_is_waited_out(tmp_path, rounds, no_waiting):
+    def broken(session, stop):
+        raise RuntimeError("Control request timeout: initialize")
+
+    fake = rounds(tries(1), broken, broken, tries(1), nothing)
+    config = search_config(tmp_path)
+    session, outcome = run_keep_going(config)
+    assert len(fake.sessions) == 6 and not outcome["failed"]
+    assert no_waiting == [m * 60.0 for m in keepgoing.TRANSIENT_WAITS_MIN[:2]]
+    state = so_far(session.log)
+    # The rounds that broke off are closed in the log, and the search finished.
+    assert state.open_round is None and state.state == "finished" and state.runs == 2
+    assert [e["why"] for e in events(config) if e["event"] == "wait"] == ["transient"] * 2
+
+
+def test_rounds_that_run_out_before_their_first_run_pause_the_search(tmp_path, rounds):
+    def out_of_budget(session, stop):
+        return {"stop_reason": "the dollar budget was reached"}
+
+    fake = rounds(out_of_budget)
+    config = search_config(tmp_path)
+    session, outcome = run_keep_going(config)
+    # Not "nothing is left to try": the researcher never got as far as a run.
+    assert len(fake.sessions) == keepgoing.MAX_IDLE_ROUNDS and outcome["failed"]
+    assert "raise --budget" in outcome["stop_reason"]
+    assert so_far(session.log).state == "paused"
+    assert not any(e.get("split") == "validation" for e in events(config, "eval"))
+
+
+def test_a_limit_met_by_a_round_that_did_not_fail_is_not_a_researcher_out_of_ideas(
+    tmp_path, rounds, no_waiting
+):
+    def refused(session, stop):
+        return {"rate_limit": {"status": "rejected", "resets_at": time.time() + 600}}
+
+    fake = rounds(refused, refused, refused, tries(1), nothing)
+    config = search_config(tmp_path)
+    session, _ = run_keep_going(config)
+    assert len(fake.sessions) == 6 and len(no_waiting) == 3
+    assert "trained nothing in 2 rounds" in so_far(session.log).reason
 
 
 def test_a_failure_that_waiting_does_not_cure_pauses_at_once(tmp_path, rounds, no_waiting):
@@ -569,14 +692,17 @@ def test_the_time_limit_finishes_the_search(tmp_path, rounds, monkeypatch):
 def test_a_round_cut_off_by_a_crash_is_closed_on_the_next_start(tmp_path, rounds):
     config = search_config(tmp_path)
 
+    class WindowClosed(BaseException):
+        """Stands in for the process being killed: nothing in the search catches it."""
+
     def crash(session, stop):
         tries(1)(session, stop)
         session.budget.record_reported_cost(0.4)
         save_checkpoint(session)
-        raise RuntimeError("the window was closed")
+        raise WindowClosed
 
     rounds(crash)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(WindowClosed):
         run_keep_going(config)
     assert so_far(ResearchLog(config.log_path)).open_round is not None
 
@@ -858,6 +984,44 @@ def test_an_agent_that_does_not_end_its_turn_when_asked_is_closed(session, monke
     assert client.interrupts == 1 and closed == [True]
 
 
+def test_a_stop_that_comes_while_the_agent_starts_is_passed_on_when_it_is_there(
+    session, monkeypatch
+):
+    import anyio
+
+    monkeypatch.setattr(driver, "STOP_GRACE_S", 5.0)
+    monkeypatch.setattr(driver, "STOP_POLL_S", 0.01)
+
+    class Client:
+        interrupts = 0
+
+        async def interrupt(self):
+            self.interrupts += 1
+
+    class Idle:
+        def busy(self):
+            return False
+
+    client = Client()
+    stop = StopRequest()
+    stop.press()
+    state = {"client": None, "stop": None}
+
+    async def scene():
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                driver._stop_when_asked, stop, session, Idle(), state, driver.Console(True)
+            )
+            await anyio.sleep(0.1)
+            assert client.interrupts == 0  # nobody to tell yet
+            state["client"] = client
+            await anyio.sleep(0.1)
+            group.cancel_scope.cancel()
+
+    anyio.run(scene)
+    assert client.interrupts == 1
+
+
 def test_a_run_that_is_cut_short_fails_cleanly_and_can_be_trained_again(session, monkeypatch):
     request = TrainRequest(
         strategy_file=write_strategy(session, "slow.py", SLOW),
@@ -964,9 +1128,16 @@ def test_the_settings_file_has_a_section_for_it(tmp_path):
     assert config.keep_going and config.total_runs == 300
     # A flag wins over the file, also to switch it off.
     config = config_from(
-        parse_args(["--settings", str(path), "--goal", "g", "--no-keep-going", "--total-runs", "9"])
+        parse_args(["--settings", str(path), "--goal", "g", "--keep-going", "--total-runs", "9"])
     )
-    assert not config.keep_going and config.total_runs == 9
+    assert config.keep_going and config.total_runs == 9
+    assert not config_from(
+        parse_args(["--settings", str(path), "--goal", "g", "--no-keep-going"])
+    ).keep_going
+    # A cap on the whole search, given to a command that is not one, is a mistake.
+    for flags in (["--total-runs", "9"], ["--total-budget", "5"], ["--max-hours", "2"]):
+        with pytest.raises(ValueError, match="add --keep-going"):
+            config_from(parse_args(["--goal", "g", *flags]))
     # Commands that never run the researcher are not turned into a search by the file.
     assert not config_from(parse_args(["--settings", str(path), "--report-only"])).keep_going
 
@@ -1002,21 +1173,71 @@ def test_the_flags(tmp_path):
 def test_stop_and_pause_from_the_command_line(tmp_path, capsys):
     config = make_config(tmp_path)
     workdir = ["--workdir", str(config.workdir)]
-    assert main(["--stop", *workdir]) == 0
+    # Nothing runs there: said so, with an exit code a script can see, and nothing is made.
+    assert main(["--stop", *workdir]) == 1
     assert "No search is running" in capsys.readouterr().out
+    assert not (config.state_dir / keepgoing.LOCK_FILE).exists() and not stop_file(config).exists()
+    assert main(["--pause", "--workdir", str(tmp_path / "mistyped")]) == 1
+    assert not (tmp_path / "mistyped").exists()
+    capsys.readouterr()
     held = SearchLock(config.state_dir / keepgoing.LOCK_FILE)
     assert held.acquire()
     try:
-        assert main(["--pause", *workdir]) == 0
-        assert "Asked the search" in capsys.readouterr().out
-        assert read_stop_file(stop_file(config)) == "pause"
         assert main(["--stop", *workdir]) == 0
+        assert "Asked the search" in capsys.readouterr().out
         assert read_stop_file(stop_file(config)) == "finish"
+        # A pause after a stop takes the stop back.
+        assert main(["--pause", *workdir]) == 0
+        assert "Nothing is scored" in capsys.readouterr().out
+        assert read_stop_file(stop_file(config)) == "pause"
+        # A stop after a pause does not undo the pause.
+        assert main(["--stop", *workdir]) == 0
+        assert "already been asked to pause" in capsys.readouterr().out
+        assert read_stop_file(stop_file(config)) == "pause"
+        assert not list(config.workdir.glob("STOP.tmp"))
         # Finishing from outside while the search works is refused.
         assert main(["--finish", "--demo", *workdir]) == 2
         assert "a search is running" in capsys.readouterr().err
     finally:
         held.release()
+
+
+def test_other_commands_are_refused_in_a_workspace_a_search_is_using(tmp_path, capsys):
+    config = make_config(tmp_path, baseline=False)
+    held = SearchLock(config.state_dir / keepgoing.LOCK_FILE)
+    assert held.acquire()
+    try:
+        with pytest.raises(ValueError, match="a search is running"):
+            driver.run_research(config)
+        with pytest.raises(ValueError, match="a search is running"):
+            driver.run_rerun(config, tmp_path / "elsewhere", "r002")
+        workdir = ["--workdir", str(config.workdir), "--demo"]
+        assert main(["--audit-shortlist", *workdir]) == 2
+        assert main(["--goal", "g", *workdir]) == 2
+        assert capsys.readouterr().err.count("a search is running") == 2
+        with pytest.raises(ValueError, match="already running"):
+            run_keep_going(search_config(tmp_path))
+    finally:
+        held.release()
+    assert not ResearchLog(config.log_path).events()  # none of them touched the workspace
+
+
+def test_a_pause_sent_after_a_stop_is_honoured(tmp_path, rounds):
+    def stop_then_pause(session, stop):
+        real_tries([{"m24": 1.0}])(session, stop)
+        request_stop(session.config, finish=True)
+        stop.look(now=True)
+        assert stop.finish is True
+        # The person thinks again while the run in progress is left to finish.
+        request_stop(session.config, finish=False)
+
+    rounds(stop_then_pause)
+    config = search_config(tmp_path, baseline=True)
+    session, _ = run_keep_going(config)
+    state = so_far(session.log)
+    assert state.state == "paused" and "--pause" in state.reason
+    assert not any(r.validated for r in session.log.runs().values())
+    assert not stop_file(config).exists()
 
 
 def test_finish_scores_a_paused_search_and_marks_it_finished(tmp_path, rounds, capsys):

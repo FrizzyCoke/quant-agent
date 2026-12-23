@@ -210,6 +210,11 @@ async def _stop_when_asked(
                 "again ends it now; it is then recorded as cut short and can be trained again."
             )
         await anyio.sleep(STOP_POLL_S)
+    # The agent's process may still be starting: it is told as soon as it is there.
+    waited = 0.0
+    while state.get("client") is None and waited < STOP_GRACE_S:
+        await anyio.sleep(STOP_POLL_S)
+        waited += STOP_POLL_S
     client = state.get("client")
     if client is not None:
         try:
@@ -217,7 +222,7 @@ async def _stop_when_asked(
         except Exception:  # the agent's process is already gone; that is a stop too
             pass
     if close is not None:
-        await anyio.sleep(STOP_GRACE_S)
+        await anyio.sleep(max(STOP_GRACE_S - waited, 0.0))
         console.say("[harness] the agent did not end its turn when asked; closing it")
         close()
 
@@ -269,6 +274,8 @@ async def run_session(
         async with ClaudeSDKClient(options=options, transport=transport) as client:
             state["client"] = client
             try:
+                if stop is not None and stop.requested:
+                    return  # asked to stop while the agent's process was starting
                 await client.query(kickoff_prompt(session))
                 async for message in client.receive_response():
                     console.show(message, session)
@@ -358,17 +365,26 @@ async def run_session(
             outcome["stop_reason"] = f"the session failed: {_short(exc, 300)}"
             outcome["failed"] = True
     finally:
+        leaving: KeyboardInterrupt | None = None
         if stop is not None:
             # A training run can outlive the conversation that asked for it
             # (Ctrl+C also ends the agent's process). The round is over when
-            # the run is: recorded, or ended by a second Ctrl+C.
-            while tools.busy():
-                if stop.hard:
-                    stop_training()
-                time.sleep(STOP_POLL_S)
+            # the run is: recorded, or ended by a second Ctrl+C. A third one
+            # still leaves, after the round's end is in the log.
+            try:
+                told = False
+                while tools.busy():
+                    if stop.hard and stop_training() and not told:
+                        told = True
+                        console.say("[harness] ending the training run in progress")
+                    time.sleep(STOP_POLL_S)
+            except KeyboardInterrupt as exc:
+                stop_training()
+                leaving = exc
         if state["stop"] or (stop is not None and stop.requested):
             # However the agent's process took it, a stop is not a failure.
-            outcome["stop_reason"] = state["stop"] or stop.reason or STOPPED
+            asked = stop.reason if stop is not None else None
+            outcome["stop_reason"] = asked or state["stop"] or STOPPED
             outcome["failed"] = False
             outcome["stopped"] = True
         elif outcome["stop_reason"] is None and stop is not None:
@@ -382,6 +398,8 @@ async def run_session(
             estimated_usd=round(budget.estimated_usd, 6),
             reported_usd=budget.reported_usd,
         )
+        if leaving is not None:
+            raise leaving
     return outcome
 
 
@@ -528,6 +546,21 @@ def score_and_audit(session: Session, outcome: dict[str, Any], console: Console)
         console.say("[harness] the audit is off (--no-audit)")
 
 
+def refuse_beside_a_search(config: AgentConfig, what: str) -> None:
+    """Raise if a search that keeps going is at work in this workspace.
+
+    It owns the workspace while it runs: a second command there would take
+    run numbers from the same log, rewrite the files its round is reading,
+    and, where it scores the shortlist, look at validation in mid-search.
+    """
+    if search_is_running(config):
+        raise ValueError(
+            f"a search is running in {config.workdir} (--keep-going), so this command cannot "
+            f"{what} there now. `python -m agent.run --stop` or `--pause`, with the same "
+            "--workdir, stops it; another --workdir runs beside it."
+        )
+
+
 def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
     """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking.
 
@@ -539,6 +572,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
         from .keepgoing import run_keep_going
 
         return run_keep_going(config, transport)
+    refuse_beside_a_search(config, "start a session")
     console = Console(config.quiet)
     session = open_session(config, console)
     # The record of a search that kept going is written for its rounds only.
@@ -588,6 +622,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
 
     No researcher runs. The auditor does, unless it is switched off.
     """
+    refuse_beside_a_search(config, "rerun a configuration")
     console = Console(config.quiet)
     source = read_source(source_workdir, run_id)  # fails here, before anything is written
     session = Session.create(config)
@@ -1073,6 +1108,20 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
     config = AgentConfig(**values, demo=args.demo, quiet=args.quiet)
     if args.finish and config.audit:
         args.audit_shortlist = True
+    caps = [
+        flag
+        for flag, given in (
+            ("--total-budget", args.total_budget),
+            ("--total-runs", args.total_runs),
+            ("--max-hours", args.max_hours),
+        )
+        if given is not None
+    ]
+    if caps and not config.keep_going:
+        raise ValueError(
+            f"{', '.join(caps)} cap a search that keeps going, and this command is not one: "
+            "add --keep-going, or use --budget and --max-runs for a single session"
+        )
     return config
 
 
@@ -1082,8 +1131,9 @@ def main(argv: list[str] | None = None) -> int:
         config = config_from(args)
         console = Console(config.quiet)
         if args.signal:
+            running = search_is_running(config)
             print(request_stop(config, finish=args.stop))
-            return 0
+            return 0 if running else 1
         if args.settings_file:
             console.say(f"[harness] settings: {args.settings_file.resolve()}")
         # The key goes into this process's environment only. Strategy code runs
@@ -1114,12 +1164,10 @@ def main(argv: list[str] | None = None) -> int:
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."
                 )
-            if args.score_shortlist and search_is_running(config):
-                raise ValueError(
-                    f"a search is running in {config.workdir}. `python -m agent.run --stop` "
-                    "(with the same --workdir) has it stop and finish; scoring its shortlist "
-                    "from here while it works would be a look at validation in mid-search."
-                )
+            if args.score_shortlist or args.audit_shortlist:
+                # Scoring from here while it works would be a look at
+                # validation in mid-search. --stop has it finish by itself.
+                refuse_beside_a_search(config, "score or audit the shortlist")
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"
             }

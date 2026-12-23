@@ -71,14 +71,20 @@ CHECKPOINT_FILE = "keep_going_round.json"
 # Rounds in a row without a single training run after which the search ends
 # by itself: the researcher has said twice that nothing is left worth a run.
 MAX_DRY_ROUNDS = 2
-# Rounds in a row that failed (usage limit, API error) without training
-# anything, after which the search is paused for the person to look at.
+# Rounds in a row that failed (an API error, a dropped connection) without
+# training anything, after which the search is paused for the person to look
+# at. A usage limit is not counted here: it is waited out (MAX_LIMIT_WAIT_S).
 MAX_FAILURES = 8
+# Rounds in a row that used their whole budget or all their turns without
+# training anything, after which the search is paused: the round's limits
+# are too small for the model to get as far as a run.
+MAX_IDLE_ROUNDS = 3
 # Minutes to wait after a failure, by how many have come in a row. A usage
 # limit that names its reset time is waited out until then instead.
 LIMIT_WAITS_MIN = (5, 15, 30, 60, 60, 60, 60, 60)
 TRANSIENT_WAITS_MIN = (1, 2, 5, 10, 20, 30, 30, 30)
-# The longest wait for a usage limit to reset: a weekly limit, and a day.
+# The longest a usage limit is waited for, in one wait or over waits in a row:
+# a weekly limit, and a day.
 MAX_LIMIT_WAIT_S = 8 * 24 * 3600
 # A cap on spend counts as reached this close to it: what is left would not
 # pay for a round's first message.
@@ -90,6 +96,7 @@ HEARTBEAT_S = 30 * 60
 FATAL_STATUSES = frozenset({400, 401, 403, 404})
 FATAL_ERRORS = frozenset({"authentication_failed", "billing_error", "invalid_request"})
 LIMIT_WORDS = ("usage limit", "rate limit", "rate_limit", "hit your limit", "limit reached")
+LIMIT_NOTICES = ("usage limit reached", "hit your limit")
 
 # How much of the history the kickoff message carries. The files have it all.
 MAX_KICKOFF_FILES = 30
@@ -281,7 +288,10 @@ class SearchLock:
 
 def search_is_running(config: AgentConfig) -> bool:
     """Whether a search holds this workspace right now."""
-    lock = SearchLock(config.state_dir / LOCK_FILE)
+    path = config.state_dir / LOCK_FILE
+    if not path.is_file():
+        return False  # no search ever ran here; asking must not create the workspace
+    lock = SearchLock(path)
     if lock.acquire():
         lock.release()
         return False
@@ -318,7 +328,17 @@ def request_stop(config: AgentConfig, finish: bool) -> str:
             else "A paused search carries on when its command is run again."
         )
     path = stop_file(config)
-    path.write_text("finish\n" if finish else "pause\n", encoding="utf-8")
+    if finish and read_stop_file(path) == "pause":
+        # The careful request stands (see StopRequest): the search may have read it already.
+        return (
+            f"The search in {config.workdir} has already been asked to pause, and a pause is "
+            "not turned into a finish. When it has paused, --finish scores its shortlist on "
+            "validation and writes the final report."
+        )
+    # Written beside and moved into place, so that the search never reads it half made.
+    scratch = path.with_name(path.name + ".tmp")
+    scratch.write_text("finish\n" if finish else "pause\n", encoding="utf-8")
+    os.replace(scratch, path)
     after = (
         "Its shortlist is then scored on validation and the final report is written."
         if finish
@@ -337,48 +357,67 @@ class StopRequest:
     the stop file (``--stop`` and ``--pause`` write it), and the time limit
     of ``--max-hours``. ``finish`` says what the stop asks for: True to score
     validation and write the final report, False to pause, None when it has
-    to be asked (Ctrl+C).
+    to be asked.
+
+    Requests can follow one another while a training run is left to finish,
+    and the careful one wins: a pause is never turned into a finish by
+    anything, and Ctrl+C after ``--stop`` or after the time limit means the
+    person is at the keyboard, so they are asked. The stop file is therefore
+    read until the search has ended, not only until the first request.
 
     One Ctrl+C is a stop that lets the training run in progress finish. A
     second (``hard``) ends that run. A third gives up on stopping cleanly and
-    interrupts the program as Ctrl+C usually does.
+    interrupts the program as Ctrl+C usually does, and so does a request to
+    terminate the program (SIGTERM, a closed terminal).
     """
 
     def __init__(self, path: Path | None = None, deadline: float | None = None) -> None:
         self.presses = 0
         self.path = path
         self.deadline = deadline  # a time.time() value
-        self.finish: bool | None = None
-        self._reason: str | None = None
+        self._word: str | None = None  # what the stop file asked for, when it was there
+        self._late = False  # the deadline has passed
         self._looked = -math.inf
         self._previous: dict[int, Any] = {}
 
+    def look(self, now: bool = False) -> None:
+        """Read the stop file, at most once a second unless ``now``, and the clock."""
+        if self.deadline is not None and time.time() >= self.deadline:
+            self._late = True
+        moment = time.monotonic()
+        if self.path is None or not (now or moment - self._looked >= 1.0):
+            return
+        self._looked = moment
+        word = read_stop_file(self.path)
+        if word is not None and self._word != "pause":
+            self._word = word
+
     @property
     def requested(self) -> bool:
-        if self._reason is not None or self.presses:
+        self.look()
+        return bool(self.presses or self._word or self._late)
+
+    @property
+    def finish(self) -> bool | None:
+        if self._word == "pause":
+            return False
+        if self.presses:
+            return None
+        if self._word == "finish" or self._late:
             return True
-        if self.deadline is not None and time.time() >= self.deadline:
-            self._reason, self.finish = "the time limit was reached (--max-hours)", True
-            return True
-        now = time.monotonic()
-        if self.path is not None and now - self._looked >= 1.0:
-            self._looked = now
-            word = read_stop_file(self.path)
-            if word is not None:
-                self.finish = word == "finish"
-                self._reason = (
-                    "stopped by the person running it (--stop)"
-                    if self.finish
-                    else "paused by the person running it (--pause)"
-                )
-                return True
-        return False
+        return None
 
     @property
     def reason(self) -> str | None:
-        if self._reason is None and self.presses:
+        if self._word == "pause":
+            return "paused by the person running it (--pause)"
+        if self.presses:
             return "stopped by the person running it (Ctrl+C)"
-        return self._reason
+        if self._word == "finish":
+            return "stopped by the person running it (--stop)"
+        if self._late:
+            return "the time limit was reached (--max-hours)"
+        return None
 
     @property
     def hard(self) -> bool:
@@ -392,20 +431,34 @@ class StopRequest:
             self.restore()
             raise KeyboardInterrupt
 
+    def leave(self, *_: Any) -> None:
+        """The program is being terminated: stop at once, as after a third Ctrl+C."""
+        self.presses = max(self.presses, 3)
+        self.restore()
+        raise KeyboardInterrupt
+
     def install(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             return  # signals belong to the main thread; the stop file still works
-        for name in ("SIGINT", "SIGBREAK"):
+        for name, handler in (
+            ("SIGINT", self.press),
+            ("SIGBREAK", self.press),
+            ("SIGTERM", self.leave),
+            ("SIGHUP", self.leave),
+        ):
             number = getattr(signal, name, None)
             if number is not None:
-                self._previous[number] = signal.signal(number, self.press)
+                try:
+                    self._previous[number] = signal.signal(number, handler)
+                except (ValueError, OSError):
+                    pass
 
     def restore(self) -> None:
         previous, self._previous = self._previous, {}
         for number, handler in previous.items():
             try:
                 signal.signal(number, handler)
-            except (ValueError, OSError):
+            except (ValueError, OSError, TypeError):
                 pass
 
     def clear_file(self) -> None:
@@ -437,27 +490,44 @@ def wait(seconds: float, stop: StopRequest, say: Any = None, sleep: Any = time.s
 
 
 # --- how a round ended ------------------------------------------------------------
-def classify(outcome: dict[str, Any]) -> str:
+def _limit_reached(outcome: dict[str, Any]) -> bool:
+    """A usage limit that refused the round's requests, as the agent's process reported it."""
+    return (outcome.get("rate_limit") or {}).get("status") == "rejected"
+
+
+def classify(outcome: dict[str, Any], trained: int | None = None) -> str:
     """ "stopped", "ok", "limit", "transient" or "fatal": what to do after a round.
 
     ok: it ran to an end (finished, or used its budget or its turns).
     limit: a usage or rate limit; wait for it to reset.
     transient: an API or connection failure that waiting usually cures.
     fatal: one that it does not (no login, no credit, a refused request).
+
+    ``trained`` is how many training runs the round used, when known. A round
+    that is not reported as failed but trained nothing while a usage limit
+    was refusing its requests is a limit too: it must be waited out, not
+    taken for a researcher with nothing left to try.
     """
     if outcome.get("stopped"):
         return "stopped"
+    told_of_limit = any(
+        word in str(outcome.get("error_text") or "").lower() for word in LIMIT_WORDS
+    )
     if not outcome.get("failed"):
+        # The agent's own closing words count only when they are the short
+        # notice its process prints at a limit, not a researcher's summary.
+        closing = str(outcome.get("final_text") or "").lower()
+        notice = len(closing) < 400 and any(word in closing for word in LIMIT_NOTICES)
+        if trained == 0 and (_limit_reached(outcome) or notice):
+            return "limit"
         return "ok"
     status, error = outcome.get("api_error_status"), outcome.get("api_error")
-    limit = outcome.get("rate_limit") or {}
-    text = " ".join(
-        str(outcome.get(key) or "") for key in ("error_text", "error", "stop_reason")
-    ).lower()
+    text = " ".join(str(outcome.get(key) or "") for key in ("error", "stop_reason")).lower()
     if (
-        limit.get("status") == "rejected"
+        _limit_reached(outcome)
         or status == 429
         or error == "rate_limit"
+        or told_of_limit
         or any(word in text for word in LIMIT_WORDS)
     ):
         return "limit"
@@ -469,11 +539,15 @@ def classify(outcome: dict[str, Any]) -> str:
 def wait_after(kind: str, outcome: dict[str, Any], failures: int, now: float) -> tuple[float, bool]:
     """(seconds to wait before the next round, whether the reset time was given).
 
-    ``failures`` is how many rounds in a row have failed, this one included.
+    ``failures`` is how many rounds in a row have ended this way, this one
+    included. The reset time is believed only from a limit that was refusing
+    requests: the time an untouched limit will reset says nothing about when
+    a passing error is over.
     """
     if kind == "limit":
         resets = (outcome.get("rate_limit") or {}).get("resets_at")
-        if isinstance(resets, (int, float)) and not isinstance(resets, bool) and resets > now:
+        given = isinstance(resets, (int, float)) and not isinstance(resets, bool)
+        if _limit_reached(outcome) and given and resets > now:
             return min(float(resets) - now + 60.0, MAX_LIMIT_WAIT_S), True
         schedule = LIMIT_WAITS_MIN
     else:
@@ -748,7 +822,7 @@ def render_every_run(session: Session) -> str:
     if found.failed:
         lines += [f"## Failed or rejected runs ({len(found.failed)})", ""]
         for record in found.failed:
-            reason = (record.error or "").strip().splitlines()[0] if record.error else "unknown"
+            reason = next(iter((record.error or "").strip().splitlines()), "unknown")
             lines.append(
                 f"- {record.run_id} ({flat(_settings(record), 80)} on "
                 f"{flat(record.strategy_file, 80)}): {flat(reason, 240)}"
@@ -788,25 +862,38 @@ def render_notes(session: Session) -> str:
 def write_history(session: Session) -> Path | None:
     """Write ``history/`` into the sandbox for the round about to start.
 
-    The folder is the harness's: it is made afresh before every round, and a
-    folder of that name the researcher made itself is moved aside, not
-    deleted. A failure to write it must not cost the round.
+    The folder is the harness's: its files are written anew before every
+    round, over whatever is there, and a folder of that name the researcher
+    made itself is moved aside, not deleted. Returns None when it could not
+    be written, which must not cost the round.
     """
     folder = session.config.sandbox_dir / HISTORY_FOLDER
     try:
-        if (folder / MARK).is_file():
-            shutil.rmtree(folder, ignore_errors=True)
-        if folder.exists():
+        if folder.exists() and not (folder / MARK).is_file():
             kept, number = folder.with_name(f"{folder.name}_own"), 2
             while kept.exists():
                 kept, number = folder.with_name(f"{folder.name}_own_{number}"), number + 1
             folder.rename(kept)
-        folder.mkdir(parents=True)
-        (folder / MARK).write_text("Rewritten before every round. Changes here are lost.\n")
-        (folder / TRIED_FILE).write_text(render_tried(session), encoding="utf-8")
-        (folder / EVERY_RUN_FILE).write_text(render_every_run(session), encoding="utf-8")
-        (folder / NOTES_FILE).write_text(render_notes(session), encoding="utf-8")
-    except OSError:
+        folder.mkdir(parents=True, exist_ok=True)
+        pages = {
+            MARK: "Rewritten before every round. Changes here are lost.\n",
+            TRIED_FILE: render_tried(session),
+            EVERY_RUN_FILE: render_every_run(session),
+            NOTES_FILE: render_notes(session),
+        }
+        for name, text in pages.items():
+            # Beside and then into place: a file an editor holds open is
+            # replaced where that is allowed and reported where it is not.
+            scratch = folder / f"{name}.tmp"
+            scratch.write_text(text, encoding="utf-8")
+            os.replace(scratch, folder / name)
+        for other in folder.iterdir():
+            if other.name not in pages:
+                if other.is_dir():
+                    shutil.rmtree(other, ignore_errors=True)
+                else:
+                    other.unlink(missing_ok=True)
+    except Exception:  # whatever went wrong in the rendering or on the disk
         return None
     return folder
 
@@ -860,9 +947,10 @@ def report_lines(session: Session) -> list[str]:
         "them, at API prices. "
     )
     if state.finished:
-        text += (
-            f"Finished {state.finished[:16].replace('T', ' ')} UTC: {state.reason}. The "
-            "shortlist was scored on validation then."
+        text += f"Finished {state.finished[:16].replace('T', ' ')} UTC: {state.reason}. " + (
+            "The shortlist was scored on validation then."
+            if session.config.shortlist
+            else "Nothing was scored on validation (shortlist 0)."
         )
     elif state.paused:
         text += (
@@ -892,6 +980,7 @@ class Ending:
     finish: bool | None
     reason: str
     failed: bool = False
+    by_person: bool = False  # asked for by the person, who may still change their mind
 
 
 def natural_end(state: SearchSoFar, config: AgentConfig, dry: int) -> Ending | None:
@@ -906,6 +995,28 @@ def natural_end(state: SearchSoFar, config: AgentConfig, dry: int) -> Ending | N
             "worth a run",
         )
     return None
+
+
+def _drop_typed_ahead() -> None:
+    """Forget keys pressed before the question was on the screen. Best effort."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            import termios
+
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def shown(path: Any) -> str:
+    """A path as it can be pasted into a command line, also with spaces in it."""
+    text = str(path)
+    return f'"{text}"' if " " in text else text
 
 
 def ask_whether_to_finish(session: Session, console: Any) -> bool:
@@ -928,6 +1039,7 @@ def ask_whether_to_finish(session: Session, console: Any) -> bool:
         "            n = pause: nothing is scored, and the same command carries on later",
         flush=True,
     )
+    _drop_typed_ahead()
     for _ in range(3):
         try:
             answer = input("          [y/n]: ").strip().lower()
@@ -963,7 +1075,7 @@ def _round_header(session: Session, number: int, state: SearchSoFar) -> str:
 def _how_to_stop(config: AgentConfig) -> str:
     return (
         "[harness] to stop: Ctrl+C in this window (it then asks whether to finish or pause), "
-        f"or from another window `python -m agent.run --workdir {config.workdir} --stop` to "
+        f"or from another window `python -m agent.run --workdir {shown(config.workdir)} --stop` to "
         "finish and the same with `--pause` to pause"
     )
 
@@ -978,8 +1090,8 @@ def run_keep_going(config: AgentConfig, transport: Any = None) -> tuple[Session,
     if not lock.acquire():
         raise ValueError(
             f"a search is already running in {config.workdir}. One workspace takes one search "
-            "at a time: stop that one first (`python -m agent.run --stop`), or give this one "
-            "another --workdir."
+            "at a time: stop that one first (`python -m agent.run --stop`, with the same "
+            "--workdir), or give this one another --workdir."
         )
     # Ctrl+C is a request here, so it must not kill the training run in
     # progress by itself (see agent/training.py).
@@ -1057,7 +1169,12 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
     current = base
     outcome: dict[str, Any] = {}
     ending: Ending | None = None
-    failures = dry = 0
+    failures = limits = dry = idle = 0
+    limited_since: float | None = None
+
+    def asked() -> Ending:
+        return Ending(stop.finish, stop.reason or driver.STOPPED, by_person=True)
+
     try:
         driver.train_baseline(base, console)
         stop.install()
@@ -1066,7 +1183,7 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
             # What the person asked for comes first: a pause asked for while
             # the search waited is a pause, also when a cap has been reached.
             if stop.requested:
-                ending = Ending(stop.finish, stop.reason or driver.STOPPED)
+                ending = asked()
                 break
             ending = natural_end(state, config, dry)
             if ending is not None:
@@ -1078,32 +1195,63 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
 
             current = base.successor(round_config(config, state))
             allow_training()
-            write_history(current)
+            _prepare_round(current, console)
             console.say(_round_header(current, state.rounds + 1, state))
-            outcome = anyio.run(
-                driver.run_session,
-                current,
-                transport() if callable(transport) else transport,
-                console,
-                stop,
-            )
+            try:
+                outcome = anyio.run(
+                    driver.run_session,
+                    current,
+                    transport() if callable(transport) else transport,
+                    console,
+                    stop,
+                )
+            except Exception as exc:
+                # Not an error the session knows how to report (the agent's
+                # process did not answer, say). The round is lost, the search is not.
+                outcome = {
+                    "stop_reason": f"the round broke off: {type(exc).__name__}: {flat(exc, 300)}",
+                    "failed": True,
+                    "error": f"{type(exc).__name__}: {flat(exc, 300)}",
+                }
+                close_open_round(config, log)
             save_checkpoint(current)
-            kind = classify(outcome)
             trained = current.budget.runs_used
+            kind = classify(outcome, trained)
             console.say(
                 f"[harness] round {state.rounds + 1} ended: {outcome.get('stop_reason')} "
                 f"({current.budget.status_line()})"
             )
             # The report on disk follows the search. No validation is scored here.
-            driver.write_report(current, outcome)
-            driver._file_in_library(current, console)
+            try:
+                driver.write_report(current, outcome)
+                driver._file_in_library(current, console)
+            except Exception as exc:
+                console.say(
+                    "[harness] the report could not be rebuilt after this round "
+                    f"({type(exc).__name__}: {flat(exc, 200)}); the log has everything"
+                )
 
             if kind == "stopped":
-                ending = Ending(stop.finish, stop.reason or driver.STOPPED)
+                ending = asked()
                 break
             if kind == "ok":
-                failures = 0
-                dry = dry + 1 if trained == 0 else 0
+                failures = limits = 0
+                limited_since = None
+                if trained:
+                    dry = idle = 0
+                elif outcome.get("stop_reason") == driver.STOP_REASONS["success"]:
+                    dry, idle = dry + 1, 0  # it chose to stop without a run
+                else:
+                    idle += 1  # it ran out of budget or turns before its first run
+                if idle >= MAX_IDLE_ROUNDS:
+                    ending = Ending(
+                        False,
+                        f"{idle} rounds in a row ended without a single training run "
+                        f"({outcome.get('stop_reason')}). The limits of a round are too small "
+                        "for this model to get as far as a run: raise --budget or --max-turns",
+                        failed=True,
+                    )
+                    break
                 continue
             if kind == "fatal":
                 ending = Ending(
@@ -1113,18 +1261,32 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
                     failed=True,
                 )
                 break
-            failures = 1 if trained else failures + 1
-            if failures > MAX_FAILURES:
-                ending = Ending(
-                    False,
-                    f"{MAX_FAILURES} rounds in a row failed, the last with: "
-                    f"{outcome.get('stop_reason')}",
-                    failed=True,
-                )
-                break
-            seconds, named = wait_after(kind, outcome, failures, time.time())
-            if named:
-                failures = 0  # a limit that says when it resets is not a failure to count
+            if kind == "limit":
+                # A usage limit is waited out, however many tries that takes,
+                # for as long as the longest limit there is.
+                failures, limits = 0, limits + 1
+                limited_since = limited_since or time.time()
+                if time.time() - limited_since > MAX_LIMIT_WAIT_S:
+                    ending = Ending(
+                        False,
+                        "a usage limit has been refusing every round for "
+                        f"{_duration(time.time() - limited_since)}: {outcome.get('stop_reason')}",
+                        failed=True,
+                    )
+                    break
+                seconds, named = wait_after(kind, outcome, limits, time.time())
+            else:
+                limits, limited_since = 0, None
+                failures = 1 if trained else failures + 1
+                if failures >= MAX_FAILURES:
+                    ending = Ending(
+                        False,
+                        f"{MAX_FAILURES} rounds in a row failed, the last with: "
+                        f"{outcome.get('stop_reason')}",
+                        failed=True,
+                    )
+                    break
+                seconds, named = wait_after(kind, outcome, failures, time.time())
             what = "a usage limit was reached" if kind == "limit" else "the round failed"
             limit = (outcome.get("rate_limit") or {}).get("type")
             console.say(
@@ -1135,16 +1297,49 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
                 + (", when the limit resets" if named else "")
                 + ", then carrying on. Ctrl+C stops the search."
             )
-            log.append("search", event="wait", why=kind, seconds=round(seconds), failures=failures)
+            log.append(
+                "search",
+                event="wait",
+                why=kind,
+                seconds=round(seconds),
+                failures=limits if kind == "limit" else failures,
+            )
             wait(seconds, stop, console.say)
     except KeyboardInterrupt:
-        # A third Ctrl+C, or one before the search was listening for it.
+        # A third Ctrl+C, the program being terminated, or a Ctrl+C before
+        # the search was listening for it.
         stop_training()
+        close_open_round(config, log)
+        outcome = {"stop_reason": "interrupted from the keyboard", "interrupted": True}
         ending = Ending(False, "interrupted from the keyboard")
         console.say("\n[harness] interrupted")
     finally:
         stop.restore()
     return _end(current, outcome, ending, stop, console, driver)
+
+
+def _prepare_round(session: Session, console: Any) -> None:
+    """Write afresh what the harness keeps in the sandbox, for the round about to start.
+
+    Each round is a new reader: what an earlier round changed in the folders
+    the harness writes (``history/``, and with ``--recall`` and
+    ``--references`` theirs) must not reach it as if the harness had said it.
+    A failure here must not cost the round.
+    """
+    from .recall import prepare_sandbox
+
+    try:
+        prepare_sandbox(session)
+    except Exception as exc:
+        console.say(
+            f"[harness] the sandbox folders could not be rewritten ({type(exc).__name__}: "
+            f"{flat(exc, 200)}); the round goes on with what is there"
+        )
+    if write_history(session) is None:
+        console.say(
+            "[harness] the history folder could not be written for this round; the research "
+            "log has everything, and the next round tries again"
+        )
 
 
 def _end(
@@ -1156,11 +1351,18 @@ def _end(
     driver: Any,
 ) -> tuple[Session, dict[str, Any]]:
     """Finish the search (the one look at validation) or pause it, and write the report."""
-    stop.clear_file()
     cfg, log = session.config, session.log
-    finish = ending.finish
+    finish, reason = ending.finish, ending.reason
+    if ending.by_person or finish:
+        # The last word counts: a pause sent while the training run in
+        # progress was left to finish, or Ctrl+C after --stop, is honoured.
+        stop.look(now=True)
+        if stop.requested and (ending.by_person or stop.finish is not True):
+            finish, reason = stop.finish, stop.reason or reason
     if finish is None:
         finish = ask_whether_to_finish(session, console)
+    stop.clear_file()
+    ending = dataclasses.replace(ending, finish=finish, reason=reason)
     outcome = {k: v for k, v in outcome.items() if k not in ("shortlist_errors", "audit")}
     outcome["stop_reason"] = ending.reason
     outcome["failed"] = ending.failed
@@ -1192,7 +1394,7 @@ def _end(
         console.say(
             "[harness] to carry on, run the same command again. To finish instead (score the "
             f"shortlist on validation, final report): python -m agent.run --workdir "
-            f"{cfg.workdir} --finish"
+            f"{shown(cfg.workdir)} --finish"
         )
     return session, outcome
 
