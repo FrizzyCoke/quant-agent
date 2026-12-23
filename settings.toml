@@ -51,6 +51,11 @@ universe = "stocks"
 # Leave these out to use every ticker of the universe and all of the history.
 # tickers = ["AAPL", "MSFT", "NVDA"]
 # start = "2012-01-01"
+# Give the researcher the company financials next to the prices: sales,
+# profit, debt, market value and so on, as they were known on each day. The
+# cache must have them (`python -m data.sharadar --add-fundamentals`). A
+# session with them counts as another dataset than one without.
+fundamentals = false
 
 [audit]
 # A second model reviews the shortlist for leaks, snooping and bugs.

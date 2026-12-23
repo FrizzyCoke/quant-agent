@@ -341,6 +341,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     session.prices()  # fail here, with a clear message, if there is no price cache
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {config.universe}")
+    console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] workspace: {config.workdir}")
     stranded = runs_on_other_data_only(session)
@@ -421,11 +422,13 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
         raise ValueError(
             f"{run_id} was made on exactly the data this command selects, so training it again "
             "would only repeat its result. A rerun is for new data: build the new price cache "
-            "first, or give the --universe, --tickers or --start of the data to test on."
+            "first, or give the --universe, --tickers, --start or --fundamentals of the data "
+            "to test on."
         )
     console.say(f"[harness] rerun of {run_id} from {source.workdir}, unchanged")
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {session.backend.universe_note(config.universe)}")
+    console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] workspace: {config.workdir}")
     if not source.matches_log:
@@ -526,6 +529,7 @@ def data_settings(config: AgentConfig) -> dict[str, Any]:
         "tickers": config.tickers,
         "start": config.start,
         "demo": config.demo,
+        "fundamentals": config.fundamentals,
     }
 
 
@@ -578,6 +582,12 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
     if not args.demo and recorded.get("demo") is True:
         config.demo = True
         taken.append("demo prices")
+    # A log from before sessions recorded this had no financials in its panel.
+    fundamentals = recorded.get("fundamentals", False)
+    if args.fundamentals is None and isinstance(fundamentals, bool):
+        if fundamentals != config.fundamentals:
+            taken.append("with company financials" if fundamentals else "prices only")
+        config.fundamentals = fundamentals
     return taken
 
 
@@ -596,6 +606,7 @@ FLAG_FIELDS = {
     "train_timeout": "train_timeout_s",
     "universe": "universe",
     "start": "start",
+    "fundamentals": "fundamentals",
     "baseline": "baseline",
     "audit": "audit",
     "audit_model": "audit_model",
@@ -687,6 +698,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "Default: every ticker of that universe in the price cache.",
     )
     parser.add_argument("--start", help="First date to load, YYYY-MM-DD. Default: all history.")
+    parser.add_argument(
+        "--fundamentals",
+        action=argparse.BooleanOptionalAction,
+        help="Give strategies the company financials (sales, profit, debt, market value, as "
+        "known on each day) next to the prices. The cache must have them: python -m "
+        "data.sharadar --add-fundamentals. With --demo they are simulated (default: no).",
+    )
     parser.add_argument(
         "--baseline",
         action=argparse.BooleanOptionalAction,
@@ -834,7 +852,8 @@ def main(argv: list[str] | None = None) -> int:
                     "this command selects, so there is nothing to report or score and the "
                     "existing report was left as it is. Either the prices were downloaded "
                     "again since, or the runs were made by an earlier version of the code, or "
-                    "the session used another --universe, --tickers, --start or --demo: in "
+                    "the session used another --universe, --tickers, --start, --fundamentals "
+                    "or --demo: in "
                     "that last case, give the same flags. Results on other data cannot be "
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."

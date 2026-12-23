@@ -57,13 +57,16 @@ class Session:
         """The pre-test price panel for this session, loaded once.
 
         It holds one universe, stocks or ETFs (``config.universe``), so every
-        ranking made from it is among assets of one kind.
+        ranking made from it is among assets of one kind. With
+        ``config.fundamentals`` it also has the company financials as further
+        columns, each row holding what was known on its day.
         """
         if self._prices is None:
             self._prices = self.backend.load_prices(
                 tickers=self.config.tickers,
                 start=self.config.start,
                 universe=self.config.universe,
+                fundamentals=self.config.fundamentals,
             )
             if self._prices.empty:
                 raise RuntimeError("the data layer returned no prices")

@@ -57,6 +57,7 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "universe": ("universe", _TEXT),
         "tickers": ("tickers", _NAMES),
         "start": ("start", _TEXT),
+        "fundamentals": ("fundamentals", _SWITCH),
     },
     "audit": {
         "enabled": ("audit", _SWITCH),

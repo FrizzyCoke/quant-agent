@@ -29,6 +29,40 @@ averaging them across tickers.
 companies does not. Results on the two are not comparable.
 """
 
+# Added to the strategy file contract when the panel has the company financials.
+FUNDAMENTALS_RULES = """
+`prices` also has the company financials, one column each, on the same rows:
+{columns}
+{rule}. So a value on row t was public before t, and you may use it as you use the close of \
+t. Source: {source}. Money is in US dollars. What this means for your code:
+- These columns are steps, not series: apart from marketcap and days_since_report they change \
+only when a new report becomes visible, about four times a year, and repeat in between. A \
+one-day or one-month difference of them is zero almost always. Compare with the same ticker \
+about a year earlier (`.groupby(level="ticker").shift(252)`), or use the _yago columns, which \
+are exact.
+- Make ratios, not levels: a large company has large everything. Divide by marketcap (value: \
+netinc / marketcap, ncfo / marketcap, equity / marketcap), by assets or equity (profitability: \
+gp / assets, netinc / equity), or by the year-ago value (growth). Ratios are skewed and blow up \
+when the denominator is near zero or negative (equity can be negative): rank or winsorise them \
+across the day's tickers, and decide what a negative denominator should mean.
+- For the size or the price of a company use marketcap, never close or volume as a level. The \
+prices in this panel are adjusted backwards for every split and dividend that came later, so how \
+high a close stands says what happened to the stock afterwards; only its changes over time mean \
+something. marketcap is built from the price as traded. For the same reason there is no share \
+count column, only share_change, and marketcap / close is not a share count.
+- Values are missing before a ticker's first report, for tickers that have none, and after a \
+company has stopped reporting. Some lines do not apply to some businesses (a bank has no gross \
+profit in the usual sense), and the source writes 0 for some lines a company did not report. \
+Rows with every feature missing get no score, so a strategy built only on these columns ranks \
+fewer tickers.
+- The hindsight rule bites harder here. You know how cheap, profitable and fast-growing \
+companies went on to do in these years. Choosing a signal, or its sign, because of that is \
+look-ahead. Take the direction from the mechanism, as it would have been argued before the dev \
+period. If dev then disagrees, the hypothesis is refuted; the opposite sign is a new idea that \
+needs a mechanism of its own, not a fix. Do not single out companies by the size of a number \
+either: a threshold in dollars picks out names as surely as a ticker does.
+"""
+
 # Added when the researcher is shown the library (--recall).
 RECALL_RULES = f"""
 # Earlier research
@@ -66,6 +100,21 @@ confirms one of those is weaker evidence than it looks.
 """
 
 
+def fundamentals_rules_for(session: Session) -> str:
+    """The part of the contract on company financials, or "" for a session without them."""
+    backend = session.backend
+    if not session.config.fundamentals or not backend.fundamentals_columns:
+        return ""
+    columns = "\n".join(
+        f"- {name}: {meaning}" for name, meaning in backend.fundamentals_columns.items()
+    )
+    return FUNDAMENTALS_RULES.format(
+        columns=columns,
+        rule=backend.fundamentals_rule.rstrip("."),
+        source=backend.fundamentals_source.rstrip("."),
+    )
+
+
 def system_prompt(session: Session) -> str:
     cfg, splits = session.config, session.splits
     if cfg.shortlist:
@@ -77,6 +126,7 @@ def system_prompt(session: Session) -> str:
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
     changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
+    fundamentals_rules = fundamentals_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
@@ -121,7 +171,7 @@ volume (adjusted). It covers every ticker from the first date to the end of vali
 tickers are {session.backend.universe_note(cfg.universe)}. Return a \
 DataFrame on the same index with one numeric column per feature (at most 100). \
 See {BASELINE_FILE} for a working example.
-{changing_list_rules}
+{changing_list_rules}{fundamentals_rules}
 The ticker level holds opaque ids (id000, id001, ...), not names, and the ids are reshuffled for \
 every strategy file. Group by them freely; never key anything on a particular id.
 

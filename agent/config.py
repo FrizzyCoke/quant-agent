@@ -131,6 +131,10 @@ class AgentConfig:
     universe: str = DEFAULT_UNIVERSE
     tickers: list[str] | None = None
     start: str | None = None
+    # Give strategy code the company financials next to the prices (see
+    # data/fundamentals.py). Off: the panel holds prices and volume only, and
+    # is the same panel as before the financials existed.
+    fundamentals: bool = False
     baseline: bool = True
     demo: bool = False
     quiet: bool = False
