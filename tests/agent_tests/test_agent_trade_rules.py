@@ -420,6 +420,11 @@ def test_the_tool_says_what_the_rules_changed_and_shows_dev_only(session):
     assert "Baseline r001 (the market: every stock on the list held in equal amounts)" in body
     assert not session.log.runs()["r004"].validated and validation_events(session) == []
 
+    # Asked again, it is answered from the log and nothing is used.
+    again = text(call(tools.trade_rules({"run_id": "r002", **WIDER, "hypothesis": "again"})))
+    assert "already traded by exactly these rules as r004; no budget used" in again
+    assert "counts as a try" not in again and "1/30 training runs used" in again
+
     # evaluate on the new run says the same; on the parent it names the family.
     scored = text(call(tools.evaluate({"run_id": "r004"})))
     assert "Same scores under r002's rules" in scored and "Against the market" in scored

@@ -31,7 +31,7 @@ import hashlib
 import json
 from typing import Any
 
-from referee.portfolio import RULE_KEYS, check_rules, describe_rules
+from referee.portfolio import check_rules, describe_rules
 
 from .config import BOOK_CHOICES
 
@@ -100,13 +100,6 @@ def rules_text(book: str, trade_rules: dict[str, Any] | None) -> str:
     """A run's trade rules in a sentence, saying when they are simply the standard ones."""
     text = describe_rules(rules_of(book, trade_rules))
     return text if trade_rules else f"{text} (the standard book)"
-
-
-def changed_rules(book: str, trade_rules: dict[str, Any] | None) -> dict[str, Any]:
-    """The settings in which a run's rules differ from the standard book. Empty if none do."""
-    standard = starting_rules(book)
-    own = rules_of(book, trade_rules)
-    return {key: own[key] for key in RULE_KEYS if own[key] != standard[key]}
 
 
 def baseline_label(record: Any = None, book: str | None = None) -> str:

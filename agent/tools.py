@@ -687,9 +687,12 @@ class ResearchTools:
             outcome.message,
             f"Its rules: {rules_text(session.config.book, record.trade_rules)}.",
             *self._dev_lines(record, cached=outcome.reused),
-            "Other trade rules are a configuration like any other: this used a training run "
-            "and it counts as a try.",
         ]
+        if not outcome.reused:
+            lines.append(
+                "Other trade rules are a configuration like any other: this used a training "
+                "run and it counts as a try."
+            )
         return _result("\n".join(lines) + self._budget())
 
     # ------------------------------------------------------------------

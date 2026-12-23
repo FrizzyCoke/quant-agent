@@ -382,7 +382,7 @@ result = evaluate(
     split="dev",
     rules={"side": "long_only", "hold": 0.2, "keep": 0.4, "weighting": "equal"},
 )
-result["book"]   # {'long_names': 100.0, 'short_names': 0.0, 'gross': 1.0, 'net': 1.0, ...}
+result["book"]  # {'long_names': 100.0, 'short_names': 0.0, 'gross': 1.0, 'net': 1.0, ...}
 ```
 
 | Rule | Values | What it decides |
