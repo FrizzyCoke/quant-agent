@@ -15,7 +15,8 @@ import pandas as pd
 import pytest
 
 import referee.evaluate
-from agent import predict
+import referee.splits
+from agent import predict, runner
 from agent.blend import make_blend
 from agent.blendmath import parse_recipe
 from agent.config import Period
@@ -30,6 +31,7 @@ from agent.training import (
     ensure_baseline,
     evaluate_run,
     load_predictions,
+    ticker_seed,
     train,
 )
 from agent_tests.helpers import LOOKBACKS, MOMENTUM, make_config, write_strategy
@@ -170,6 +172,108 @@ def test_a_run_whose_scores_cannot_be_reproduced_is_not_followed(workdir, capsys
     assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 0
     following = predict.read_following(workdir / "predictions")
     assert following["check"] == {"status": "skipped", "why": "--no-check"}
+
+
+# --- the fit ------------------------------------------------------------------------
+def test_the_fit_is_a_live_job_with_the_guards_of_a_training_run(workdir, tmp_path, monkeypatch):
+    session, prices_path, days = open_session(workdir, tmp_path)
+    following, sources = predict.prepare_following(session.config, FITTED, 1)
+    seen = {}
+    real = predict._run_phase
+
+    def spy(job, timeout, seed):
+        seen.update(job=job, timeout=timeout, seed=seed)
+        return real(job, timeout, seed)
+
+    monkeypatch.setattr(predict, "_run_phase", spy)
+    period = session.backend.live_period("2025-06-02")
+    assert period == Period("2023-11-26", "2024-01-01", "2025-12-31")
+    research = tmp_path / "research_cache"
+    scores, fits = predict.make_scores(
+        session,
+        following,
+        sources,
+        prices_path,
+        days,
+        Period(period.fit_end, period.start, "2025-06-02"),
+        [research],
+    )
+    job = seen["job"]
+    assert job["phase"] == "live" and job["model"] == "ridge" and job["seed"] == 0
+    assert job["periods"] == {
+        "live": [{"fit_end": "2023-11-26", "start": "2024-01-01", "end": "2025-06-02"}]
+    }
+    # The tickers are hidden with the labels the run was trained with.
+    assert seen["seed"] == ticker_seed(session, sources[FITTED])
+    assert seen["timeout"] == session.config.train_timeout_s
+    protected = set(job["protected_dirs"])
+    for folder in (
+        session.config.predictions_dir,
+        session.config.state_dir,
+        session.config.state_dir / "demo_cache",
+        research,
+    ):
+        assert str(folder) in protected, folder
+    # What the process reports: what was made and from how much, and nothing
+    # about how well the model fitted or what mattered to it.
+    result = json.loads(
+        (session.config.state_dir / predict.WORK_DIR / FITTED / "result.json").read_text()
+    )
+    assert set(result) == {
+        "phase",
+        "features",
+        "n_features",
+        "n_train_rows",
+        "n_train_days",
+        "n_pred_rows",
+        "pred_days",
+        "live_days",
+        "pred_coverage",
+        "fit_seconds",
+        "params_used",
+        "periods",
+        "ok",
+    }
+    assert result["ok"] and result["phase"] == "live" and result["pred_coverage"] == 1.0
+    assert fits == [{"run": FITTED, "n_train_rows": result["n_train_rows"], "n_features": 2}]
+    dates = scores.index.get_level_values("date")
+    assert dates.min() == pd.Timestamp("2024-01-01") and dates.max() == pd.Timestamp("2025-06-02")
+
+
+def test_a_live_job_names_exactly_one_period():
+    splits = {"train_start": "2008-01-01", "train_end": "2019-11-26"}
+    one = {"fit_end": "2023-11-26", "start": "2024-01-01", "end": "2025-06-02"}
+    for listed in ([], [one, {**one, "start": "2024-06-01"}]):
+        with pytest.raises(ValueError, match="a live job names its one period"):
+            runner.read_periods({"splits": splits, "periods": {"live": listed}}, "live")
+    with pytest.raises(ValueError, match="a live job names its one period"):
+        runner.read_periods({"splits": splits}, "live")
+    (period,) = runner.read_periods({"splits": splits, "periods": {"live": [one]}}, "live")
+    assert period.fit_end == pd.Timestamp("2023-11-26") and period.end == pd.Timestamp("2025-06-02")
+    # The training phases are as they were.
+    assert runner.PHASES == ("dev", "validation")
+
+
+def test_the_first_day_of_a_period_can_be_predicted(workdir):
+    assert run(workdir, "--run", SLOW, "--as-of", "2024-01-01", "--no-check") == 0
+    entry = record_of(workdir)[-1]
+    assert entry["signal_date"] == "2024-01-01" and entry["fit_end"] == "2023-11-26"
+    assert entry["trade_date"] == "2024-01-02"  # New Year's Day itself is no trading day
+    assert entry["n_scored"] == 12
+
+
+def test_the_model_is_fitted_again_when_its_turn_comes(workdir, monkeypatch):
+    """With a fit every year instead of every second, the model that scores
+    June 2025 has been fitted on prices up to November 2024."""
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 0
+    monkeypatch.setattr(referee.splits, "LIVE_REFIT_YEARS", 1)
+    assert run(workdir, "--as-of", DAY2) == 0
+    first, second = (e for e in record_of(workdir) if e["kind"] == "picks")
+    assert first["fit_end"] == "2023-11-26" and second["fit_end"] == "2024-11-26"
+    assert second["fits"][0]["n_train_rows"] > first["fits"][0]["n_train_rows"]
+    # Another model: the scores of the two days are not from the same fit.
+    one, two = picks_of(workdir, DAY1), picks_of(workdir, DAY2)
+    assert not np.allclose(one["score"], two["score"].reindex(one.index))
 
 
 # --- one day ----------------------------------------------------------------------
