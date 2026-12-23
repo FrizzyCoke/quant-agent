@@ -43,6 +43,50 @@ def build_features(prices):
     return out
 '''
 
+# A model that picks its inputs: it keeps the one feature that went best with
+# the label where it was fitted, and never looks at the other.
+PICKS_ONE = '''"""Revenue or filings, whichever went best with the label in the fit window."""
+import numpy as np
+import pandas as pd
+
+
+def build_features(prices):
+    out = pd.DataFrame(index=prices.index)
+    out["revenue"] = prices["revenue"]
+    out["filings"] = prices["filings_90d"]
+    return out
+
+
+class Pick:
+    def fit(self, X, y):
+        X = np.nan_to_num(X)
+        went = [float(np.corrcoef(X[:, j], y)[0, 1]) for j in range(X.shape[1])]
+        self.j = int(np.argmax(np.abs(went)))
+        self.sign = 1.0 if went[self.j] >= 0 else -1.0
+        return self
+
+    def predict(self, X):
+        return self.sign * np.nan_to_num(X[:, self.j])
+
+
+def build_model(params):
+    return Pick()
+'''
+
+# The financials read only as whole-market figures of a day, which a scramble keeps.
+MARKET_WIDE = '''"""Momentum, scaled by how the whole market's revenue stands that day."""
+import pandas as pd
+
+
+def build_features(prices):
+    close = prices["close"].groupby(level="ticker")
+    days = prices.index.get_level_values("date")
+    mom = close.shift(21) / close.shift(126) - 1
+    high = (prices["revenue"] > 0).groupby(days).transform("mean")
+    wide = prices["revenue"].groupby(days).transform("std")
+    return pd.DataFrame({"mom": mom, "mom_high": mom * high, "mom_wide": mom * wide})
+'''
+
 PRICES_ONLY = '''"""Two lookbacks of momentum: no column from any group."""
 import pandas as pd
 
@@ -62,8 +106,13 @@ def _noise(rng: np.random.Generator, like: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rng.standard_normal(like.shape), index=like.index, columns=like.columns)
 
 
-def write_world(directory: Path, n_tickers: int = 40, seed: int = 11) -> Path:
-    """Write the cache to ``directory`` (once) and return it."""
+def write_world(directory: Path, n_tickers: int = 40, seed: int = 11, second: float = 0.0) -> Path:
+    """Write the cache to ``directory`` (once) and return it.
+
+    With ``second``, the events column ``filings_90d`` also says something
+    true about the same return, that much (weaker than ``revenue``): two
+    groups that can stand in for each other.
+    """
     directory = Path(directory)
     if (directory / store.PRICES_FILE).exists():
         return directory
@@ -83,9 +132,10 @@ def write_world(directory: Path, n_tickers: int = 40, seed: int = 11) -> Path:
     financials = pd.DataFrame(
         {"revenue": long(told), "netinc": long(_noise(rng, close))}, index=prices.index
     )
+    also = second * spread.fillna(0.0) + np.sqrt(1 - second**2) * _noise(rng, close)
     events = pd.DataFrame(
         {
-            "filings_90d": long(_noise(rng, close)),
+            "filings_90d": long(also),
             "insider_buyers_90d": long(_noise(rng, close)),
             "sector": sector.reindex(by_ticker).to_numpy(dtype="float64"),
             "industry": (sector * 2).reindex(by_ticker).to_numpy(dtype="float64"),

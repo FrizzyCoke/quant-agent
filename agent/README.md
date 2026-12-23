@@ -1574,7 +1574,7 @@ is a question the research report cannot answer. This command answers it for
 one run:
 
 ```bash
-python -m agent.ablation --workdir runs/financials1            # the run a shortlist would put first
+python -m agent.ablation --workdir runs/financials1            # the best on dev that beat the baseline
 python -m agent.ablation --workdir runs/financials1 --run r014
 python -m agent.ablation --workdir runs/financials1 --only fundamentals,announcements
 python -m agent.ablation --workdir runs/financials1 --repeats 3   # three scrambles per group, averaged
@@ -1602,7 +1602,7 @@ switches, with the events switch told apart into its three kinds of data:
 | `insiders` | the `insider_*` columns |
 | `industries` | `sector`, `industry` |
 | `announcements` | the announcement scores |
-| `all` | all of the above at once: what the extra data is worth together |
+| `all` | all of the above at once: what the extra data is worth together. Always trained in full, never worked out from the other lines. |
 
 Prices are never scrambled: they are also what the result is measured on.
 
@@ -1618,22 +1618,52 @@ same book on the same days, so their daily returns are compared day by day
 (the paired test of `referee.significance`, here as `average_lead_test`).
 That gives a standard error for the fall that is far smaller than the
 uncertainty of either Sharpe ratio alone. Each fall gets a p-value, and the
-p-values of all rows and both measures are corrected together (Holm), so
-asking about six groups does not produce a finding by itself. A group is said
-to **help** or **hurt** only when a corrected p-value is 0.05 or below;
-otherwise the line reads **no clear effect** and says how small a fall could
-have been told from zero. **Not used** means the scores did not change by a
-single digit: the strategy code does not read those columns. Such a group is
-not scored at all.
+p-values of all rows and both measures of one report are corrected together
+(Holm), so asking about six groups in one command does not produce a finding
+by itself. A group is said to **help** or **hurt** only when a corrected
+p-value is 0.05 or below, which with the twelve tests of a full report takes
+a fall of about 2.9 times its noise. Otherwise the line reads **no clear
+effect** and says how large a fall would have had to be. A report asked for
+with `--only` corrects for fewer tests; read a finding from a narrower report
+with that in mind.
 
-How well that noise figure holds was measured on made-up data (16 simulated
-markets, one group carrying a real signal, three groups pure noise, a ridge
-model that reads all four): the real group was found in 16 of 16; of the 48
-noise groups, 1 was called a finding, and before the correction 7 of 96
-single tests passed the usual 5% line where 5 are expected. So the noise
-figure is a little too small, because it does not contain the luck of the one
-scramble that was drawn. `--repeats 3` draws three, trains three times as
-often, and averages that luck out; the report then shows each draw.
+**Not used** means that scrambling the group changed no score (to nine
+decimals); such a group is not scored. What the group says about single
+companies then makes no difference to the model. Usually the code does not
+read those columns. It is also what you see when the code reads them only as
+whole-market figures of a day (an average over all companies, which the
+scramble keeps), and when a model that picks its inputs (trees, or a model of
+the researcher's own) passed the group over because a better one was there.
+That is why the `all` line is trained in full: with the better group gone
+too, a group held in reserve shows.
+
+**How far the noise figure can be trusted.** Measured on made-up data, where
+the truth is known. For a run that was *not* picked for its result, the test
+holds: in 16 simulated markets with one group carrying a real signal and
+three groups of pure noise (a ridge model reading all four), the real group
+was found in 16 of 16, 1 of the 48 noise groups was called a finding, and 7
+of 96 single tests passed the 5% line before the correction, where about 5
+are expected. An independent replication through the same pipeline, with
+buy-only books, ridge and LightGBM, had 10 of 320 (60 markets).
+
+For the run you actually ask about it is weaker, and the report says so in
+its first lines. That run was **selected on dev**, and the falls are measured
+on the same dev folds. In deep-learning terms: feature importance measured on
+the set the model was selected on is optimistic. Part of what a selected
+model gains from any input is chance that happened to pay on those folds, and
+scrambling the input takes that away too. In a simulation of this (the best
+of 20 candidate models, pure-noise group) a noise group was called "helps" in
+13 to 15% of cases where 2.5% is the nominal rate. The report therefore
+states how many configurations the run was chosen among and what the best of
+that many gets from luck alone, and marks a "helps" whose fall is smaller
+than that. Only a fall that holds on validation, in a search that never had
+the group, settles it.
+
+`--repeats 3` scrambles each group three times and averages. That takes out
+the luck of one scramble, and the report shows each draw. It does not help
+with the point above: every draw, and every other `--seed`, is compared with
+the same one control on the same folds, so draws that agree are not
+independent confirmations.
 
 **Dev only, and counted.** The command never fits or scores anything on
 validation or on the sealed test period: it runs the dev phase of the training
@@ -1646,9 +1676,10 @@ variant that was scored is recorded as a count (never its result) in the
 research log, carried into the [library](#the-library-one-count-of-tries-across-workspaces),
 and reported: the research report gets an *Input comparisons* line with the
 number of tries and the best-of-N luck figure with them counted in, and the
-auditor's brief gets the same. The same variant asked for again (same run,
-group and seed) is read from file: nothing is trained, scored or counted
-twice.
+auditor's brief gets the same. A look is put on record before the referee is
+asked, so that an interrupted command cannot leave one uncounted. The same
+variant asked for again (same run, group and seed) is read from file: nothing
+is trained, scored or counted twice.
 
 **What kinds of run.** Any trained run with a dev result: a model, a model of
 the researcher's own, a run that trades another run's scores by other rules
@@ -1657,8 +1688,9 @@ weight is trained again and the members are combined with the weights the
 harness chose for each dev period when the blend was made; the weights are
 not chosen again. The control must give back the logged scores exactly, and
 the report says whether it did. If it did not (a model that is not repeatable
-on your machine), every fall is still measured against the control, and the
-report says how far the control is from the log.
+on your machine), every fall is still measured against the control, the
+report says how far the control is from the log, and the control is counted
+as one more look at dev.
 
 **Cost.** One training run on dev per group, plus the control and `all`:
 seven for a run on a session with every group, times the number of members
@@ -1667,7 +1699,9 @@ the time the run took in the session, and the same memory as a training run
 there. The command prints an estimate first. One scrambled copy of the price
 table is on disk at a time (in `state/ablation/<run>/data`, deleted after its
 training run). Ctrl+C keeps what is finished, and the same command carries
-on. It refuses to start while a search that keeps going holds the workspace.
+on. Every command for a run writes `ablation_<run>.md` anew; the full command
+brings the full report back without training anything. It refuses to start
+while a search that keeps going holds the workspace.
 `--train-timeout`, `--settings` and `--memory-dir` are as for a session; the
 data settings (universe, start, switches, book) are read from the log of the
 session that made the run, not from `settings.toml`.
@@ -1679,6 +1713,8 @@ session that made the run, not from `settings.toml`.
 - Groups can stand in for each other: if two carry the same information,
   each can go without loss. The `all` line is the guard against reading that
   as "neither is needed".
+- The run was selected on dev and is judged on dev (see above): falls lean
+  towards "helps".
 - It is about one model. The researcher wrote this model with all the inputs
   in front of it; a search that never had a group might have found another.
 - The scrambled columns are still there as noise to be ignored, so a fall is

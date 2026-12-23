@@ -51,8 +51,10 @@ baseline that says whether its lead is more than luck, and every configuration t
 Once a search is done, `python -m agent.ablation --workdir <workspace>` shows which of the input
 groups (financials, events, insider trades, industries, announcement scores) the chosen model
 really leans on: it trains the run again with one group scrambled at a time and reports how far
-the dev result falls, with a paired test that says whether the fall is more than noise. Dev only,
-and every scored variant is counted as a try. See
+the dev result falls, with a paired test that says whether the fall is more than the noise of the
+days in dev. The run was picked on those same dev periods, so a small fall can still be chance,
+and the report says how large that chance is. Dev only, and every scored variant is counted as a
+try. See
 [Which inputs help](agent/README.md#which-inputs-help-the-ablation-report).
 
 A session is **buy-only** unless told otherwise: a strategy buys the best fifth of its ranking,

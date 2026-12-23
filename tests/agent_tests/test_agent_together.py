@@ -261,3 +261,11 @@ def test_the_ablation_takes_the_chosen_run_apart_and_touches_only_dev(summary):
     assert "Input comparisons" not in summary["report"]  # the one written before it
     (filed,) = summary["library"]
     assert filed["ablation_tries"] == {summary["data_tag"]: 2}
+    # What the next round here, or a session elsewhere with --recall, is shown
+    # was collected after it: nothing of it is there, in words or in figures.
+    view = summary["next_view"].lower()
+    for words in ("ablation", "scrambl", "input comparisons"):
+        assert words not in view, words
+    for row in result["rows"]:
+        for measure in ("traded", "ranking"):
+            assert f"{abs(row[measure]['without']):.4f}" not in view, (row["part"], measure)

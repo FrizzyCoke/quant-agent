@@ -10,6 +10,7 @@ log, and have every variant it scored counted.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import pandas as pd
 import pytest
 
 from agent import ablation
+from agent import blend as blend_module
 from agent.ablation import (
     ALL,
     VERDICT_FAILED,
@@ -54,7 +56,13 @@ from agent.training import (
     load_predictions,
     train,
 )
-from agent_tests.ablation_world import PRICES_ONLY, USES_EVERYTHING, write_world
+from agent_tests.ablation_world import (
+    MARKET_WIDE,
+    PICKS_ONE,
+    PRICES_ONLY,
+    USES_EVERYTHING,
+    write_world,
+)
 from agent_tests.helpers import make_config, write_strategy
 from data import store
 from referee.evaluate import read_log
@@ -101,13 +109,9 @@ def open_workspace(tmp_path: Path, **overrides) -> Session:
 
 
 def trained(session: Session, name: str, source: str, **settings) -> str:
-    request = TrainRequest(
-        strategy_file=write_strategy(session, name, source),
-        model="ridge",
-        params={"alpha": 10.0},
-        horizon=1,
-        **settings,
-    )
+    values = dict(model="ridge", params={"alpha": 10.0}, horizon=1)
+    values.update(settings)
+    request = TrainRequest(strategy_file=write_strategy(session, name, source), **values)
     outcome = train(session, request)
     assert outcome.ok, outcome.message
     evaluate_run(session, outcome.record.run_id)
@@ -159,6 +163,10 @@ def made(cache, tmp_path_factory):
         session.backend.evaluate_fn = real
         yield SimpleNamespace(
             events=[e for e in session.log.events() if e["kind"] == ABLATION_EVENT],
+            runs_after=frozen(session),
+            sandbox_after=files_below(session.config.sandbox_dir),
+            budget_after=session.budget.runs_used,
+            report_text=result.report_path.read_text(encoding="utf-8"),
             tmp=tmp,
             session=session,
             result=result,
@@ -238,7 +246,7 @@ def test_a_group_the_model_does_not_read_is_called_unused_and_costs_no_look(made
 def test_everything_scrambled_at_once_leaves_the_prices_alone(made):
     row = made.rows[ALL]
     assert row.verdict == VERDICT_HELPS
-    assert row.variants[0].same_as is None  # several parts move the scores: trained in full
+    assert row.variants[0].trained == 1 and not row.variants[0].unchanged  # trained in full
     assert row.ranking.drop > 0.5 * made.rows["fundamentals"].ranking.drop
 
 
@@ -294,10 +302,10 @@ def test_only_dev_is_ever_fitted_or_scored(made, in_world):
 
 def test_no_run_is_added_changed_or_made_selectable(made, in_world):
     session = made.session
-    assert frozen(session) == made.runs_before
-    assert session.budget.runs_used == made.budget_before
+    assert made.runs_after == made.runs_before
+    assert made.budget_after == made.budget_before
     assert not any(r.validated for r in session.log.runs().values())
-    assert files_below(session.config.sandbox_dir) == made.sandbox_before
+    assert made.sandbox_after == made.sandbox_before
     assert {r.run_id for r in contenders(session)[0]} <= set(session.log.runs())
     # What the researcher's log tool shows knows nothing of it.
     shown = summarize(session.log, "sharpe", data_tag=session.data_tag())
@@ -332,12 +340,15 @@ def test_a_second_run_trains_nothing_scores_nothing_and_counts_nothing(made, in_
     calls: list[str] = []
     real = session.backend.evaluate_fn
     session.backend.evaluate_fn = lambda *a, **k: calls.append("scored") or real(*a, **k)
+    left_behind = made.folder / "data" / "all_0_0.parquet"  # what a killed command leaves
+    left_behind.write_bytes(b"half a file")
     try:
         again = run_ablation(session, made.everything)
     finally:
         session.backend.evaluate_fn = real
     assert again.trained == 0 and calls == []
     assert again.counted_now == 0 and len(session.log.events()) == events_before
+    assert not left_behind.exists()
     for row in again.rows:
         first = made.rows[row.part]
         assert row.verdict == first.verdict
@@ -349,7 +360,7 @@ def test_a_second_run_trains_nothing_scores_nothing_and_counts_nothing(made, in_
 def test_the_report_says_what_was_found_and_how_to_read_it(made):
     path = made.session.config.workdir / f"ablation_{made.everything}.md"
     assert made.result.report_path == path
-    text = path.read_text(encoding="utf-8")
+    text = made.report_text
     assert text.startswith(f"# Which input data helps: {made.everything}")
     for row in made.result.rows:
         assert f"**{row.label}**" in text and f"| {row.label} |" in text
@@ -358,7 +369,17 @@ def test_the_report_says_what_was_found_and_how_to_read_it(made):
     assert "gave back the scores in the log exactly" in text
     assert "buy-only" in text and "long-short book over every stock" in text
     assert "is not proof that it adds nothing" in text
-    assert "5 variant(s) were scored on dev" in text and "count as tries" in text
+    assert "5 variant(s) were scored on dev for this table; 5 look(s) at dev" in text
+    assert "count as tries" in text
+    # The run was picked on the folds its inputs are judged on, and the report says so.
+    assert made.result.tries == 4  # two models, a blend, a run with other trade rules
+    assert "out of 4 configurations scored on these same dev periods" in text
+    assert made.result.luck > 0 and f"about {made.result.luck:.2f} Sharpe above" in text
+    assert "lean towards" in text
+    # How large a fall must be allows for the number of tests: ten here.
+    assert "(10 here; Holm's correction)" in text
+    assert f"about {ablation._clear_at(10):.1f} times its noise" in text
+    assert "It is also what you see when" in text  # what "not used" does not rule out
     assert "language model that may know how these years turned out" in text
     assert "unfinished" not in text
     stored = json.loads((made.folder / ablation.RESULT_FILE).read_text())
@@ -511,6 +532,183 @@ def test_a_control_that_cannot_be_trained_stops_before_anything_is_scored(
     assert len(session.log.events()) == events_before
 
 
+def test_an_interrupt_between_the_two_scorings_leaves_no_look_uncounted(made, in_world):
+    """Buy-only: a variant is scored twice. Stopped after the first, it has no result."""
+    session = made.session
+    real = session.backend.evaluate_fn
+    calls = {"n": 0}
+
+    def stopped_at_the_second(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    session.backend.evaluate_fn = stopped_at_the_second
+    try:
+        result = run_ablation(session, made.everything, only=["events"], seed=5)
+    finally:
+        session.backend.evaluate_fn = real
+    row = result.rows[0]
+    assert result.interrupted and row.verdict == VERDICT_FAILED
+    assert row.variants[0].book is None and row.traded.drop is None  # nothing half shown
+    assert "| company events | n/a |" in result.report_path.read_text(encoding="utf-8")
+    assert result.counted_now == 1  # the look that did happen is on record
+    again = run_ablation(session, made.everything, only=["events"], seed=5)
+    assert not again.interrupted and again.rows[0].verdict == VERDICT_UNCLEAR
+    assert again.trained == 0 and again.counted_now == 0  # scored now, counted then
+
+
+def test_a_variant_the_referee_cannot_score_does_not_stop_the_others(made, in_world):
+    session = made.session
+    real = session.backend.evaluate_fn
+    calls = {"n": 0}
+
+    def refuses_the_first(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("scores for days the referee does not know")
+        return real(*args, **kwargs)
+
+    session.backend.evaluate_fn = refuses_the_first
+    try:
+        result = run_ablation(session, made.everything, only=["events", "insiders"], seed=6)
+    finally:
+        session.backend.evaluate_fn = real
+    rows = {row.part: row for row in result.rows}
+    assert rows["events"].verdict == VERDICT_FAILED
+    assert "the referee could not score it" in rows["events"].detail
+    assert rows["insiders"].verdict == VERDICT_UNCLEAR
+    assert result.report_path.is_file() and [r.part for r in result.failed] == ["events"]
+    again = run_ablation(session, made.everything, only=["events", "insiders"], seed=6)
+    assert again.trained == 0 and not again.failed and again.counted_now == 0
+
+
+def test_a_control_that_differs_from_the_run_is_said_and_counted(made, in_world, monkeypatch):
+    session = made.session
+    (made.folder / "control" / "scored.json").unlink()
+    real = ablation.load_predictions
+    monkeypatch.setattr(ablation, "load_predictions", lambda *a, **k: real(*a, **k) + 1e-3)
+    result = run_ablation(session, made.everything, only=["industries"])
+    assert result.reproduced is False and result.counted_now == 1
+    events = [e for e in session.log.events() if e["kind"] == ABLATION_EVENT]
+    assert events[-1]["part"] == ablation.CONTROL
+    text = result.report_path.read_text(encoding="utf-8")
+    assert "did **not** give back the logged scores exactly" in text
+    assert "counted as one more" in text
+    # Asked again, the same control is not counted again.
+    assert run_ablation(session, made.everything, only=["industries"]).counted_now == 0
+    monkeypatch.setattr(ablation, "load_predictions", real)
+    assert run_ablation(session, made.everything, only=["industries"]).reproduced is True
+
+
+def test_a_blend_with_fitted_weights_is_made_again_to_the_digit(made, in_world, monkeypatch):
+    """Its record shows the weights to four decimals and keeps them in full beside that."""
+    session = made.session
+    third = trained(session, "wide.py", MARKET_WIDE)
+    members = [made.everything, made.prices_only, third]
+    # Made-up member returns in which one member made the money, so that the
+    # fit leans to it: a sixth, a sixth and two thirds, which four decimals do not hold.
+    real = blend_module._member_returns
+
+    def made_up(session, members):
+        frame = real(session, members)
+        noise = np.random.default_rng(0).normal(0.0, 0.01, size=frame.shape)
+        drift = [0.002 if name == made.everything else -0.002 for name in frame.columns]
+        return pd.DataFrame(noise + drift, index=frame.index, columns=frame.columns)
+
+    monkeypatch.setattr(blend_module, "_member_returns", made_up)
+    recipe = parse_recipe({"members": members, "weights": "fit"}, MAX_SMOOTH_HALFLIFE)
+    blend = make_blend(session, recipe, "fitted")
+    assert blend.ok and not blend.record.blend["fell_back"], blend.message
+    monkeypatch.setattr(blend_module, "_member_returns", real)
+    last = blend.record.blend["periods"][-1]
+    heavy = made.everything
+    assert last["weights"][heavy] == round(last["weights_exact"][heavy], 4)
+    assert last["weights"][heavy] != last["weights_exact"][heavy]
+    target = ablation.resolve(session, blend.record.run_id)
+    assert target.exact_weights and target.weights[-1][1] == last["weights_exact"]
+    result = run_ablation(session, blend.record.run_id, only=["industries"])
+    assert result.reproduced is True and result.control_gap == pytest.approx(0.0, abs=1e-12)
+
+    # A blend from before the weights were kept in full, whose control came out
+    # a little off: the report says why, and does not blame the machine.
+    older = dataclasses.replace(result.target, exact_weights=False)
+    shown = ablation.render(dataclasses.replace(result, target=older, reproduced=False))
+    assert "on record to four decimals only" in shown and "not exactly repeatable" not in shown
+    plain = ablation.render(dataclasses.replace(made.result, reproduced=False))
+    assert "not exactly repeatable on this machine" in plain
+
+
+# --- groups that stand in for each other, and groups read as a whole ---------------------
+@pytest.fixture(scope="module")
+def two_signals(tmp_path_factory) -> Path:
+    """Revenue says something true, and filings say the same thing less well."""
+    return write_world(tmp_path_factory.mktemp("stand_in") / "cache", seed=5, second=0.02)
+
+
+def test_a_group_held_in_reserve_shows_in_the_row_with_everything_scrambled(
+    two_signals, monkeypatch, tmp_path
+):
+    """A model that picks its inputs passes the weaker group over while the better is there.
+
+    Alone, the weaker group looks unused. With the better one scrambled the
+    model falls back on it, so that fall is small. Only with both scrambled
+    is everything gone: the last row has to be trained, never copied.
+    """
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(two_signals))
+    session = open_workspace(tmp_path, book="long_short", announcements=False)
+    ensure_baseline(session)
+    run_id = trained(session, "picks.py", PICKS_ONE, model="custom", params={})
+    result = run_ablation(session, run_id)
+    rows = {row.part: row for row in result.rows}
+    assert result.reproduced is True
+    assert rows["events"].verdict == VERDICT_UNUSED  # passed over, not unread
+    assert rows["fundamentals"].ranking.drop > 0
+    everything = rows[ALL]
+    assert everything.variants[0].trained == 1 and not everything.variants[0].unchanged
+    assert everything.verdict == VERDICT_HELPS
+    assert everything.ranking.drop > 1.5 * rows["fundamentals"].ranking.drop
+    # The same row whatever else the command was asked for.
+    alone = run_ablation(session, run_id, only=["all"])
+    assert alone.trained == 0 and alone.counted_now == 0
+    assert alone.rows[0].ranking.drop == pytest.approx(everything.ranking.drop)
+    text = result.report_path.read_text(encoding="utf-8")
+    assert "passed them over because better ones were there" in text
+
+
+def test_a_group_read_only_as_a_market_wide_figure_is_not_called_unread(in_world, tmp_path):
+    session = open_workspace(tmp_path, book="long_short", events=False, announcements=False)
+    ensure_baseline(session)
+    run_id = trained(session, "wide.py", MARKET_WIDE)
+    # One group in the data: asking for all of them is asking for that one.
+    result = run_ablation(session, run_id, only=["all"])
+    (row,) = result.rows
+    assert row.part == "fundamentals" and row.verdict == VERDICT_UNUSED
+    text = result.report_path.read_text(encoding="utf-8")
+    assert "does not read it" not in text
+    assert "scrambling it changed no score" in text
+    assert "only as whole-market figures of a day" in text
+    assert result.counted_now == 0
+
+
+def test_how_large_a_fall_must_be_grows_with_the_number_of_tests():
+    assert ablation._clear_at(1) == pytest.approx(1.96, abs=0.005)
+    assert ablation._clear_at(2) == pytest.approx(2.24, abs=0.005)
+    assert ablation._clear_at(12) == pytest.approx(2.87, abs=0.005)
+
+
+def test_a_fall_smaller_than_the_luck_of_being_picked_is_said_to_be(made):
+    row = made.rows["fundamentals"]
+    small = ablation._finding(row, 10, luck=row.traded.drop + 0.5)
+    assert "smaller than the" in small and "does not show the input would help" in small
+    assert "smaller than the" not in ablation._finding(row, 10, luck=row.traded.drop / 2)
+    unclear = ablation._finding(made.rows["events"], 10, luck=1.0)
+    need = ablation._clear_at(10)
+    assert f"{need * made.rows['events'].traded.se:.2f} Sharpe in what you would trade" in unclear
+    assert f"{need * made.rows['events'].ranking.se:.2f} Sharpe in the ranking" in unclear
+
+
 # --- what is refused -----------------------------------------------------------------
 def test_what_cannot_be_taken_apart_is_refused_before_anything_runs(made, in_world, tmp_path):
     session = made.session
@@ -524,6 +722,8 @@ def test_what_cannot_be_taken_apart_is_refused_before_anything_runs(made, in_wor
         run_ablation(session, made.everything, only=["nonsense"])
     with pytest.raises(AblationError, match="at least 1"):
         run_ablation(session, made.everything, repeats=0)
+    with pytest.raises(AblationError, match="0 or more"):
+        run_ablation(session, made.everything, seed=-1)
     assert len(session.log.events()) == events_before
 
     # A workspace whose sessions had prices only has no group to take out.
@@ -647,6 +847,20 @@ def test_the_variants_are_counted_in_the_report_and_the_auditors_brief(made, in_
     assert (
         f"{here} more configuration(s)" in brief and f"that is {len(tries) + here} tries" in brief
     )
+
+
+def test_without_a_library_the_count_of_this_workspace_is_still_reported(made, in_world):
+    session = Session.create(made.session.config)
+    assert session.memory is None
+    here = ablation_tries(session.log.events())[session.data_tag()]
+    tries = [r for r in session.log.runs().values() if not r.baseline and r.valid]
+    for text in (
+        build_report(session),
+        build_case(session, session.log.runs()[made.everything]).text,
+    ):
+        line = next(part for part in text.splitlines() if part.startswith("- Input comparisons"))
+        assert f"{here} in this workspace on this data" in line
+        assert f"{len(tries) + here}" in line
 
 
 def test_a_later_workspace_on_other_inputs_counts_them_as_earlier_research(
@@ -841,6 +1055,15 @@ def test_every_column_beside_the_prices_belongs_to_exactly_one_part(tmp_path):
     assert by_key["industries"].columns == ("sector", "industry")
     assert "earnings_reaction" in by_key["events"].columns
     assert set(ablation.part_choices()) == {*by_key, ALL}
+
+    # A cache built with a column its group's description does not name: the
+    # data layer's own table is asked, and the column is still scrambled with its group.
+    known = session.backend.groups["fundamentals"]
+    session.backend.groups["fundamentals"] = dataclasses.replace(
+        known, columns={k: v for k, v in known.columns.items() if k != "revenue"}
+    )
+    assert parts_of(session) == parts
+    session.backend.groups["fundamentals"] = known
 
     some = Session.create(make_config(tmp_path / "some", tickers=None, events=True))
     assert [part.key for part in parts_of(some)] == ["events", "insiders", "industries"]

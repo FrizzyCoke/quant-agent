@@ -16,7 +16,7 @@ and without a language model:
 2. For each group of inputs it trains the run again from scratch, for every
    dev period, on a copy of the data in which that group says nothing: every
    company is handed the values another company had on the same day (see
-   ``reassign``). The columns keep their names, their gaps and the look of
+   ``donor_rows``). The columns keep their names, their gaps and the look of
    their numbers, so the strategy code runs unchanged, but they no longer
    tell one company from another. Once more with every group scrambled at
    once, which leaves the model its prices alone.
@@ -62,7 +62,14 @@ What it cannot tell
   costs the variant a little, so the fall is, if anything, overstated.
 * What a day's values say about the market as a whole survives the scramble
   (every company's values are still that day's). Scores are ranked within a
-  day, so this matters little for picking stocks.
+  day, so this matters little for picking stocks, but a model that reads a
+  group only through such whole-market figures shows as unchanged.
+* The run was chosen for its dev result, and the falls are measured on the
+  same dev periods. Part of what a chosen model gains from any input is
+  chance that happened to pay on dev, and scrambling the input takes that
+  away too. So falls lean towards "helps" (the report gives the scale: what
+  the best of that many tries gets from luck alone). More draws do not cure
+  this: every draw is compared with the one control.
 """
 
 from __future__ import annotations
@@ -79,6 +86,7 @@ import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -87,22 +95,27 @@ import pandas as pd
 from referee.evaluate import read_daily_returns
 from referee.significance import average_lead_test
 
+from .blend import EXACT_WEIGHTS
 from .blendmath import blend_scores
 from .book import LONG_SHORT_PLAIN, is_market, rules_text
 from .column_groups import SPECS
 from .config import COLUMN_GROUPS, AgentConfig
 from .interfaces import BackendError
+from .library import attach, earlier_search, file_workspace
+from .noise import luck_allowance
+from .paired import typical_lead_error
 from .research_log import (
     ABLATION_EVENT,
     ResearchLog,
     RunRecord,
     ablation_tries,
+    latest_baseline,
     on_data,
     ranked,
 )
-from .runner import DEV_PREDICTIONS, UNIVERSE_COLUMN, smooth_scores
+from .runner import DEV_PREDICTIONS, PRICE_COLUMNS, UNIVERSE_COLUMN, smooth_scores
 from .session import Session
-from .settings import SettingsError, find_settings, load_settings
+from .settings import SettingsError, env_file, find_settings, load_settings
 from .strategy_check import StrategyError, check_source
 from .training import _run_phase, dev_job, load_predictions, ticker_seed
 
@@ -124,11 +137,15 @@ ALL_LABEL = "all of the above at once"
 CLEAR_P_VALUE = 0.05
 # Control scores that differ from the logged run's by less than this are the same.
 SAME_SCORES = 1e-9
+# What a call to the referee can fail with, besides an interrupt.
+SCORING_ERRORS = (BackendError, ValueError, OSError, KeyError, RuntimeError)
 SAME_SHARPE = 1e-6
 
 # The groups of columns that are worth telling apart inside one switch: the
 # events switch brings three kinds of data. (key, label, which columns.)
 _SECTOR_COLUMNS = ("sector", "industry")
+# The columns of the price table itself. Never scrambled: the result is measured on them.
+_PRICE_TABLE = frozenset({*PRICE_COLUMNS, "volume", "dollar_volume", UNIVERSE_COLUMN})
 SPLIT: dict[str, tuple[tuple[str, str, Any], ...]] = {
     "events": (
         ("insiders", "insider trades", lambda name: name.startswith("insider_")),
@@ -162,17 +179,25 @@ class Part:
 def group_columns(session: Session) -> dict[str, list[str]]:
     """The columns each group of this session's panel brought, by the name of its switch.
 
-    Read from the data layer's own table of each group (a few rows of one
-    ticker), not from a list of names: a cache may have been built with more
-    columns, or fewer, than the group's description names.
+    From the groups' own descriptions when they account for every column
+    beside the prices. A cache can have been built with columns a description
+    does not name; then the data layer's table of each group is asked (a few
+    rows of one ticker, which on a large cache still reads the whole file).
     """
     panel = session.prices()
     held = [str(name) for name in panel.columns]
+    groups = session.backend.active_groups(session.config.column_groups())
+    described = {
+        group.spec.key: [name for name in held if name in group.columns] for group in groups
+    }
+    named = {name for columns in described.values() for name in columns}
+    if all(name in named or name in _PRICE_TABLE for name in held):
+        return described
     last_day, ticker = panel.index[-1]
     start = (pd.Timestamp(last_day) - pd.Timedelta(days=30)).date().isoformat()
     end = pd.Timestamp(session.splits.validation_end).date().isoformat()
     found: dict[str, list[str]] = {}
-    for group in session.backend.active_groups(session.config.column_groups()):
+    for group in groups:
         table = group.load_fn(tickers=[ticker], start=start, end=end)
         names = {str(name) for name in table.columns}
         found[group.spec.key] = [name for name in held if name in names]
@@ -288,6 +313,9 @@ class Target:
     weights: list[tuple[tuple[pd.Timestamp, pd.Timestamp], dict[str, float]]] | None = None
     normalise: str = "rank"
     smooth_halflife: float = 0.0
+    # Whether those weights are on record in full, or rounded (a blend made
+    # before they were kept in full; its control can differ in the last digits).
+    exact_weights: bool = True
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -386,10 +414,16 @@ def resolve(session: Session, run_id: str | None) -> Target:
         target.weights = [
             (
                 (pd.Timestamp(part["start"]), pd.Timestamp(part["end"])),
-                {str(name): float(weight) for name, weight in (part.get("weights") or {}).items()},
+                {
+                    str(name): float(weight)
+                    for name, weight in (
+                        part.get(EXACT_WEIGHTS) or part.get("weights") or {}
+                    ).items()
+                },
             )
             for part in periods
         ]
+        target.exact_weights = all(part.get(EXACT_WEIGHTS) for part in periods)
         target.normalise = str(owner.params.get("normalise") or "rank")
         target.smooth_halflife = float(owner.smooth_halflife or 0.0)
         # A member the blend gave no weight in any period makes none of its scores.
@@ -454,8 +488,9 @@ class Variant:
     book: dict[str, Any] | None = None  # the referee's result with the run's trade rules
     rank: dict[str, Any] | None = None  # the same scores as the plain long-short book
     error: str | None = None
-    unchanged: bool = False  # its scores are the control's: the model does not read these columns
-    same_as: str | None = None  # the variant whose result this one shares
+    # Its scores are the control's: what these columns say about single
+    # companies makes no difference to the model.
+    unchanged: bool = False
     seconds: float = 0.0
     trained: int = 0  # training processes run for it now (0 when all were on file)
 
@@ -498,8 +533,15 @@ class Study:
         stored = out_dir / DEV_PREDICTIONS
         if _read_json(out_dir / "done.json").get("key") == key and stored.is_file():
             return _read_scores(stored)
+        # A folder that cannot be cleared (a file still held open, on Windows)
+        # is written over: what counts is the key written at the end.
         shutil.rmtree(out_dir, ignore_errors=True)
-        out_dir.mkdir(parents=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for stale in (out_dir / "done.json", stored):
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
+        if stored.exists():
+            raise OSError(f"{stored} is left from an earlier run and cannot be removed")
         code = self.target.code[member.run_id]
         snapshot = out_dir / "strategy.py"
         snapshot.write_text(code, encoding="utf-8")
@@ -553,7 +595,10 @@ class Study:
                         changed.to_parquet(panel_file)
                     by_member = self._train_members(variant, panel_file)
                 finally:
-                    panel_file.unlink(missing_ok=True)
+                    # Never let a file that cannot be deleted right now hide
+                    # what happened: it is cleared when the next command starts.
+                    with contextlib.suppress(OSError):
+                        panel_file.unlink(missing_ok=True)
             variant.scores = self._combine(by_member)
         except (RuntimeError, ValueError, OSError, KeyError) as exc:
             variant.error = f"{type(exc).__name__}: {exc}"[:600]
@@ -575,6 +620,20 @@ class Study:
         return found
 
     # -- scoring ----------------------------------------------------------------
+    def _score_files(self, variant: Variant) -> tuple[str, list[Path]]:
+        folder = self.folder / variant.name
+        digest = hashlib.sha256()
+        digest.update(pd.util.hash_pandas_object(variant.scores, index=True).to_numpy().tobytes())
+        key = _key("scored", self.data_tag, digest.hexdigest(), self.rules, self.rank_rules)
+        files = [folder / "book.parquet"] + ([] if self.same_book else [folder / "rank.parquet"])
+        return key, files
+
+    def is_scored(self, variant: Variant) -> bool:
+        """Whether the referee's result for these very scores is on file."""
+        key, files = self._score_files(variant)
+        on_file = _read_json(self.folder / variant.name / "scored.json")
+        return on_file.get("key") == key and all(path.is_file() for path in files)
+
     def score(self, variant: Variant) -> bool:
         """Have the referee score a variant on dev. Returns whether that was a new look.
 
@@ -582,22 +641,21 @@ class Study:
         traded, and as the referee's plain long-short book, which says how
         well the scores rank all stocks. Where the run's rules are that
         book, once. A variant scored before is read back from its files.
+        The variant gets its results only when both are done and on file,
+        so one that was interrupted in between has none.
         """
         assert variant.scores is not None
         folder = self.folder / variant.name
-        digest = hashlib.sha256()
-        digest.update(pd.util.hash_pandas_object(variant.scores, index=True).to_numpy().tobytes())
-        key = _key("scored", self.data_tag, digest.hexdigest(), self.rules, self.rank_rules)
-        on_file = _read_json(folder / "scored.json")
-        files = [folder / "book.parquet"] + ([] if self.same_book else [folder / "rank.parquet"])
-        if on_file.get("key") == key and all(path.is_file() for path in files):
+        key, files = self._score_files(variant)
+        if self.is_scored(variant):
+            on_file = _read_json(folder / "scored.json")
             variant.book, variant.rank = on_file.get("book"), on_file.get("rank")
             return False
         session = self.session
-        for path in files:
+        for path in [folder / "scored.json", *files]:
             path.unlink(missing_ok=True)
         # Dev, and nothing else: this module never names another split.
-        variant.book = session.backend.evaluate(
+        book = session.backend.evaluate(
             variant.scores,
             "dev",
             returns_path=files[0],
@@ -605,24 +663,26 @@ class Study:
             rules=session.rules_for(self.target.record.trade_rules),
         )
         if self.same_book:
-            variant.rank = variant.book
+            rank = book
         else:
-            variant.rank = session.backend.evaluate(
+            rank = session.backend.evaluate(
                 variant.scores,
                 "dev",
                 returns_path=files[1],
                 start=session.dev_start(),
                 rules=session.rules_for(self.rank_rules),
             )
-        (folder / "scored.json").write_text(
-            json.dumps({"key": key, "book": variant.book, "rank": variant.rank}, default=str),
-            encoding="utf-8",
+        scratch = folder / "scored.json.tmp"
+        scratch.write_text(
+            json.dumps({"key": key, "book": book, "rank": rank}, default=str), encoding="utf-8"
         )
+        scratch.replace(folder / "scored.json")
+        variant.book, variant.rank = book, rank
         return True
 
     def returns(self, variant: Variant, which: str) -> pd.Series:
         """Daily dev returns of a scored variant: ``book`` after costs, ``rank`` before."""
-        folder = self.folder / (variant.same_as or variant.name)
+        folder = self.folder / variant.name
         if which == "book":
             return read_daily_returns(folder / "book.parquet")["net"]
         name = "book.parquet" if self.same_book else "rank.parquet"
@@ -730,7 +790,6 @@ class Row:
                     "draw": v.draw,
                     "error": v.error,
                     "unchanged": v.unchanged,
-                    "same_as": v.same_as,
                     "seconds": round(v.seconds, 1),
                 }
                 for v in self.variants
@@ -826,6 +885,11 @@ class Result:
     dev: str
     periods: list[tuple[str, str]]
     metric: str
+    # How many configurations scored on dev the run was chosen among (here
+    # and in earlier research when a library is attached), and the Sharpe the
+    # best of that many gets from luck alone.
+    tries: int = 0
+    luck: float | None = None
     report_path: Path | None = None
     interrupted: bool = False
 
@@ -849,6 +913,8 @@ class Result:
             "reproduced": self.reproduced,
             "control_gap": self.control_gap,
             "control": {"book": self.control.book, "rank": self.control.rank},
+            "tries": self.tries,
+            "luck": self.luck,
             "counted_now": self.counted_now,
             "counted": self.counted,
             "trained": self.trained,
@@ -856,6 +922,24 @@ class Result:
             "interrupted": self.interrupted,
             "rows": [row.as_dict() for row in self.rows],
         }
+
+
+def chosen_among(session: Session) -> tuple[int, float | None]:
+    """How many configurations scored on dev a run of this workspace was chosen among.
+
+    With the Sharpe ratio the best of that many gets from luck alone: the
+    scale of how much of a chosen run's dev result is chance, and so of how
+    far a fall measured on the same dev periods can be chance too. Earlier
+    research is counted in when a library is attached.
+    """
+    search = earlier_search(session)
+    if search is not None:
+        return search.total, search.allowance
+    runs = on_data(session.log.runs(), session.data_tag())
+    tries = [r for r in ranked(runs, session.config.rank_by) if not r.baseline]
+    days = [d for d in (r.metric("n_days") for r in tries) if d]
+    error = typical_lead_error(session, tries, latest_baseline(runs))
+    return len(tries), luck_allowance(len(tries), int(max(days, default=0)), error)
 
 
 def _same_scores(left: pd.Series, right: pd.Series) -> bool:
@@ -896,6 +980,8 @@ def run_ablation(
     say = say or (lambda text: None)
     if repeats < 1:
         raise AblationError("--repeats must be at least 1")
+    if seed < 0:
+        raise AblationError("--seed must be 0 or more")
     cfg = session.config
     started = time.monotonic()
     target = resolve(session, run_id)
@@ -915,6 +1001,8 @@ def run_ablation(
         )
     chosen = [part for part in available if part.key in wanted]
     with_all = ALL in wanted and len(available) > 1
+    if ALL in wanted and len(available) == 1 and not chosen:
+        chosen = list(available)  # one group: all of them is that one
 
     study = Study(session, target, seed, say)
     plan: list[tuple[str, str, list[Part]]] = [(part.key, part.label, [part]) for part in chosen]
@@ -932,12 +1020,28 @@ def run_ablation(
 
     panel = session.prices()
     rows: list[Row] = []
-    counted_now = 0
+    counted_before = ablation_tries(session.log.events()).get(study.data_tag, 0)
     interrupted = False
     control = Variant(CONTROL, CONTROL, 0, [])
     reproduced: bool | None = None
     control_gap: float | None = None
-    by_part: dict[tuple[str, int], Variant] = {}
+    now: float | None = None
+    # A scrambled copy of the data that a killed command left behind.
+    for left in (study.folder / "data").glob("*.parquet"):
+        with contextlib.suppress(OSError):
+            left.unlink()
+
+    def count(part: str, draw: str) -> None:
+        """Put one look at dev on record. Before the look, so that none can go uncounted."""
+        session.log.append(
+            ABLATION_EVENT,
+            run_id=target.record.run_id,
+            fingerprint=target.record.fingerprint,
+            data_tag=study.data_tag,
+            part=part,
+            draw=draw,
+        )
+
     try:
         say("[ablation] control: the run as it was")
         study.make(control, panel)
@@ -946,16 +1050,24 @@ def run_ablation(
                 f"the run could not be trained again as it was, so there is nothing to compare "
                 f"with. {control.error}"
             )
-        study.score(control)
-        if (control.book or {}).get("valid") is False:
-            raise AblationError(
-                f"the referee flagged the run trained again: {(control.book or {}).get('flags')}"
-            )
         try:
             owner = target.record.based_on or target.record.run_id
             reproduced = _same_scores(control.scores, load_predictions(session, owner, "dev"))
         except (OSError, ValueError, KeyError):
             reproduced = None
+        if reproduced is not True and not study.is_scored(control):
+            # Other scores than the run's own are a configuration of their own.
+            count(CONTROL, "control")
+        try:
+            study.score(control)
+        except SCORING_ERRORS as exc:
+            raise AblationError(
+                f"the referee could not score the run trained again. {type(exc).__name__}: {exc}"
+            ) from exc
+        if (control.book or {}).get("valid") is False:
+            raise AblationError(
+                f"the referee flagged the run trained again: {(control.book or {}).get('flags')}"
+            )
         logged = target.record.metric("sharpe")
         now = _number((control.book or {}).get("sharpe"))
         if logged is not None and now is not None:
@@ -972,50 +1084,24 @@ def run_ablation(
             for draw in range(repeats):
                 variant = Variant(f"{key}_{seed}_{draw}", key, draw, parts)
                 row.variants.append(variant)
-                by_part[(key, draw)] = variant
                 say(f"[ablation] without {label}" + (f", draw {draw + 1}" if repeats > 1 else ""))
-                if key == ALL:
-                    # With at most one part that moves the scores, scrambling
-                    # all of them is scrambling that one: the same variant.
-                    moving = [
-                        p.key
-                        for p in available
-                        if (v := by_part.get((p.key, draw))) is not None and not v.unchanged
-                    ]
-                    known = all((p.key, draw) in by_part for p in available)
-                    if known and len(moving) <= 1:
-                        twin = by_part[(moving[0], draw)] if moving else None
-                        if twin is None:
-                            variant.unchanged = True
-                        else:
-                            variant.same_as = twin.name
-                            variant.scores, variant.book, variant.rank = (
-                                twin.scores,
-                                twin.book,
-                                twin.rank,
-                            )
-                            variant.error = twin.error
-                        say("[ablation]   the same as the one part that changes the scores")
-                        continue
                 study.make(variant, panel)
                 if variant.error is not None:
                     say(f"[ablation]   failed: {variant.error}")
                     continue
                 if _same_scores(variant.scores, control.scores):
                     variant.unchanged = True
-                    say("[ablation]   the scores did not change: these columns are not used")
+                    say("[ablation]   the scores did not change")
                     continue
-                new_look = study.score(variant)
-                if new_look:
-                    session.log.append(
-                        ABLATION_EVENT,
-                        run_id=target.record.run_id,
-                        fingerprint=target.record.fingerprint,
-                        data_tag=study.data_tag,
-                        part=key,
-                        draw=f"{seed}:{draw}",
-                    )
-                    counted_now += 1
+                if not study.is_scored(variant):
+                    count(key, f"{seed}:{draw}")
+                try:
+                    study.score(variant)
+                except SCORING_ERRORS as exc:
+                    variant.error = f"the referee could not score it. {type(exc).__name__}: {exc}"
+                    variant.error = variant.error[:600]
+                    say(f"[ablation]   failed: {variant.error}")
+                    continue
                 say(
                     f"[ablation]   dev sharpe {_fmt(_number((variant.book or {}).get('sharpe')))}"
                     f" (control {_fmt(now)})"
@@ -1025,6 +1111,7 @@ def run_ablation(
         say("\n[ablation] interrupted: what was finished is kept and is not trained again")
         if control.book is None:
             raise
+    counted = ablation_tries(session.log.events()).get(study.data_tag, 0)
 
     for row in rows:
         for variant in row.variants:
@@ -1042,6 +1129,7 @@ def run_ablation(
     judge(rows)
 
     periods = [(p.start, p.end) for p in session.dev_periods()]
+    tries, luck = chosen_among(session)
     result = Result(
         workdir=cfg.workdir,
         target=target,
@@ -1051,8 +1139,8 @@ def run_ablation(
         control_gap=control_gap,
         seed=seed,
         repeats=repeats,
-        counted_now=counted_now,
-        counted=ablation_tries(session.log.events()).get(study.data_tag, 0),
+        counted_now=counted - counted_before,
+        counted=counted,
         trained=control.trained + sum(v.trained for row in rows for v in row.variants),
         seconds=time.monotonic() - started,
         rules=rules_text(cfg.book, target.record.trade_rules),
@@ -1060,6 +1148,8 @@ def run_ablation(
         dev=f"{session.dev_start()} to {session.splits.dev_end}",
         periods=periods,
         metric=cfg.rank_by,
+        tries=tries,
+        luck=luck,
         interrupted=interrupted,
     )
     study.folder.mkdir(parents=True, exist_ok=True)
@@ -1102,7 +1192,7 @@ VERDICT_WORDS = {
     VERDICT_HURTS: "**hurts**: the result is better without it, by more than noise",
     VERDICT_MIXED: "**mixed**: one measure falls and the other rises, both by more than noise",
     VERDICT_UNCLEAR: "**no clear effect**: the change is within noise",
-    VERDICT_UNUSED: "**not used**: the model does not read it",
+    VERDICT_UNUSED: "**not used**: scrambling it changed no score",
     VERDICT_FAILED: "**could not be measured**",
 }
 
@@ -1112,11 +1202,19 @@ def _columns_text(columns: tuple[str, ...], limit: int = 6) -> str:
     return shown + (f" and {len(columns) - limit} more" if len(columns) > limit else "")
 
 
-def _finding(row: Row) -> str:
+def _clear_at(n_tests: int) -> float:
+    """How many times its noise a fall has to be for the smallest of ``n_tests`` p-values."""
+    return NormalDist().inv_cdf(1 - CLEAR_P_VALUE / 2 / max(1, n_tests))
+
+
+def _finding(row: Row, n_tests: int = 1, luck: float | None = None) -> str:
     """One sentence on a row, for the list above the tables."""
     text = f"- **{row.label}** ({len(row.columns)} columns): {VERDICT_WORDS[row.verdict]}."
     if row.verdict == VERDICT_UNUSED:
-        return f"{text} Its scores did not change by a single digit when it was scrambled."
+        return (
+            f"{text} What these columns say about single companies makes no difference to "
+            "this model as it stands (see *Not used* below for what that does not rule out)."
+        )
     if row.verdict == VERDICT_FAILED:
         return f"{text} {row.detail}".rstrip()
     traded, ranking = row.traded, row.ranking
@@ -1131,11 +1229,24 @@ def _finding(row: Row) -> str:
         sentence = ", and ".join(bits)
         text += f" Without it, {sentence}."
     if row.verdict == VERDICT_UNCLEAR:
-        seen = [m.se for m in (traded, ranking) if m.se is not None]
+        need = _clear_at(n_tests)
+        seen = [
+            f"{need * m.se:.2f} Sharpe in {what}"
+            for m, what in ((traded, "what you would trade"), (ranking, "the ranking"))
+            if m.se is not None
+        ]
         if seen:
             text += (
-                f" A fall smaller than about {2 * min(seen):.2f} Sharpe could not have been "
-                "told from zero here, so this is not proof that it adds nothing."
+                f" With {n_tests} tests in this report a fall has to be about {need:.1f} times "
+                f"its noise to stand out: {' and '.join(seen)}. A smaller one could not have "
+                "been told from zero here, so this is not proof that it adds nothing."
+            )
+    if row.verdict == VERDICT_HELPS and luck is not None:
+        if traded.drop is None or traded.drop < luck:
+            text += (
+                f" In what you would trade the fall is smaller than the {luck:.2f} Sharpe that "
+                "having been picked on dev is worth by chance alone (see the first lines), so "
+                "by itself this does not show the input would help outside dev."
             )
     if row.detail:
         text += f" ({row.detail})"
@@ -1157,6 +1268,21 @@ def render(result: Result) -> str:
         "- Everything here is measured on **dev** (what you would call the validation folds). "
         "Validation and the sealed test period were not touched.",
     ]
+    if result.tries > 1:
+        scale = (
+            f" As a scale: the best of {result.tries} configurations with no real edge lands "
+            f"about {result.luck:.2f} Sharpe above the typical one."
+            if result.luck is not None
+            else ""
+        )
+        lines.append(
+            f"- The run was chosen with its dev result in view, out of {result.tries} "
+            "configurations scored on these same dev periods. In your terms: the model was "
+            "selected on these folds, and here its inputs are judged on the same folds. Part of "
+            "what a selected model gains from any input is chance that happened to pay on dev, "
+            "and scrambling the input takes that away too. So the falls below lean towards "
+            f'"helps", and a small one may not hold outside dev.{scale}'
+        )
     if result.interrupted:
         lines.append(
             "- **This report is unfinished**: the command was interrupted. Run it again and "
@@ -1175,6 +1301,15 @@ def render(result: Result) -> str:
         lines.append(
             "The control gave back the scores in the log exactly, so the retraining is "
             "repeatable and the differences below come from the scrambled inputs alone."
+        )
+    elif result.reproduced is False and target.is_blend and not target.exact_weights:
+        lines.append(
+            "The control did **not** give back the logged scores exactly (its dev Sharpe is "
+            f"{_fmt(_number((control.book or {}).get('sharpe')))}, "
+            f"{_signed(result.control_gap)} against the log). The weights of this blend are on "
+            "record to four decimals only (it was made by an earlier version of this program), "
+            "which is the likely cause. Every fall below is measured against the control, "
+            "which was combined with the same weights as the variants."
         )
     elif result.reproduced is False:
         lines.append(
@@ -1195,7 +1330,10 @@ def render(result: Result) -> str:
         lines.append(note)
 
     lines += ["", "## Findings", ""]
-    lines += [_finding(row) for row in result.rows]
+    n_tests = sum(
+        1 for row in result.rows for m in (row.traded, row.ranking) if m.p_two_sided is not None
+    )
+    lines += [_finding(row, n_tests, result.luck) for row in result.rows]
 
     lines += ["", "## What you would trade", ""]
     lines.append(
@@ -1277,7 +1415,8 @@ def render(result: Result) -> str:
             f"Each group was scrambled {result.repeats} times, each time with other companies' "
             "values, and the model trained again each time. The falls above are averages; "
             "these are the falls of the single draws, which shows how much the draw itself "
-            "moves the answer."
+            "moves the answer. Every draw is compared with the same one control, so draws "
+            "that agree are not independent confirmations of each other."
         )
         lines.append("")
         for row in result.rows:
@@ -1295,16 +1434,25 @@ def render(result: Result) -> str:
         "input was helping. Negative: the model does better without it.",
         "- **Noise**: the standard error of the fall, from the two series of daily returns "
         "compared day by day. The two models trade nearly the same book on the same days, so "
-        "this is far smaller than the uncertainty of either Sharpe ratio on its own. A fall "
-        "within about twice its noise cannot be told from zero.",
+        "this is far smaller than the uncertainty of either Sharpe ratio on its own. It is "
+        "the noise of the days in dev. It does not contain the chance in which run was "
+        "picked (the first lines).",
         "- **p**: how often a gap this large, in either direction, would turn up if the group "
         "made no difference. **p, all tests** is the same after allowing for every test in "
-        f"both tables (Holm's correction); a finding is called clear at {CLEAR_P_VALUE:g} or "
-        "below there.",
+        f"both tables of this report ({n_tests} here; Holm's correction). A finding is called "
+        f"clear at {CLEAR_P_VALUE:g} or below there, which with {n_tests} tests takes a fall "
+        f"of about {_clear_at(n_tests):.1f} times its noise. A report asked for with fewer "
+        "groups (`--only`) corrects for fewer tests, so read a finding from a narrower "
+        "report with that in mind.",
         "- **Fall in each period**: the same fall, fold by fold, oldest first. An input that "
         "helps in one period and hurts in the next is not one to count on.",
-        "- **Not used**: the scores did not change by a single digit, so the strategy code "
-        "does not read those columns.",
+        "- **Not used**: scrambling the group changed no score (to nine decimals), so it was "
+        "not scored. What the group says about single companies makes no difference to this "
+        "model. Usually the code does not read those columns. It is also what you see when "
+        "the code reads them only as whole-market figures of a day (an average over all "
+        "companies, which the scramble keeps), or when a model that picks its inputs passed "
+        "them over because better ones were there. The last line of the tables, with every "
+        "group scrambled at once, is trained in full for that reason.",
     ]
 
     lines += ["", "## What this cannot tell", ""]
@@ -1314,6 +1462,9 @@ def render(result: Result) -> str:
         "- Groups can stand in for each other. If two carry the same information, each can "
         "be taken out alone without loss. The line with all of them at once shows what the "
         "extra data is worth together.",
+        "- More draws (`--repeats`) or another `--seed` sharpen the estimate of one fall. They "
+        "do not make it surer that the fall would hold outside dev: every draw is measured "
+        "against the one control, on the same dev periods.",
         "- It is about this one model. A model built for a group might use it better.",
         "- The scrambled columns are still there as noise the model has to learn to ignore, "
         "so a fall is, if anything, a little overstated.",
@@ -1329,15 +1480,17 @@ def render(result: Result) -> str:
 
     lines += ["", "## Counted", ""]
     made = sum(
-        1
-        for row in result.rows
-        for v in row.variants
-        if v.error is None and not v.unchanged and v.same_as is None
+        1 for row in result.rows for v in row.variants if v.error is None and not v.unchanged
+    )
+    again = (
+        " The control did not give back the run's own scores, so it is counted as one more."
+        if result.reproduced is not True
+        else ""
     )
     lines.append(
-        f"{made} variant(s) were scored on dev for this table"
-        + (f", {result.counted_now} of them for the first time" if made else "")
-        + f". This workspace has {result.counted} on record for this data. None of them can "
+        f"{made} variant(s) were scored on dev for this table; {result.counted_now} look(s) "
+        f"at dev were put on record by this command.{again} This workspace has "
+        f"{result.counted} on record for this data. None of them can "
         "be picked, blended or shortlisted, and the researcher is never shown them. They are "
         "still looks at dev: if you choose the inputs of the next search from this table, "
         "they count as tries, and the research report and the library add them in."
@@ -1346,7 +1499,8 @@ def render(result: Result) -> str:
         "",
         f"Seed {result.seed}, {result.repeats} draw(s) per group, {result.trained} training "
         f"run(s) now, {result.seconds / 60:.1f} minutes. The same seed gives the same "
-        "scramble; what is on file is not trained again.",
+        "scramble; what is on file is not trained again. Each command for this run writes "
+        "this file anew: the full command brings the full report back without training.",
         "",
     ]
     return "\n".join(lines)
@@ -1417,9 +1571,12 @@ def config_for(
     book = recorded_book(log, run_id)
     if book is not None:
         values["book"] = book
-    return AgentConfig(
+    config = AgentConfig(
         goal="(ablation)", workdir=workdir, demo=data.get("demo") is True, quiet=quiet, **values
     )
+    # As for a session: strategy code is kept from reading the file with the key.
+    config.protected_dirs.extend(path for path in (env_file(),) if path is not None)
+    return config
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1501,6 +1658,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         session = Session.create(config)
         session.prices()
+        # The library says how many configurations were tried before this
+        # workspace's. Without it the count is this workspace's own.
+        with contextlib.suppress(Exception):
+            attach(session)
         result = run_ablation(
             session, args.run, only=only, repeats=args.repeats, seed=args.seed, say=say
         )
@@ -1520,10 +1681,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\ninterrupted before the control was done; nothing to report", file=sys.stderr)
         return 2
     # Put the count where later workspaces will find it.
+    filed = ""
     try:
-        from .library import file_workspace
-
         file_workspace(session.config, session)
+        filed = f"counted in the library at {session.config.memory_dir}"
     except Exception as exc:
         print(
             f"note: this workspace could not be filed in the library ({exc}), so later "
@@ -1534,6 +1695,8 @@ def main(argv: list[str] | None = None) -> int:
     for row in result.rows:
         print(f"{row.label}: {row.verdict}" + (f" ({row.detail})" if row.detail else ""))
     print(f"report: {result.report_path}")
+    if filed:
+        say(f"{result.counted_now} new look(s) at dev, {filed}")
     return 1 if result.failed or result.interrupted else 0
 
 
