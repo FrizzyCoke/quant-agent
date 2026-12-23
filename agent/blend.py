@@ -490,7 +490,7 @@ def composition_lines(record: RunRecord, with_validation: bool = True) -> list[s
         if is_plain:
             chosen = "the plain mean"
         elif fixed:
-            chosen = "as you stated"
+            chosen = "as stated in the recipe"
         lines.append(
             f"- {part.get('start')} to {part.get('end')}: "
             f"{weights_text(part.get('weights') or {})} ({chosen})"
@@ -500,7 +500,7 @@ def composition_lines(record: RunRecord, with_validation: bool = True) -> list[s
         if is_plain:
             chosen = "the plain mean"
         elif fixed:
-            chosen = "as you stated"
+            chosen = "as stated in the recipe"
         lines.append(f"- validation: {weights_text(info['validation_weights'])} ({chosen})")
     return lines
 

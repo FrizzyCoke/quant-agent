@@ -27,7 +27,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .config import EXAMPLES_FOLDER, RECALL_FOLDER, REFERENCES_FOLDER
+from .config import BLEND_MODEL, EXAMPLES_FOLDER, RECALL_FOLDER, REFERENCES_FOLDER
 from .library import (
     MAX_ERROR_CHARS,
     Memory,
@@ -85,6 +85,12 @@ def _where(same_data: bool) -> str:
     return "the same data as this session's" if same_data else "other data than this session's"
 
 
+def _code_cell(past: Past) -> str:
+    if past.run.get("code"):
+        return code_file(past)
+    return "none: a blend of other runs" if past.run.get("model") == BLEND_MODEL else "not kept"
+
+
 def render_tried(memory: Memory) -> str:
     """Every earlier configuration and its dev result, as text for the researcher."""
     metric = memory.metric
@@ -134,7 +140,7 @@ def render_tried(memory: Memory) -> str:
                 f"{fmt(past.metric('turnover'), 1)} | {flat(settings_line(past.run), 200)} | "
                 f"{flat(past.run.get('hypothesis'), 300)} | "
                 f"{verdicts.get((past.workspace, past.run_id), 'not said')} | "
-                f"{code_file(past) if past.run.get('code') else 'not kept'} |"
+                f"{_code_cell(past)} |"
             )
         if len(tries) > MAX_TRIED_ROWS:
             lines.append(f"(and {len(tries) - MAX_TRIED_ROWS} lower-ranked configurations)")

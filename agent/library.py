@@ -67,7 +67,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import config as config_module
-from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
+from .config import BLEND_MODEL, DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
 from .interfaces import BackendError
 from .noise import luck_allowance
 from .paired import lead_test
@@ -406,6 +406,8 @@ def _run_entry(
         "dev_test": _dev_test(config, record, baseline),
         "code": code,
         # Without the code a run cannot be recognised elsewhere: it counts as itself.
+        # That holds for a blend too, which has none and names its members by
+        # run ids that mean something in its own workspace only.
         "idea": idea_key(record, code) if code is not None else None,
     }
 
@@ -893,7 +895,10 @@ def dataset_line(dataset: dict[str, Any]) -> str:
 
 def settings_line(run: dict[str, Any]) -> str:
     text = str(run.get("model", ""))
-    if run.get("model") != "signal":
+    if run.get("model") == BLEND_MODEL:
+        # A blend has no label of its own; its members are runs of the same workspace.
+        text += f" of {run.get('strategy_file')}"
+    elif run.get("model") != "signal":
         text += f", {run.get('target')}, horizon {run.get('horizon')}"
     if finite(run.get("smooth_halflife")):
         text += f", smooth {float(run['smooth_halflife']):g}"
