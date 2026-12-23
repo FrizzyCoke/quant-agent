@@ -14,6 +14,7 @@ import dataclasses
 import json
 import os
 from pathlib import Path
+from statistics import NormalDist
 from types import SimpleNamespace
 
 import numpy as np
@@ -580,6 +581,9 @@ def test_a_variant_the_referee_cannot_score_does_not_stop_the_others(made, in_wo
     assert "the referee could not score it" in rows["events"].detail
     assert rows["insiders"].verdict == VERDICT_UNCLEAR
     assert result.report_path.is_file() and [r.part for r in result.failed] == ["events"]
+    # Both are on record: a look is counted before the referee is asked.
+    assert result.counted_now == 2
+    assert "or was counted and then could not be scored" in result.report_path.read_text("utf-8")
     again = run_ablation(session, made.everything, only=["events", "insiders"], seed=6)
     assert again.trained == 0 and not again.failed and again.counted_now == 0
 
@@ -631,13 +635,45 @@ def test_a_blend_with_fitted_weights_is_made_again_to_the_digit(made, in_world, 
     result = run_ablation(session, blend.record.run_id, only=["industries"])
     assert result.reproduced is True and result.control_gap == pytest.approx(0.0, abs=1e-12)
 
-    # A blend from before the weights were kept in full, whose control came out
-    # a little off: the report says why, and does not blame the machine.
-    older = dataclasses.replace(result.target, exact_weights=False)
-    shown = ablation.render(dataclasses.replace(result, target=older, reproduced=False))
+    # A blend from before the weights were kept in full: its control is made
+    # with the four decimals on record, comes out a little off, and is
+    # counted. The report says why, and does not blame the machine.
+    monkeypatch.setattr(ablation, "EXACT_WEIGHTS", "not on record")
+    older = ablation.resolve(session, blend.record.run_id)
+    assert not older.exact_weights and older.weights[-1][1] == last["weights"]
+    off = run_ablation(session, blend.record.run_id, only=["industries"])
+    assert off.reproduced is False and off.counted_now == 1
+    shown = off.report_path.read_text(encoding="utf-8")
     assert "on record to four decimals only" in shown and "not exactly repeatable" not in shown
     plain = ablation.render(dataclasses.replace(made.result, reproduced=False))
     assert "not exactly repeatable on this machine" in plain
+    unknown = ablation.render(dataclasses.replace(made.result, reproduced=None))
+    assert "could not be checked against the run's own scores" in unknown
+    assert "did not give back the run's own scores" not in unknown
+
+
+def test_a_scrambled_copy_that_cannot_be_deleted_does_not_spoil_the_variant(
+    made, in_world, monkeypatch
+):
+    """On Windows a file can still be held when it is to be deleted."""
+    session = made.session
+    real = Path.unlink
+
+    def held(self, *args, **kwargs):
+        if self.parent.name == "data" and self.suffix == ".parquet":
+            raise PermissionError(f"{self} is used by another process")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    result = run_ablation(session, made.everything, only=["announcements"], seed=8)
+    assert not result.interrupted and not result.failed
+    assert result.rows[0].verdict == VERDICT_UNCLEAR and result.trained == 1
+    left = list((made.folder / "data").glob("*.parquet"))
+    assert len(left) == 1
+    # The next command clears it away.
+    monkeypatch.setattr(Path, "unlink", real)
+    run_ablation(session, made.everything, only=["announcements"], seed=8)
+    assert not left[0].exists()
 
 
 # --- groups that stand in for each other, and groups read as a whole ---------------------
@@ -696,13 +732,31 @@ def test_how_large_a_fall_must_be_grows_with_the_number_of_tests():
     assert ablation._clear_at(1) == pytest.approx(1.96, abs=0.005)
     assert ablation._clear_at(2) == pytest.approx(2.24, abs=0.005)
     assert ablation._clear_at(12) == pytest.approx(2.87, abs=0.005)
+    # The bar the report states is the one the verdicts are held to.
+    adjusted = holm([2 * (1 - NormalDist().cdf(z)) for z in (5, 5, 5, 5, 2.70, 1, 1, 1, 1, 1)])
+    assert adjusted[4] <= ablation.CLEAR_P_VALUE  # 2.70 is past the bar for six open tests
+    assert ablation._clear_at(6) < 2.70 < ablation._clear_at(10)
 
 
 def test_a_fall_smaller_than_the_luck_of_being_picked_is_said_to_be(made):
     row = made.rows["fundamentals"]
+    marked = "having been picked on dev is worth by chance alone"
     small = ablation._finding(row, 10, luck=row.traded.drop + 0.5)
-    assert "smaller than the" in small and "does not show the input would help" in small
-    assert "smaller than the" not in ablation._finding(row, 10, luck=row.traded.drop / 2)
+    assert marked in small and "does not show the input would help" in small
+    assert marked not in ablation._finding(row, 10, luck=row.traded.drop / 2)
+    # No scale to hold it against (a single try, or no error figure): no such sentence.
+    assert marked not in ablation._finding(row, 10, luck=None)
+    assert marked not in ablation._finding(row, 10, luck=0.0)
+    alone = ablation.render(dataclasses.replace(made.result, tries=1, earlier=0, luck=0.0))
+    assert marked not in alone and "The run was chosen with its dev result in view" not in alone
+    with_scale = dataclasses.replace(made.result, luck=row.traded.drop + 0.5)
+    assert marked in ablation.render(with_scale)
+    # Holm takes the tests from the clearest down: with 4 of 10 already clear,
+    # the next is held to 0.05 over 6, not over 10.
+    held_to = ablation._finding(made.rows["events"], 10, n_clear=4, luck=1.0)
+    assert "the 10 tests in this report, 4 of them clear" in held_to
+    assert f"about {ablation._clear_at(6):.1f} times its noise" in held_to
+    assert "Allowing for the 10 tests in this report, 4 of them clear" in made.report_text
     unclear = ablation._finding(made.rows["events"], 10, luck=1.0)
     need = ablation._clear_at(10)
     assert f"{need * made.rows['events'].traded.se:.2f} Sharpe in what you would trade" in unclear
@@ -782,6 +836,12 @@ def test_the_command_reads_the_data_settings_of_the_runs_own_session(made, in_wo
     )
     assert config.fundamentals and config.events and config.announcements
     assert Session.create(config).data_tag() == made.session.data_tag()
+    # As in a session, strategy code is kept from the file with the API key.
+    assert config.protected_dirs == []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ablation, "env_file", lambda: Path("/somewhere/.env"))
+        guarded = ablation.config_for(cfg.workdir, made.everything, memory_dir=cfg.memory_dir)
+        assert guarded.protected_dirs == [Path("/somewhere/.env")]
 
     code = ablation.main(
         [
@@ -861,6 +921,7 @@ def test_without_a_library_the_count_of_this_workspace_is_still_reported(made, i
         line = next(part for part in text.splitlines() if part.startswith("- Input comparisons"))
         assert f"{here} in this workspace on this data" in line
         assert f"{len(tries) + here}" in line
+        assert "in earlier research" not in line  # nothing was looked up: not "0"
 
 
 def test_a_later_workspace_on_other_inputs_counts_them_as_earlier_research(
@@ -878,6 +939,20 @@ def test_a_later_workspace_on_other_inputs_counts_them_as_earlier_research(
     assert sum(count for _, count in memory.ablations) == here
     search = earlier_search(later)
     assert (search.ablation_here, search.ablation_earlier) == (0, here)
+    # The search a run here was chosen in is this workspace's one try: the
+    # researcher was never shown the earlier research, as the report says.
+    assert search.earlier >= 3 and not search.builds_on_it
+    tries, earlier, luck = ablation.chosen_among(later)
+    assert (tries, earlier) == (1, 0) and not luck
+    # A search that was shown the library built on it, and is counted with it.
+    shown = Session.create(dataclasses.replace(later.config, recall=True))
+    attach(shown)
+    tries, earlier, luck = ablation.chosen_among(shown)
+    assert (tries, earlier) == (1, search.earlier) and luck > 0
+    text = ablation.render(dataclasses.replace(made.result, tries=1, earlier=earlier, luck=luck))
+    assert "out of 1 configurations scored on these same dev periods, in a search" in text
+    assert f"built on {earlier} more from earlier research" in text
+    assert f"the best of {1 + earlier} configurations" in text
     report = build_report(later)
     line = next(text for text in report.splitlines() if text.startswith("- Input comparisons"))
     assert f"{here} in earlier research on file in the library" in line
@@ -1038,7 +1113,18 @@ def test_every_column_beside_the_prices_belongs_to_exactly_one_part(tmp_path):
     session = Session.create(
         make_config(tmp_path, tickers=None, fundamentals=True, events=True, announcements=True)
     )
+    loaded: list[str] = []
+    for key, group in list(session.backend.groups.items()):
+
+        def spy(*args, _load=group.load_fn, _key=key, **kwargs):
+            loaded.append(_key)
+            return _load(*args, **kwargs)
+
+        session.backend.groups[key] = dataclasses.replace(group, load_fn=spy)
+    session.prices()
+    loaded.clear()
     parts = parts_of(session)
+    assert loaded == []  # the descriptions say it all: no table is read for this
     assert [part.key for part in parts] == [
         "fundamentals",
         "events",
@@ -1063,12 +1149,45 @@ def test_every_column_beside_the_prices_belongs_to_exactly_one_part(tmp_path):
         known, columns={k: v for k, v in known.columns.items() if k != "revenue"}
     )
     assert parts_of(session) == parts
+    assert loaded == ["fundamentals", "events", "announcements"]
     session.backend.groups["fundamentals"] = known
 
     some = Session.create(make_config(tmp_path / "some", tickers=None, events=True))
     assert [part.key for part in parts_of(some)] == ["events", "insiders", "industries"]
     none = Session.create(make_config(tmp_path / "none", tickers=None))
     assert parts_of(none) == []
+
+
+def test_the_columns_of_the_price_table_are_never_taken_for_a_group():
+    """A real cache has a changing list and dollar volume among its price columns."""
+    index = pd.MultiIndex.from_product(
+        [pd.bdate_range("2020-01-01", periods=2), list("AB")], names=["date", "ticker"]
+    )
+    names = ["open", "high", "low", "close", "volume", "dollar_volume", "in_universe"]
+    panel = pd.DataFrame(1.0, index=index, columns=[*names, "revenue", "filings_90d"])
+
+    def never(**kwargs):
+        raise AssertionError("no table should be read")
+
+    groups = [
+        SimpleNamespace(
+            spec=SimpleNamespace(key="fundamentals"),
+            columns={"revenue": "", "netinc": ""},
+            load_fn=never,
+        ),
+        SimpleNamespace(
+            spec=SimpleNamespace(key="events"), columns={"filings_90d": ""}, load_fn=never
+        ),
+    ]
+    session = SimpleNamespace(
+        prices=lambda: panel,
+        backend=SimpleNamespace(active_groups=lambda keys: groups),
+        config=SimpleNamespace(column_groups=lambda: ["fundamentals", "events"]),
+    )
+    assert ablation.group_columns(session) == {
+        "fundamentals": ["revenue"],
+        "events": ["filings_90d"],
+    }
 
 
 def test_sector_codes_are_reshuffled_whatever_type_the_column_has():

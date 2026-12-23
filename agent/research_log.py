@@ -58,25 +58,28 @@ def fingerprint(
 ABLATION_EVENT = "ablation"
 
 
+def ablation_key(event: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """What tells one ablated variant from another, or None for any other event.
+
+    The data it was made on, the configuration it was made from, the inputs
+    that were scrambled and the random draw.
+    """
+    if event.get("kind") != ABLATION_EVENT or not event.get("data_tag"):
+        return None
+    return (
+        str(event["data_tag"]),
+        str(event.get("fingerprint") or event.get("run_id")),
+        str(event.get("part")),
+        str(event.get("draw")),
+    )
+
+
 def ablation_tries(events: list[dict[str, Any]]) -> dict[str, int]:
     """How many ablated variants were scored on dev, by the tag of the data they were made on.
 
-    A variant is told by the configuration it was made from, the inputs that
-    were scrambled and the random draw; one that was recorded twice counts
-    once.
+    A variant that was recorded twice counts once (see ``ablation_key``).
     """
-    seen: set[tuple[str, str, str, str]] = set()
-    for event in events:
-        if event.get("kind") != ABLATION_EVENT or not event.get("data_tag"):
-            continue
-        seen.add(
-            (
-                str(event["data_tag"]),
-                str(event.get("fingerprint") or event.get("run_id")),
-                str(event.get("part")),
-                str(event.get("draw")),
-            )
-        )
+    seen = {key for key in map(ablation_key, events) if key is not None}
     counts: dict[str, int] = {}
     for tag, _, _, _ in seen:
         counts[tag] = counts.get(tag, 0) + 1

@@ -108,6 +108,7 @@ from .research_log import (
     ABLATION_EVENT,
     ResearchLog,
     RunRecord,
+    ablation_key,
     ablation_tries,
     latest_baseline,
     on_data,
@@ -885,10 +886,11 @@ class Result:
     dev: str
     periods: list[tuple[str, str]]
     metric: str
-    # How many configurations scored on dev the run was chosen among (here
-    # and in earlier research when a library is attached), and the Sharpe the
-    # best of that many gets from luck alone.
+    # The search the run was chosen in (see ``chosen_among``): configurations
+    # scored on dev here, earlier ones the search built on, and the Sharpe
+    # the best of that many gets from luck alone.
     tries: int = 0
+    earlier: int = 0
     luck: float | None = None
     report_path: Path | None = None
     interrupted: bool = False
@@ -914,6 +916,7 @@ class Result:
             "control_gap": self.control_gap,
             "control": {"book": self.control.book, "rank": self.control.rank},
             "tries": self.tries,
+            "earlier": self.earlier,
             "luck": self.luck,
             "counted_now": self.counted_now,
             "counted": self.counted,
@@ -924,22 +927,25 @@ class Result:
         }
 
 
-def chosen_among(session: Session) -> tuple[int, float | None]:
-    """How many configurations scored on dev a run of this workspace was chosen among.
+def chosen_among(session: Session) -> tuple[int, int, float | None]:
+    """The search a run of this workspace was chosen in: tries here, earlier ones, luck.
 
-    With the Sharpe ratio the best of that many gets from luck alone: the
-    scale of how much of a chosen run's dev result is chance, and so of how
-    far a fall measured on the same dev periods can be chance too. Earlier
-    research is counted in when a library is attached.
+    The tries are the configurations scored on dev in this workspace on this
+    data. Earlier research on file in the library is counted in only when
+    the search here built on it (a researcher that was shown it, or a rerun
+    of one of its results), as the research report does. Last, the Sharpe
+    ratio the best of that many gets from luck alone: the scale of how much
+    of a chosen run's dev result is chance, and so of how far a fall measured
+    on the same dev periods can be chance too.
     """
-    search = earlier_search(session)
-    if search is not None:
-        return search.total, search.allowance
     runs = on_data(session.log.runs(), session.data_tag())
     tries = [r for r in ranked(runs, session.config.rank_by) if not r.baseline]
     days = [d for d in (r.metric("n_days") for r in tries) if d]
+    n_days = int(max(days, default=0))
+    search = earlier_search(session, n_days)
+    earlier = search.earlier if search is not None and search.builds_on_it else 0
     error = typical_lead_error(session, tries, latest_baseline(runs))
-    return len(tries), luck_allowance(len(tries), int(max(days, default=0)), error)
+    return len(tries), earlier, luck_allowance(len(tries) + earlier, n_days, error)
 
 
 def _same_scores(left: pd.Series, right: pd.Series) -> bool:
@@ -1031,16 +1037,22 @@ def run_ablation(
         with contextlib.suppress(OSError):
             left.unlink()
 
+    on_record = {key for key in map(ablation_key, session.log.events()) if key is not None}
+
     def count(part: str, draw: str) -> None:
-        """Put one look at dev on record. Before the look, so that none can go uncounted."""
-        session.log.append(
-            ABLATION_EVENT,
+        """Put one look at dev on record, unless the log has it. Before the look is taken,
+        so that none can go uncounted; by the log, whatever files are in the folder."""
+        event = dict(
             run_id=target.record.run_id,
             fingerprint=target.record.fingerprint,
             data_tag=study.data_tag,
             part=part,
             draw=draw,
         )
+        key = ablation_key({"kind": ABLATION_EVENT, **event})
+        if key not in on_record:
+            session.log.append(ABLATION_EVENT, **event)
+            on_record.add(key)
 
     try:
         say("[ablation] control: the run as it was")
@@ -1055,8 +1067,8 @@ def run_ablation(
             reproduced = _same_scores(control.scores, load_predictions(session, owner, "dev"))
         except (OSError, ValueError, KeyError):
             reproduced = None
-        if reproduced is not True and not study.is_scored(control):
-            # Other scores than the run's own are a configuration of their own.
+        if reproduced is not True:
+            # Scores that are not known to be the run's own are a configuration of their own.
             count(CONTROL, "control")
         try:
             study.score(control)
@@ -1093,8 +1105,7 @@ def run_ablation(
                     variant.unchanged = True
                     say("[ablation]   the scores did not change")
                     continue
-                if not study.is_scored(variant):
-                    count(key, f"{seed}:{draw}")
+                count(key, f"{seed}:{draw}")
                 try:
                     study.score(variant)
                 except SCORING_ERRORS as exc:
@@ -1129,7 +1140,10 @@ def run_ablation(
     judge(rows)
 
     periods = [(p.start, p.end) for p in session.dev_periods()]
-    tries, luck = chosen_among(session)
+    try:
+        tries, earlier, luck = chosen_among(session)
+    except Exception:  # the looks are taken and counted: never lose the report to a yardstick
+        tries, earlier, luck = 0, 0, None
     result = Result(
         workdir=cfg.workdir,
         target=target,
@@ -1149,6 +1163,7 @@ def run_ablation(
         periods=periods,
         metric=cfg.rank_by,
         tries=tries,
+        earlier=earlier,
         luck=luck,
         interrupted=interrupted,
     )
@@ -1202,13 +1217,23 @@ def _columns_text(columns: tuple[str, ...], limit: int = 6) -> str:
     return shown + (f" and {len(columns) - limit} more" if len(columns) > limit else "")
 
 
-def _clear_at(n_tests: int) -> float:
-    """How many times its noise a fall has to be for the smallest of ``n_tests`` p-values."""
-    return NormalDist().inv_cdf(1 - CLEAR_P_VALUE / 2 / max(1, n_tests))
+def _clear_at(n_open: int) -> float:
+    """How many times its noise a fall has to be when ``n_open`` tests are still to be decided.
+
+    Holm's correction takes the tests from the smallest p-value up: the first
+    is held to 0.05 over the number of tests, each next one to 0.05 over the
+    number not yet found clear.
+    """
+    return NormalDist().inv_cdf(1 - CLEAR_P_VALUE / 2 / max(1, n_open))
 
 
-def _finding(row: Row, n_tests: int = 1, luck: float | None = None) -> str:
-    """One sentence on a row, for the list above the tables."""
+def _finding(row: Row, n_tests: int = 1, n_clear: int = 0, luck: float | None = None) -> str:
+    """One sentence on a row, for the list above the tables.
+
+    ``n_tests`` tests are in the report and ``n_clear`` of them are clear.
+    ``luck`` is what having been picked on dev is worth by chance, when the
+    report's first lines give it.
+    """
     text = f"- **{row.label}** ({len(row.columns)} columns): {VERDICT_WORDS[row.verdict]}."
     if row.verdict == VERDICT_UNUSED:
         return (
@@ -1229,25 +1254,26 @@ def _finding(row: Row, n_tests: int = 1, luck: float | None = None) -> str:
         sentence = ", and ".join(bits)
         text += f" Without it, {sentence}."
     if row.verdict == VERDICT_UNCLEAR:
-        need = _clear_at(n_tests)
+        need = _clear_at(n_tests - n_clear)
         seen = [
             f"{need * m.se:.2f} Sharpe in {what}"
             for m, what in ((traded, "what you would trade"), (ranking, "the ranking"))
             if m.se is not None
         ]
         if seen:
+            found = f", {n_clear} of them clear" if n_clear else ""
             text += (
-                f" With {n_tests} tests in this report a fall has to be about {need:.1f} times "
-                f"its noise to stand out: {' and '.join(seen)}. A smaller one could not have "
-                "been told from zero here, so this is not proof that it adds nothing."
+                f" Allowing for the {n_tests} tests in this report{found}, a fall has to be "
+                f"about {need:.1f} times its noise to stand out: {' and '.join(seen)}. A "
+                "smaller one could not have been told from zero here, so this is not proof "
+                "that it adds nothing."
             )
-    if row.verdict == VERDICT_HELPS and luck is not None:
-        if traded.drop is None or traded.drop < luck:
-            text += (
-                f" In what you would trade the fall is smaller than the {luck:.2f} Sharpe that "
-                "having been picked on dev is worth by chance alone (see the first lines), so "
-                "by itself this does not show the input would help outside dev."
-            )
+    if row.verdict == VERDICT_HELPS and luck and traded.drop is not None and traded.drop < luck:
+        text += (
+            f" In what you would trade the fall is smaller than the {luck:.2f} Sharpe that "
+            "having been picked on dev is worth by chance alone (see the first lines), so "
+            "by itself this does not show the input would help outside dev."
+        )
     if row.detail:
         text += f" ({row.detail})"
     return text
@@ -1268,20 +1294,26 @@ def render(result: Result) -> str:
         "- Everything here is measured on **dev** (what you would call the validation folds). "
         "Validation and the sealed test period were not touched.",
     ]
-    if result.tries > 1:
+    among = result.tries + result.earlier
+    if among > 1:
         scale = (
-            f" As a scale: the best of {result.tries} configurations with no real edge lands "
+            f" As a scale: the best of {among} configurations with no real edge lands "
             f"about {result.luck:.2f} Sharpe above the typical one."
-            if result.luck is not None
+            if result.luck
+            else ""
+        )
+        built_on = (
+            f", in a search that built on {result.earlier} more from earlier research"
+            if result.earlier
             else ""
         )
         lines.append(
             f"- The run was chosen with its dev result in view, out of {result.tries} "
-            "configurations scored on these same dev periods. In your terms: the model was "
-            "selected on these folds, and here its inputs are judged on the same folds. Part of "
-            "what a selected model gains from any input is chance that happened to pay on dev, "
-            "and scrambling the input takes that away too. So the falls below lean towards "
-            f'"helps", and a small one may not hold outside dev.{scale}'
+            f"configurations scored on these same dev periods{built_on}. In your terms: the "
+            "model was selected on these folds, and here its inputs are judged on the same "
+            "folds. Part of what a selected model gains from any input is chance that "
+            "happened to pay on dev, and scrambling the input takes that away too. So the "
+            f'falls below lean towards "helps", and a small one may not hold outside dev.{scale}'
         )
     if result.interrupted:
         lines.append(
@@ -1330,10 +1362,12 @@ def render(result: Result) -> str:
         lines.append(note)
 
     lines += ["", "## Findings", ""]
-    n_tests = sum(
-        1 for row in result.rows for m in (row.traded, row.ranking) if m.p_two_sided is not None
-    )
-    lines += [_finding(row, n_tests, result.luck) for row in result.rows]
+    tests = [
+        m for row in result.rows for m in (row.traded, row.ranking) if m.p_two_sided is not None
+    ]
+    n_tests, n_clear = len(tests), sum(1 for m in tests if m.clear)
+    luck = result.luck if among > 1 else None
+    lines += [_finding(row, n_tests, n_clear, luck) for row in result.rows]
 
     lines += ["", "## What you would trade", ""]
     lines.append(
@@ -1440,10 +1474,11 @@ def render(result: Result) -> str:
         "- **p**: how often a gap this large, in either direction, would turn up if the group "
         "made no difference. **p, all tests** is the same after allowing for every test in "
         f"both tables of this report ({n_tests} here; Holm's correction). A finding is called "
-        f"clear at {CLEAR_P_VALUE:g} or below there, which with {n_tests} tests takes a fall "
-        f"of about {_clear_at(n_tests):.1f} times its noise. A report asked for with fewer "
-        "groups (`--only`) corrects for fewer tests, so read a finding from a narrower "
-        "report with that in mind.",
+        f"clear at {CLEAR_P_VALUE:g} or below there. With {n_tests} tests that takes a fall "
+        f"of up to about {_clear_at(n_tests):.1f} times its noise: the bar is highest for the "
+        "first finding and comes down a little for each test already found clear. A report "
+        "asked for with fewer groups (`--only`) corrects for fewer tests, so read a finding "
+        "from a narrower report with that in mind.",
         "- **Fall in each period**: the same fall, fold by fold, oldest first. An input that "
         "helps in one period and hurts in the next is not one to count on.",
         "- **Not used**: scrambling the group changed no score (to nine decimals), so it was "
@@ -1451,8 +1486,14 @@ def render(result: Result) -> str:
         "model. Usually the code does not read those columns. It is also what you see when "
         "the code reads them only as whole-market figures of a day (an average over all "
         "companies, which the scramble keeps), or when a model that picks its inputs passed "
-        "them over because better ones were there. The last line of the tables, with every "
-        "group scrambled at once, is trained in full for that reason.",
+        "them over because better ones were there."
+        + (
+            " The last line of the tables, with every group scrambled at once, is trained in "
+            "full for that reason."
+            if any(row.part == ALL for row in result.rows)
+            else " A report with every group, which this one is not, has a last line with "
+            "all of them scrambled at once for that reason."
+        ),
     ]
 
     lines += ["", "## What this cannot tell", ""]
@@ -1462,9 +1503,9 @@ def render(result: Result) -> str:
         "- Groups can stand in for each other. If two carry the same information, each can "
         "be taken out alone without loss. The line with all of them at once shows what the "
         "extra data is worth together.",
-        "- More draws (`--repeats`) or another `--seed` sharpen the estimate of one fall. They "
-        "do not make it surer that the fall would hold outside dev: every draw is measured "
-        "against the one control, on the same dev periods.",
+        "- More draws (`--repeats`) sharpen the estimate of one fall. Neither they nor "
+        "another `--seed` make it surer that the fall would hold outside dev: every draw is "
+        "measured against the one control, on the same dev periods.",
         "- It is about this one model. A model built for a group might use it better.",
         "- The scrambled columns are still there as noise the model has to learn to ignore, "
         "so a fall is, if anything, a little overstated.",
@@ -1483,13 +1524,18 @@ def render(result: Result) -> str:
         1 for row in result.rows for v in row.variants if v.error is None and not v.unchanged
     )
     again = (
-        " The control did not give back the run's own scores, so it is counted as one more."
-        if result.reproduced is not True
-        else ""
+        ""
+        if result.reproduced is True
+        else " The control did not give back the run's own scores, so it is counted as one more."
+        if result.reproduced is False
+        else " The control could not be checked against the run's own scores, so it is "
+        "counted as one more."
     )
     lines.append(
         f"{made} variant(s) were scored on dev for this table; {result.counted_now} look(s) "
-        f"at dev were put on record by this command.{again} This workspace has "
+        f"at dev were put on record by this command.{again} A look is put on record before "
+        "the referee is asked, so the two numbers differ when a variant was counted by an "
+        "earlier command, or was counted and then could not be scored. This workspace has "
         f"{result.counted} on record for this data. None of them can "
         "be picked, blended or shortlisted, and the researcher is never shown them. They are "
         "still looks at dev: if you choose the inputs of the next search from this table, "
@@ -1594,7 +1640,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="The workspace of the session that made the run.",
     )
     parser.add_argument(
-        "--run", help="The run to take apart (default: the best on dev that beat the baseline)."
+        "--run",
+        help="The run to take apart (default: the first contender for the shortlist, or the "
+        "best on dev when no run beat the baseline).",
     )
     parser.add_argument(
         "--only",
@@ -1658,10 +1706,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         session = Session.create(config)
         session.prices()
-        # The library says how many configurations were tried before this
-        # workspace's. Without it the count is this workspace's own.
-        with contextlib.suppress(Exception):
+        # The library says whether the search here built on earlier research.
+        try:
             attach(session)
+        except Exception as exc:
+            say(
+                f"note: the library could not be read ({type(exc).__name__}: {exc}), so the "
+                "report counts this workspace's tries only"
+            )
         result = run_ablation(
             session, args.run, only=only, repeats=args.repeats, seed=args.seed, say=say
         )

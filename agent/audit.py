@@ -671,6 +671,9 @@ def _ablation_lines(search: SearchRecord) -> list[str]:
         luck = search.ablation_allowance
     if not here + before:
         return []
+    where = f"{here} in this workspace on this data"
+    if earlier is not None:
+        where += f", {before} in earlier research"
     allowance = (
         f", and the best of {total} with no edge lands about {luck:.2f} Sharpe above the "
         "typical one"
@@ -680,8 +683,7 @@ def _ablation_lines(search: SearchRecord) -> list[str]:
     return [
         f"- Input comparisons: {here + before} more configuration(s) were scored on dev by "
         "the ablation report: a run trained again with one group of inputs scrambled, to see "
-        f"which inputs it leans on ({here} in this workspace on this data, "
-        f"{before} in earlier research). None of them could be picked and no "
+        f"which inputs it leans on ({where}). None of them could be picked and no "
         "researcher saw them, so they are not in the table below and not in the figures above. "
         "They bear on this run if the person chose which inputs the session got from such a "
         f"report, which the log cannot tell. Counted in, that is {total} tries{allowance}."

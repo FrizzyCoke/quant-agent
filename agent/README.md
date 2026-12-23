@@ -1574,13 +1574,15 @@ is a question the research report cannot answer. This command answers it for
 one run:
 
 ```bash
-python -m agent.ablation --workdir runs/financials1            # the best on dev that beat the baseline
+python -m agent.ablation --workdir runs/financials1            # the first contender for the shortlist
 python -m agent.ablation --workdir runs/financials1 --run r014
 python -m agent.ablation --workdir runs/financials1 --only fundamentals,announcements
 python -m agent.ablation --workdir runs/financials1 --repeats 3   # three scrambles per group, averaged
 ```
 
-(In PowerShell the same lines, with `runs\financials1`.) It calls no language
+(In PowerShell the same lines, with `runs\financials1`. Without `--run` it
+takes the first contender for the shortlist, or the best run on dev when none
+beat the baseline.) It calls no language
 model and costs no usage. It writes `ablation_<run>.md` in the workspace and
 prints one line per group.
 
@@ -1621,9 +1623,11 @@ uncertainty of either Sharpe ratio alone. Each fall gets a p-value, and the
 p-values of all rows and both measures of one report are corrected together
 (Holm), so asking about six groups in one command does not produce a finding
 by itself. A group is said to **help** or **hurt** only when a corrected
-p-value is 0.05 or below, which with the twelve tests of a full report takes
-a fall of about 2.9 times its noise. Otherwise the line reads **no clear
-effect** and says how large a fall would have had to be. A report asked for
+p-value is 0.05 or below. With the twelve tests of a full report that takes a
+fall of up to about 2.9 times its noise (the bar is highest for the first
+finding and comes down a little for each test already found clear). Otherwise
+the line reads **no clear effect** and says how large a fall would have had
+to be. A report asked for
 with `--only` corrects for fewer tests; read a finding from a narrower report
 with that in mind.
 
@@ -1637,27 +1641,33 @@ the researcher's own) passed the group over because a better one was there.
 That is why the `all` line is trained in full: with the better group gone
 too, a group held in reserve shows.
 
-**How far the noise figure can be trusted.** Measured on made-up data, where
-the truth is known. For a run that was *not* picked for its result, the test
-holds: in 16 simulated markets with one group carrying a real signal and
-three groups of pure noise (a ridge model reading all four), the real group
+**How far the noise figure can be trusted.** These figures are one-off
+measurements made while the command was built and reviewed, on made-up data
+where the truth is known. The scripts are not part of the repository or its
+tests; the tests check one such market.
+
+For a run that was *not* picked for its result, the test holds. In 16
+simulated markets with one group carrying a real signal and three groups of
+pure noise (a ridge model reading all four, long-short book), the real group
 was found in 16 of 16, 1 of the 48 noise groups was called a finding, and 7
 of 96 single tests passed the 5% line before the correction, where about 5
-are expected. An independent replication through the same pipeline, with
-buy-only books, ridge and LightGBM, had 10 of 320 (60 markets).
+are expected. The independent review repeated it through the same pipeline
+with buy-only books, ridge and LightGBM: 10 of 320 single tests over 60
+markets.
 
 For the run you actually ask about it is weaker, and the report says so in
 its first lines. That run was **selected on dev**, and the falls are measured
 on the same dev folds. In deep-learning terms: feature importance measured on
 the set the model was selected on is optimistic. Part of what a selected
 model gains from any input is chance that happened to pay on those folds, and
-scrambling the input takes that away too. In a simulation of this (the best
-of 20 candidate models, pure-noise group) a noise group was called "helps" in
-13 to 15% of cases where 2.5% is the nominal rate. The report therefore
-states how many configurations the run was chosen among and what the best of
-that many gets from luck alone, and marks a "helps" whose fall is smaller
-than that. Only a fall that holds on validation, in a search that never had
-the group, settles it.
+scrambling the input takes that away too. The review simulated this outside
+the pipeline (the best of 20 candidate models, a pure-noise group): the noise
+group was called "helps" in 13 to 15% of cases where 2.5% is the nominal
+rate. The report therefore states how many configurations the run was chosen
+among (this workspace's tries on this data, and earlier research only when
+the search built on it), what the best of that many gets from luck alone, and
+marks a "helps" whose fall is smaller than that. Only a fall that holds on
+validation, in a search that never had the group, settles it.
 
 `--repeats 3` scrambles each group three times and averages. That takes out
 the luck of one scramble, and the report shows each draw. It does not help
@@ -1676,8 +1686,10 @@ variant that was scored is recorded as a count (never its result) in the
 research log, carried into the [library](#the-library-one-count-of-tries-across-workspaces),
 and reported: the research report gets an *Input comparisons* line with the
 number of tries and the best-of-N luck figure with them counted in, and the
-auditor's brief gets the same. A look is put on record before the referee is
-asked, so that an interrupted command cannot leave one uncounted. The same
+auditor's brief gets the same. A variant counts once, although in a buy-only
+session it is scored as two books (the one traded and the plain ranking
+book). A look is put on record before the referee is asked, so that an
+interrupted command cannot leave one uncounted. The same
 variant asked for again (same run, group and seed) is read from file: nothing
 is trained, scored or counted twice.
 
@@ -1730,7 +1742,7 @@ session that made the run, not from `settings.toml`.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,780 tests in all, thirty to forty minutes on four cores with
+About 1,820 tests in all, thirty to forty minutes on four cores with
 `pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
@@ -1749,7 +1761,8 @@ One more (`test_agent_together.py`) runs a single search with every feature
 switched on at once: a buy-only book, rounds that keep going, company
 financials, events and announcement scores in one strategy file, a model of
 the researcher's own, a blend, other trade rules, the one look at validation
-and the audit. A new feature belongs in its script (`together_driver.py`).
+and the audit, and afterwards the ablation report on the run that was chosen.
+A new feature belongs in its script (`together_driver.py`).
 
 ### A stock list that changes over time
 

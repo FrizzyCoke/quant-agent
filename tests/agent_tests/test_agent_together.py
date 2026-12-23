@@ -266,6 +266,26 @@ def test_the_ablation_takes_the_chosen_run_apart_and_touches_only_dev(summary):
     view = summary["next_view"].lower()
     for words in ("ablation", "scrambl", "input comparisons"):
         assert words not in view, words
+
+    # Its figures, in the forms results are printed in, but for those that are
+    # also a dev figure of some run and would be found for that reason.
+    def forms(value) -> set[str]:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+            return set()
+        return {f"{abs(value):.3f}", f"{abs(value):.4f}"}
+
+    on_dev: set[str] = set()
+    for run in runs.values():
+        for value in (run["dev"] or {}).values():
+            on_dev |= forms(value)
+        for period in (run["dev"] or {}).get("periods") or []:
+            for value in period.values():
+                on_dev |= forms(value)
+    figures: set[str] = set()
     for row in result["rows"]:
         for measure in ("traded", "ranking"):
-            assert f"{abs(row[measure]['without']):.4f}" not in view, (row["part"], measure)
+            for name in ("without", "drop", "se"):
+                figures |= forms(row[measure][name])
+    assert len(figures) >= 12
+    leaked = sorted(figure for figure in figures - on_dev if figure in view)
+    assert leaked == [], leaked
