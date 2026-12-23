@@ -738,14 +738,19 @@ def test_a_list_of_filings_that_cannot_be_read_does_not_stop_the_other_companies
 
 
 def test_a_network_that_is_down_stops_the_download_after_a_few_failures(archive, monkeypatch):
-    monkeypatch.setattr(edgar, "FAILURES_IN_A_ROW", 3)
+    # Two, not three: the six filings are asked for oldest first, and the third
+    # is the one the SEC does not have, which is an answer and starts the count
+    # again. With three in a row the stop would come at the sixth and last, and
+    # the test would pass only when the threads happened to hand the results
+    # over in another order.
+    monkeypatch.setattr(edgar, "FAILURES_IN_A_ROW", 2)
     pages = make_pages()
     for url in list(pages):
         if "Archives" in url:
             pages[url] = http_error(503)
     sec, fake = make_sec(pages)
     done = edgar.download(archive, sec, kinds=BOTH, workers=1, say=lambda line: None)
-    assert done["failed"] >= 3 and "seems to be down" in done["stopped"]
+    assert done["failed"] >= 2 and "seems to be down" in done["stopped"]
     asked = {url for url in fake.calls if "Archives" in url}
     assert len(asked) < 6  # the rest were not gone through one by one
     assert archive.counts(BOTH)["fetched"] <= 1  # only the one the SEC does not have

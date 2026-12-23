@@ -295,6 +295,40 @@ def test_a_buy_only_result_is_never_ranked_with_a_long_short_one(session, tmp_pa
     assert book_of_baseline(baseline) == "long_short"
 
 
+def test_a_run_of_the_other_book_cannot_be_scored_or_shown_in_this_session(session, tmp_path):
+    # One workspace, a buy-only session and then a long-short one. The earlier
+    # runs are still in the log. Asked for by number, one of them would come
+    # back with its buy-only figures next to the momentum baseline, described
+    # by the long-short rules.
+    other = Session.create(make_config(tmp_path, **{**SETTINGS, "book": "long_short"}))
+    ensure_baseline(other)
+    with pytest.raises(RequestError, match="other kind of book"):
+        evaluate_run(other, "r002")
+    said = text(call(ResearchTools(other).evaluate({"run_id": "r002"})))
+    assert "other kind of book" in said and "sharpe" not in said.lower()
+    # Its own runs are scored as ever, and the buy-only session still has its own.
+    assert evaluate_run(other, "r004")[0].evaluated
+    assert evaluate_run(session, "r002")[1] is True
+
+
+def test_evaluate_says_how_alike_a_run_is_to_the_best_one_trained(session):
+    # The market ranks nothing, so no run is "like" it, and on these prices
+    # it can be ahead of every run: the comparison is with the best run the
+    # researcher trained, whoever leads.
+    tools = ResearchTools(session)
+    order = [r.run_id for r in ranked(on_data(session.log.runs(), session.data_tag()), "sharpe")]
+    best, other = [run_id for run_id in order if run_id != "r001"]
+    said = text(call(tools.evaluate({"run_id": other})))
+    alike = f"rank correlation of these scores with the best run you have trained so far ({best})"
+    assert alike in said
+    assert "with the baseline (r001)" not in said
+    # The best one has nothing to be compared with but itself.
+    assert "Daily rank correlation" not in text(call(tools.evaluate({"run_id": best})))
+    prompt = system_prompt(session)
+    assert "daily rank correlation with the best run you have trained so far" in prompt
+    assert "rank correlation with the baseline" not in prompt
+
+
 # --- other rules on stored scores -------------------------------------------------------
 
 
@@ -725,20 +759,33 @@ def test_one_set_of_rules_per_set_of_scores_reaches_validation_with_its_rules(se
     assert "(12-1 momentum" not in report
 
 
-@pytest.mark.parametrize("metric", ["ic", "cagr"])
+def test_a_buy_only_session_cannot_be_ranked_by_ic(trained_config, tmp_path, capsys):
+    # The market has no IC, and the IC of a run is the same under every set of
+    # trade rules: ranked by it, the baseline drops out of every table and the
+    # trade_rules tool compares a number with itself.
+    shutil.copytree(trained_config.workdir, tmp_path / "ws")
+    with pytest.raises(ValueError, match="cannot be ranked by ic"):
+        Session.create(make_config(tmp_path, **SETTINGS, rank_by="ic"))
+    arguments = ["--demo", "--workdir", str(tmp_path / "ws"), "--memory-dir", str(tmp_path / "m")]
+    assert main([*arguments, "--report-only", "--rank-by", "ic"]) == 2
+    assert "cannot be ranked by ic" in capsys.readouterr().err
+    # A long-short session ranks by it as before.
+    other = Session.create(make_config(tmp_path / "ls", **LONG_SHORT, rank_by="ic"))
+    assert other.config.rank_by == "ic"
+    # The bar itself still answers for a market baseline, for code that asks.
+    baseline = Session.create(make_config(tmp_path, **SETTINGS)).log.runs()["r001"]
+    assert baseline.metric("ic") is None and bar(baseline, "ic") == 0.0
+    assert bar(baseline, "ic", "validation") is None  # not scored there yet
+
+
+@pytest.mark.parametrize("metric", ["sharpe", "cagr"])
 def test_the_shortlist_has_a_bar_whatever_the_session_ranks_by(trained_config, tmp_path, metric):
     shutil.copytree(trained_config.workdir, tmp_path / "ws")
     session = Session.create(make_config(tmp_path, **SETTINGS, rank_by=metric))
     apply_rules(session, "r002", WIDER, "weekly")
     runs = session.log.runs()
     baseline = runs["r001"]
-    if metric == "ic":
-        # Every stock has the same score in the market: there is no ranking to
-        # measure, and the bar is a ranking that says nothing.
-        assert baseline.metric("ic") is None and bar(baseline, "ic") == 0.0
-        assert bar(baseline, "ic", "validation") is None  # not scored there yet
-    else:
-        assert bar(baseline, metric) == baseline.metric(metric)
+    assert bar(baseline, metric) == baseline.metric(metric)
     assert bar(None, metric) is None and bar(runs["r002"], metric) == runs["r002"].metric(metric)
     ahead = [
         r.run_id
@@ -797,8 +844,12 @@ def test_the_library_keeps_the_book_and_the_rules(session):
     # Same code and settings, other rules: another idea, counted on its own.
     assert entries["r004"]["code"] == entries["r002"]["code"]
     assert entries["r004"]["idea"] != entries["r002"]["idea"]
-    assert "holds the top 40%" in settings_line(entries["r004"])
-    assert "holds the top" not in settings_line(entries["r002"])
+    # In few words and before the parameters: the lists of earlier research cut
+    # this line at 80 characters, and the rules are all that tells r004 from r002.
+    line = settings_line(entries["r004"])
+    assert "trade rules: hold 0.4, keep 0.4, equal, every 5 days (scores of r002)" in line
+    assert line.index("trade rules") < line.index('{"weights"') and line.index("r002)") < 80
+    assert "trade rules" not in settings_line(entries["r002"])
     assert "validation" not in json.dumps(entries["r004"])
 
 

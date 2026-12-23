@@ -267,7 +267,11 @@ def _by_period(record: RunRecord, metric: str) -> str:
 
 def own_rules_note(record: RunRecord) -> str:
     """ ", trade rules: hold 0.1, keep 0.4, rank (scores of r003)" for a run with its own."""
-    rules = record.trade_rules
+    return rules_note(record.trade_rules, record.based_on)
+
+
+def rules_note(rules: Any, based_on: Any = None) -> str:
+    """The same from the rules themselves, for a run that is on file as plain values."""
     if not isinstance(rules, dict):
         return ""
 
@@ -286,7 +290,7 @@ def own_rules_note(record: RunRecord) -> str:
         bits.append(f"every {number('rebalance_every')} days")
     if rules.get("band"):
         bits.append(f"band {number('band')}")
-    origin = f" (scores of {record.based_on})" if record.based_on else ""
+    origin = f" (scores of {based_on})" if based_on else ""
     return f", trade rules: {', '.join(bits)}{origin}"
 
 

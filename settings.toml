@@ -12,7 +12,7 @@
 # Every value below is the built-in default, so deleting a line changes nothing.
 
 # What the agent should try to achieve. Usually given per run with --goal.
-# goal = "beat 12-1 momentum after costs"
+# goal = "beat holding the market after costs"
 
 # Where the sandbox, the research log and the report are written.
 workdir = "agent_workspace"
@@ -36,6 +36,8 @@ max_turns = 200
 # How many trading days ahead the label looks, 1 to 21.
 horizon = 21
 # What ranks configurations on dev and picks the shortlist: "sharpe", "ic" or "cagr".
+# "ic" only with book = "long_short": the market a buy-only session is measured
+# against has no IC.
 rank_by = "sharpe"
 # How many configurations, the best on dev, are scored on validation at the
 # end. Each one is a look at validation, so keep it small. 0 scores none.
@@ -117,5 +119,6 @@ total_runs = 0
 # End the search this many hours after the command was started. 0: no limit.
 max_hours = 0.0
 # Pause when the disk has less than this many gigabytes free: every run keeps
-# its scores, about 10 to 15 MB each on 500 stocks. 0: never check.
+# its scores, about 10 to 15 MB each on 500 stocks and about three times that
+# on the default list of 1,500. 0: never check.
 min_free_gb = 5.0

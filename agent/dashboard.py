@@ -7,8 +7,9 @@
 Writes one HTML file, ``dashboard.html`` in the current directory unless
 ``--out`` says otherwise, and opens it in the browser. The file stands on its
 own: no server, no internet, nothing to install. It shows, for each workspace,
-how $1 would have grown in every scored strategy next to the 12-1 momentum
-baseline, the falls on the way, the dev result next to the validation result,
+how $1 would have grown in every scored strategy next to the baseline (the
+market in a buy-only study, 12-1 momentum in a long-short one), the falls on
+the way, the dev result next to the validation result,
 and all workspaces side by side.
 
 Nothing here scores anything. No price is loaded and the referee is never

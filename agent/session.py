@@ -60,6 +60,18 @@ class Session:
                 "cannot go without one: leave out --no-baseline (the market needs no "
                 "training), or use --book long_short"
             )
+        if is_long_only(config.book) and config.rank_by == "ic":
+            # The IC measures how well a ranking orders every stock. A buy-only
+            # book holds the top of it and is judged against the market, whose
+            # equal scores have no IC at all: ranked by IC, nothing could be
+            # compared with the baseline, and other trade rules for the same
+            # scores would all tie.
+            raise ValueError(
+                "a buy-only session cannot be ranked by ic: the market it is measured against "
+                "gives every stock the same score and has no IC, and the IC of a run does not "
+                "change with how its scores are traded. Rank by sharpe (the default) or cagr, "
+                "or use --book long_short"
+            )
         config.ensure_dirs()
         if backend is None:
             demo_cache = config.state_dir / "demo_cache" if config.demo else None

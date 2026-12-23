@@ -1201,9 +1201,12 @@ def _same_list(meta: dict, insist: str = "") -> str:
     ``--events``), so that the way out builds that table too or says why not.
     """
     flag = f" {insist}" if insist else ""
+    # A cache that begins on another day than the default is another dataset.
+    start = str(meta.get("start") or DEFAULT_START)[:10]
+    since = "" if start == DEFAULT_START else f" --start {start}"
     return (
-        f"`python -m data.sharadar --skip-download{flag} --size {meta.get('universe_size')} "
-        f"--watchlist {meta.get('watchlist_size')}`"
+        f"`python -m data.sharadar --skip-download{flag}{since} --size "
+        f"{meta.get('universe_size')} --watchlist {meta.get('watchlist_size')}`"
     )
 
 
