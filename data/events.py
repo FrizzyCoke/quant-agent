@@ -41,7 +41,9 @@ A record may be used only from the moment the public could have read it.
 
 ``check_point_in_time`` tests this on the finished table: it hides every
 filing made on or after a date and every price after it, builds the table
-again and compares. The industry labels are outside that check. They come
+again and compares. The dates are chosen among days on which something was
+filed, since only such a day can show a filing used a day early. The industry
+labels are outside that check. They come
 from a list of companies as it stands today, corrected for the changes the
 source has on record, so a company whose business changed without such a
 record carries today's label throughout.
@@ -49,10 +51,15 @@ record carries today's label throughout.
 The columns
 -----------
 ``COLUMNS`` lists them. Counts and dollars are true zeros when nothing was
-filed; they are missing only before the source begins.
+filed. They are missing where the source cannot say: before it begins, for a
+company it has no record of at all, and on days after its last record
+(``Coverage``). A zero there would claim "nothing was filed" of a company
+nobody looked at.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -168,6 +175,27 @@ class EventsError(ValueError):
     """A table of records is not as expected. The message is safe to show."""
 
 
+@dataclass(frozen=True)
+class Coverage:
+    """What a table of records covers, as far as whoever read it can say.
+
+    ``tickers``: the companies the source has any record of, of whatever
+    kind, also of kinds that are not read. None when that is not known, and
+    every company is then taken as covered. ``until``: the last day the source
+    has a record of, for any company. None when it has no end.
+
+    A company outside ``tickers`` gets blanks, and so does every row more
+    than a day after ``until``: the source ends there, and "no filing since"
+    is not something it can say. Both are facts about the source as a whole.
+    They are given from outside and never worked out from the records passed
+    to ``build_panel``, so that hiding later records (``check_point_in_time``)
+    cannot change them.
+    """
+
+    tickers: frozenset[str] | None = None
+    until: pd.Timestamp | None = None
+
+
 def _day_numbers(values) -> np.ndarray:
     """Whole days since 1970 as int64; a missing date becomes 0."""
     days = pd.DatetimeIndex(pd.to_datetime(values)).to_numpy(dtype="datetime64[D]")
@@ -258,6 +286,8 @@ def market_returns(prices: pd.DataFrame) -> pd.Series:
     Indexed by every day of ``prices``, in order: it also serves as the
     trading calendar. A day with no return to take the median of is 0.
     """
+    if not prices.index.is_monotonic_increasing:
+        prices = prices.sort_index()  # "the row before" must be the day before
     close = prices["close"].astype("float64")
     change = close / close.groupby(level="ticker", sort=False).shift() - 1
     if "in_universe" in prices.columns:
@@ -272,7 +302,8 @@ def _clean(table: pd.DataFrame, columns: tuple[str, ...], what: str) -> pd.DataF
     if missing:
         raise EventsError(f"the {what} table has no {missing} column")
     table = table[list(columns)].copy()
-    table["filed"] = pd.to_datetime(table["filed"]).astype("datetime64[ns]")
+    # Whole days: a time of day would make one day count as two.
+    table["filed"] = pd.to_datetime(table["filed"]).astype("datetime64[ns]").dt.normalize()
     return table.dropna(subset=["ticker", "filed"])
 
 
@@ -318,6 +349,8 @@ def build_panel(
     groups: pd.DataFrame | None = None,
     *,
     market: pd.Series | None = None,
+    filings_cover: Coverage | None = None,
+    trades_cover: Coverage | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """What was known of each company's events on each day, one row per row of ``prices``.
 
@@ -326,7 +359,9 @@ def build_panel(
     ``trades`` and ``groups`` are described at the top of this module.
     ``market`` is ``market_returns`` of the whole panel; it is given when
     ``prices`` holds only some of the tickers, so that the calendar and the
-    market's return are still those of all of them.
+    market's return are still those of all of them. ``filings_cover`` and
+    ``trades_cover`` say what each source covers (``Coverage``); the columns
+    made from a source are blank outside it.
 
     Returns a float32 table with the columns of ``COLUMNS`` on the index of
     ``prices``, and counts of what was used and left out.
@@ -352,6 +387,17 @@ def build_panel(
 
     def first_day_of(table: pd.DataFrame) -> int | None:
         return int(_day_numbers(table["filed"]).min()) if len(table) else None
+
+    def outside(cover: Coverage | None) -> np.ndarray:
+        """The rows the source cannot speak of."""
+        out = np.zeros(len(rows.day), dtype=bool)
+        if cover is None:
+            return out
+        if cover.tickers is not None:
+            out |= ~rows.names.isin(list(cover.tickers))[rows.code]
+        if cover.until is not None:
+            out |= rows.day > int(_day_numbers([cover.until])[0]) + 1
+        return out
 
     filings = filings.drop_duplicates()
     first_filing = first_day_of(filings)
@@ -388,6 +434,7 @@ def build_panel(
         first_filing, records.total(rows, "one", FILINGS_WINDOW)
     )
 
+    from_filings = list(values)
     trades = trades.dropna(subset=["person", "side", "usd"])
     trades = trades[trades["side"].isin([1, -1]) & (trades["usd"] > 0)]
     first_trade = first_day_of(trades)
@@ -409,6 +456,15 @@ def build_panel(
         values[f"insider_{name}_usd_{short}d"] = once_begun(
             first_trade, _Records(code, day + 1, usd=dollars).total(rows, "usd", short)
         )
+
+    for cover, names in (
+        (filings_cover, from_filings),
+        (trades_cover, [name for name in values if name not in from_filings]),
+    ):
+        blank = outside(cover)
+        if blank.any():
+            for name in names:
+                values[name] = np.where(blank, np.nan, values[name])
 
     for name in GROUP_COLUMNS:
         values[name] = np.full(len(rows.day), np.nan)
@@ -439,6 +495,33 @@ def build_panel(
     return panel, notes
 
 
+def _cut_positions(calendar: np.ndarray, n_cuts: int, busy: list[np.ndarray]) -> np.ndarray:
+    """Where to cut the calendar: ``n_cuts`` days spread over it, each moved to a telling day.
+
+    A filing used on its own day shows only when the history is cut on a day
+    with a filing, and a price used a day early only when results were filed
+    the session before. ``busy`` holds, per such condition, the number of
+    records that meet it on each day of the calendar. Around each evenly
+    spaced day, up to half the way to the next one, the day that meets the
+    most conditions is taken, then the one with the most records, then the
+    nearest.
+    """
+    n = len(calendar)
+    anchors = np.unique(np.linspace(0, n - 1, n_cuts + 2)[1:-1].round().astype(int))
+    reach = max(0, (n - 1) // (2 * (n_cuts + 1)) - 1)
+    chosen = []
+    for anchor in anchors:
+        window = np.arange(max(1, anchor - reach), min(n - 2, anchor + reach) + 1)
+        if not len(window):
+            chosen.append(anchor)
+            continue
+        met = sum((counts[window] > 0).astype(int) for counts in busy)
+        records = sum(counts[window] for counts in busy)
+        order = np.lexsort((np.abs(window - anchor), -records, -met))
+        chosen.append(window[order[0]])
+    return np.unique(np.array(chosen, dtype=int))
+
+
 def check_point_in_time(
     prices: pd.DataFrame,
     filings: pd.DataFrame,
@@ -447,6 +530,8 @@ def check_point_in_time(
     *,
     n_cuts: int = 3,
     max_tickers: int | None = 200,
+    filings_cover: Coverage | None = None,
+    trades_cover: Coverage | None = None,
 ) -> dict:
     """Hide the future and see whether the past of the table changes.
 
@@ -454,40 +539,72 @@ def check_point_in_time(
     after the day and every price after it are removed, the table is built
     again, and its rows up to that day are compared with the same rows of
     ``panel``. If a row dated t used anything filed on or after t, or a price
-    from after t, the two differ. The industry labels are not compared: they
+    from after t, the two differ, provided something was filed on the day
+    of the cut. So each cut is moved, within its stretch of the calendar, to a day on which
+    the compared tickers have results, other filings and insider trades, and
+    results from the session before (``_cut_positions``); the answer says how
+    many records sat on those days. The industry labels are not compared: they
     do not come from dated filings (see the top of this module).
 
     ``max_tickers`` limits the comparison to an evenly spread sample of the
     tickers, to keep it quick on a full cache; None compares all of them. The
-    market's return is taken from all tickers either way.
-    Returns ``{"ok", "cuts", "tickers", "n_compared", "violations"}``.
+    market's return is that of all tickers, taken again from the prices up
+    to each cut. ``filings_cover`` and ``trades_cover`` are those ``panel`` was
+    built with.
+    Returns ``{"ok", "cuts", "tickers", "n_compared", "records_on_cut_days", "violations"}``.
     """
+    if not prices.index.is_monotonic_increasing:
+        raise ValueError("the prices must be sorted by date and ticker")
     dates = prices.index.get_level_values("date")
     calendar = dates.unique().sort_values()
     if len(calendar) < n_cuts + 2:
         raise ValueError("not enough days to check")
-    positions = np.linspace(0, len(calendar) - 1, n_cuts + 2)[1:-1].round().astype(int)
-    cuts = calendar[np.unique(positions)]
     tickers = prices.index.get_level_values("ticker")
     names = tickers.unique().sort_values()
     if max_tickers is not None and len(names) > max_tickers:
         names = names[np.linspace(0, len(names) - 1, max_tickers).round().astype(int)]
     chosen = tickers.isin(names)
     compared = [name for name in panel.columns if name not in GROUP_COLUMNS]
-    filing_day = pd.to_datetime(filings["filed"])
-    trade_day = pd.to_datetime(trades["filed"])
-    market = market_returns(prices)
+    filing_day = pd.to_datetime(filings["filed"]).dt.normalize()
+    trade_day = pd.to_datetime(trades["filed"]).dt.normalize()
+
+    # Per day of the calendar, how many records of the compared tickers would
+    # show a leak if the history were cut there.
+    days = _day_numbers(calendar)
+
+    def on_each_day(filed: pd.Series, shift: int = 0) -> np.ndarray:
+        """Records per calendar day; with ``shift``, per day that many sessions later."""
+        day = _day_numbers(filed.dropna())
+        at = np.searchsorted(days, day, side="left")
+        if shift == 0:  # filed on that very day
+            at = at[(at < len(days)) & (days[np.clip(at, 0, len(days) - 1)] == day)]
+        at = at + shift
+        return np.bincount(at[at < len(days)], minlength=len(days))
+
+    sampled = filings["ticker"].isin(names).to_numpy()
+    results = sampled & (filings["kind"] == EARNINGS).to_numpy()
+    busy = [
+        on_each_day(filing_day[results]),
+        on_each_day(filing_day[results], shift=REACTION_DAYS_AFTER),
+        on_each_day(filing_day[sampled & ~results]),
+        on_each_day(trade_day[trades["ticker"].isin(names).to_numpy()]),
+    ]
+    positions = _cut_positions(days, n_cuts, busy)
+    cuts = calendar[positions]
 
     violations: list[dict] = []
     n_compared = 0
     for cut in cuts:
-        keep = chosen & (dates <= cut)
+        before = dates <= cut
+        keep = chosen & before
         earlier = prices[keep]
         again, _ = build_panel(
             earlier,
             filings[(filing_day < cut).to_numpy()],
             trades[(trade_day < cut).to_numpy()],
-            market=market[market.index <= cut],
+            market=market_returns(prices[before]),
+            filings_cover=filings_cover,
+            trades_cover=trades_cover,
         )
         a = panel.loc[keep, compared].to_numpy(dtype="float64")
         b = again[compared].to_numpy(dtype="float64")
@@ -510,6 +627,7 @@ def check_point_in_time(
         "cuts": [pd.Timestamp(cut).date().isoformat() for cut in cuts],
         "tickers": len(names),
         "n_compared": n_compared,
+        "records_on_cut_days": int(sum(counts[positions].sum() for counts in busy)),
         "violations": violations,
     }
 

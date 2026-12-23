@@ -248,9 +248,10 @@ class Backend:
         group = self.groups.get(key)
         if group is None:
             raise BackendError(
-                f"this session asks for {spec.label} (--{key}, or {key} = true in the settings "
-                f"file), and the price cache has none. They are built from Sharadar's tables: "
-                f"{spec.build}. Or run without them."
+                f"this session asks for {spec.label} (--{key}, {key} = true in the settings "
+                f"file, or the workspace's earlier session had them), and the price cache has "
+                f"none. They are built from Sharadar's tables: {spec.build}. Or run without "
+                f"them (--no-{key})."
             )
         table = group.load_fn(tickers=tickers, start=start, end=end.date().isoformat())
         if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:

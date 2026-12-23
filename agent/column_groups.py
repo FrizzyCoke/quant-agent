@@ -11,7 +11,14 @@ To add a group: a ``GroupSpec`` here, a bool of the same name in
 ``AgentConfig`` (and the name in ``agent.config.COLUMN_GROUPS``), its text for
 the researcher in ``agent.prompts.GROUP_RULES`` and for the auditor in
 ``agent.auditor.GROUP_NOTES`` and ``GROUP_CHECKS``, and demo data in
-``agent.demo_data``.
+``agent.demo_data``. By hand, because they are prose or another language: the
+entry in ``settings.toml``, the two messages in ``agent/run.py`` that list
+the flags, the flag of the dataset in ``agent/dashboard.py`` and its line in
+``dashboard_page.html``, and the READMEs.
+
+``COLUMNS`` of a group's module may name more columns than a cache has (a
+group whose columns depend on what was built). A session describes only the
+ones its panel holds (``Session.column_groups``).
 """
 
 from __future__ import annotations
@@ -69,7 +76,7 @@ SPECS: dict[str, GroupSpec] = {
             label="company events",
             examples=(
                 "days since results and other reported events, the price reaction to results, "
-                "insider buying and selling, sector and industry, as known on each day"
+                "insider buying and selling, as known on each day, and sector and industry"
             ),
             module="data.events",
             has="has_events",

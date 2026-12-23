@@ -27,10 +27,23 @@ rule and sometimes much more. Only open-market purchases and sales of shares
 (``transactioncode`` P or S on a non-derivative security) by a director or
 an officer are read. Grants, option exercises, shares withheld for tax and
 gifts are not decisions to buy or sell, and holders of more than 10% who are
-neither director nor officer are mostly funds. Amounts are in dollars
-(``transactionvalue``; the description says millions, the data is dollars).
-When a form is filed again with corrections, the table keeps both filings
-with the same trades. A trade is counted once, from its first filing.
+neither director nor officer are mostly funds. Amounts are in dollars: shares
+times price, and ``transactionvalue`` (dollars in the data, although its
+description says millions) only where one of the two is missing.
+When a form is filed again with corrections, the table keeps both filings.
+What a person did on one day on one side is counted from the first filing
+that reports it, and later filings of the same are left out, corrected
+numbers included: the first is what was known. A trade that several
+owners report, such as a fund and its manager, counts for each of them.
+
+What the tables cover
+---------------------
+The insiders table has no record of any kind for some companies, mostly ones
+that stopped trading before about 2010. For those "no insider bought" is not
+known, so their insider columns are blank instead of zero, and likewise the
+event columns of a company the events table never mentions. A file that ends
+before the prices do (downloaded earlier) leaves the rows after its last
+record blank, and the build says so (``data.events.Coverage``).
 
 Industries
 ----------
@@ -97,20 +110,51 @@ _SIC_FROM, _SIC_TO = "sicchangefrom", "sicchangeto"
 _LABELS = {"sector": "sector", "industry": "famaindustry"}  # our column: Sharadar's
 
 
+# A file whose last record is this many days older than the last price is
+# reported as out of date. Sharadar adds to both tables every business day.
+STALE_AFTER_DAYS = 5
+
+
 def _before_test(table: pd.DataFrame) -> pd.DataFrame:
     return table[table["filed"] < TEST_START]
 
 
-def read_filings(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
+class _Seen:
+    """Which tickers a file has any row of, and its last day, gathered chunk by chunk."""
+
+    def __init__(self, chosen: set) -> None:
+        self.chosen = chosen
+        self.tickers: set[str] = set()
+        self.last = ""
+
+    def add(self, chunk: pd.DataFrame) -> None:
+        self.tickers.update(set(chunk["ticker"].dropna().unique()) & self.chosen)
+        # Days are written year first, so the latest is the largest text.
+        days = chunk["date"].dropna().astype(str)
+        days = days[days.str.match(r"\d{4}-\d{2}-\d{2}$")]
+        if len(days):
+            self.last = max(self.last, days.max())
+
+    def coverage(self) -> rules.Coverage:
+        until = pd.to_datetime(self.last, errors="coerce") if self.last else pd.NaT
+        return rules.Coverage(
+            tickers=frozenset(self.tickers), until=None if pd.isna(until) else until
+        )
+
+
+def read_filings(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int], rules.Coverage]:
     """The events table as ``data.events`` wants it: ticker, filed, kind.
 
     One row per filing and kind of event in it, and one of the kind
     ``FILING`` for every filing that holds an item of form 8-K. The counts
-    are of the open period only.
+    are of the open period only. Also returns what the file covers: the
+    tickers it has any row of, and its last day.
     """
     chosen = set(tickers)
+    seen = _Seen(chosen)
     pieces = []
     for chunk in base._chunks(path, ("ticker", "date", "eventcodes")):
+        seen.add(chunk)
         chunk = chunk[chunk["ticker"].isin(chosen)]
         if not chunk.empty:
             pieces.append(chunk)
@@ -141,17 +185,19 @@ def read_filings(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
         "results_announcements": int((open_filings["kind"] == rules.EARNINGS).sum()),
         "codes_not_read": unreadable,
     }
-    return filings, notes
+    return filings, notes, seen.coverage()
 
 
-def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
+def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int], rules.Coverage]:
     """The insiders table as ``data.events`` wants it: ticker, filed, person, side, usd.
 
     Open-market purchases and sales of shares by directors and officers, each
     counted once, from its first filing. The counts are of the open period
-    only.
+    only. Also returns what the file covers: the tickers it has any row of,
+    whatever the kind of transaction, and its last day.
     """
     chosen = set(tickers)
+    seen = _Seen(chosen)
     wanted = (
         "ticker",
         "date",
@@ -167,6 +213,7 @@ def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
     )
     pieces = []
     for chunk in base._chunks(path, wanted):
+        seen.add(chunk)
         keep = (
             chunk["ticker"].isin(chosen)
             & chunk["transactioncode"].isin([PURCHASE, SALE])
@@ -191,7 +238,10 @@ def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
     shares = np.abs(base._numbers(raw["transactionshares"]))
     price = base._numbers(raw["transactionpricepershare"])
     stated = base._numbers(raw["transactionvalue"])
-    usd = np.where(stated > 0, stated, shares * price)
+    # Shares times price where the file has both: it does not depend on the
+    # unit of the stated value, which the description gives as millions.
+    counted = shares * price
+    usd = np.where(counted > 0, counted, stated)
     trades = pd.DataFrame(
         {
             "ticker": raw["ticker"],
@@ -200,9 +250,6 @@ def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
             "person": raw["ownername"].fillna("").str.strip().str.upper(),
             "side": side,
             "usd": usd,
-            # For telling a trade that is filed twice; -1 where the file has no number.
-            "shares": np.nan_to_num(shares, nan=-1.0),
-            "price": np.nan_to_num(price, nan=-1.0),
         }
     )
     trades = trades.dropna(subset=["filed"])
@@ -224,18 +271,23 @@ def read_trades(path: Path, tickers) -> tuple[pd.DataFrame, dict[str, int]]:
     trades = trades[~(not_a_trade | no_amount | no_name | too_early)]
     read_before = len(_before_test(trades))
 
-    # A form filed again repeats its trades under a later filing day. The
-    # n-th identical line of a filing is matched with the n-th of another.
-    same = ["ticker", "person", "traded", "side", "shares", "price"]
-    trades = trades.sort_values(["filed", *same], kind="stable")
-    nth = trades.groupby([*same, "filed"], sort=False, dropna=False).cumcount()
-    trades = trades.assign(nth=nth).drop_duplicates([*same, "nth"], keep="first")
+    # A form filed again repeats its trades under a later filing day, with
+    # the same numbers or corrected ones. What a person did on a day on one
+    # side counts from the first filing that reports it; every line of that
+    # filing is kept, and later filings of the same are left out. Without a
+    # day of the trade there is nothing to match, and the line stands alone.
+    same = ["ticker", "person", "day", "side"]
+    trades = trades.assign(day=trades["traded"].fillna(trades["filed"]))
+    first = trades.groupby(same, sort=False)["filed"].transform("min")
+    trades = trades[trades["filed"] == first].sort_values(
+        ["filed", "ticker", "person", "side"], kind="stable"
+    )
     notes["filed_again_later"] = read_before - len(_before_test(trades))
     trades = trades[["ticker", "filed", "person", "side", "usd"]].reset_index(drop=True)
     open_trades = _before_test(trades)
     notes["purchases"] = int((open_trades["side"] > 0).sum())
     notes["sales"] = int((open_trades["side"] < 0).sum())
-    return trades, notes
+    return trades, notes, seen.coverage()
 
 
 def _sic(values) -> np.ndarray:
@@ -302,7 +354,8 @@ def read_groups(
             stretches += list(zip(arrived["date"], arrived["sic"], strict=True))
             if len(stretches) < 2:
                 continue  # a "from" without a "to": nothing is known of when
-            notes["tickers_with_a_recorded_change_of_industry"] += 1
+            # Counted for the open period only, like everything that is printed.
+            notes["tickers_with_a_recorded_change_of_industry"] += int(stretches[1][0] < TEST_START)
             for since, sic in stretches[:-1]:
                 if pd.isna(sic) or sic not in usual.index:
                     notes["earlier_industry_unknown"] += 1
@@ -332,15 +385,20 @@ def build_events(directory: Path, prices: pd.DataFrame) -> tuple[pd.DataFrame, d
     """
     tickers = prices.index.unique("ticker")
     print("reading the company events ...", flush=True)
-    filings, filing_notes = read_filings(base.find_raw(directory, EVENTS_TABLE), tickers)
+    filings, filing_notes, filings_cover = read_filings(
+        base.find_raw(directory, EVENTS_TABLE), tickers
+    )
     print("reading the insider trades ...", flush=True)
-    trades, trade_notes = read_trades(base.find_raw(directory, INSIDERS_TABLE), tickers)
+    trades, trade_notes, trades_cover = read_trades(
+        base.find_raw(directory, INSIDERS_TABLE), tickers
+    )
     groups, names, group_notes = read_groups(
         base.find_raw(directory, "tickers"), base.find_raw(directory, "actions"), tickers
     )
     print("placing each filing on the days it was known ...", flush=True)
-    panel, _ = rules.build_panel(prices, filings, trades, groups)
-    check = rules.check_point_in_time(prices, filings, trades, panel)
+    covers = {"filings_cover": filings_cover, "trades_cover": trades_cover}
+    panel, _ = rules.build_panel(prices, filings, trades, groups, **covers)
+    check = rules.check_point_in_time(prices, filings, trades, panel, **covers)
     if not check["ok"]:
         raise base.SharadarError(
             "the company events failed the point-in-time check: rows change when later "
@@ -359,6 +417,16 @@ def build_events(directory: Path, prices: pd.DataFrame) -> tuple[pd.DataFrame, d
     def first(table: pd.DataFrame) -> str | None:
         return table["filed"].min().date().isoformat() if len(table) else None
 
+    # A file that ends before the prices do leaves blank rows at the end.
+    # Said out loud, because those rows are in the period nobody looks at.
+    last_price = prices.index.get_level_values("date").max()
+    out_of_date = {}
+    for table, cover in ((EVENTS_TABLE, filings_cover), (INSIDERS_TABLE, trades_cover)):
+        behind = (last_price - cover.until).days if cover.until is not None else 0
+        if behind > STALE_AFTER_DAYS:
+            out_of_date[table] = int(behind)
+    n_tickers = len(tickers)
+
     summary = {
         "source": (
             f"{base.SOURCE} events table (SEC form 8-K items by filing day), insiders table "
@@ -375,9 +443,16 @@ def build_events(directory: Path, prices: pd.DataFrame) -> tuple[pd.DataFrame, d
         "tickers_with_insider_trades_before_test": int(open_trades["ticker"].nunique()),
         "coverage_of_tradable_rows": coverage(open_panel, listed),
         "point_in_time_check": (
-            f"passed ({check['tickers']} tickers at {len(check['cuts'])} cut dates, "
+            f"passed ({check['tickers']} tickers at {len(check['cuts'])} cut dates with "
+            f"{check['records_on_cut_days']:,} filings on or just before them, "
             f"{check['n_compared']:,} values)"
         ),
+        # Companies in the prices that a table has no row of: their columns are blank.
+        "tickers_not_in_the_events_table": n_tickers - len(filings_cover.tickers),
+        "tickers_not_in_the_insiders_table": n_tickers - len(trades_cover.tickers),
+        # A table that ends before the prices do, with the days it is behind: its
+        # columns are blank on the rows after its last record.
+        "out_of_date": out_of_date,
         # A code in the sector or industry column is the position of its name here.
         "sectors": names["sector"],
         "industries": names["industry"],
@@ -410,6 +485,18 @@ def format_events_summary(summary: dict) -> str:
     }
     if left_out:
         lines.append(f"rows set aside, and industry changes on record: {left_out}")
+    lines.append(
+        "companies in the prices without any row in the events table: "
+        f"{summary.get('tickers_not_in_the_events_table', 0):,}; in the insiders table: "
+        f"{summary.get('tickers_not_in_the_insiders_table', 0):,}. Their columns are blank, "
+        "not zero."
+    )
+    for table, behind in (summary.get("out_of_date") or {}).items():
+        lines.append(
+            f"WARNING: the '{table}' file ends {behind} days before the prices do, so its "
+            "columns are blank on the last rows. Download the table again to fill them: "
+            "python -m data.sharadar --add-events"
+        )
     return "\n".join(lines)
 
 
@@ -432,6 +519,8 @@ def add_events(raw: Path, directory: Path, *, download: bool) -> int:
         return 2
     if download and not _download(raw):
         return 2
+    for table in TABLES:
+        base.find_raw(raw, table)  # a missing file is said before the minutes of building
     print("building the prices again in memory, to line the company events up with them ...")
     prices = base.rebuild_cached_prices(raw, directory)
     if prices is None:

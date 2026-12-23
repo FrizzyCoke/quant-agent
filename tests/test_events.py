@@ -419,6 +419,120 @@ def test_the_check_catches_a_reaction_that_looks_a_day_ahead(prices):
     assert not check["ok"]
 
 
+def dense_results(prices: pd.DataFrame) -> pd.DataFrame:
+    """Results of every company every few weeks, so that every stretch of days has some."""
+    days = pd.bdate_range("2020-02-03", "2022-12-01")
+    rows = []
+    for offset, ticker in enumerate(prices.index.unique("ticker")):
+        rows += [(ticker, day, E.EARNINGS) for day in days[offset::23]]
+    return filings_of(*rows)
+
+
+@pytest.mark.parametrize("what", ["filings", "trades"])
+def test_a_build_that_uses_the_filing_day_fails_its_own_check(prices, monkeypatch, what):
+    """The build itself is made to leak, so the check has only its cut days to see it by."""
+    filings, trades = random_records(prices)
+    honest = E.build_panel
+    one_day = pd.Timedelta(days=1)
+
+    def leaking(prices_, filings_, trades_, groups=None, **more):
+        if what == "filings":
+            filings_ = filings_.assign(filed=pd.to_datetime(filings_["filed"]) - one_day)
+        else:
+            trades_ = trades_.assign(filed=pd.to_datetime(trades_["filed"]) - one_day)
+        return honest(prices_, filings_, trades_, groups, **more)
+
+    monkeypatch.setattr(E, "build_panel", leaking)
+    panel, _ = E.build_panel(prices, filings, trades)
+    check = E.check_point_in_time(prices, filings, trades, panel, max_tickers=None)
+    assert check["records_on_cut_days"] > 0
+    assert not check["ok"]
+
+
+def test_a_build_that_shows_the_reaction_a_day_early_fails_its_own_check(prices, monkeypatch):
+    filings = dense_results(prices)
+    honest = E.build_panel
+
+    def leaking(prices_, *args, **more):
+        panel, notes = honest(prices_, *args, **more)
+        for column in ("earnings_reaction", "days_since_earnings"):
+            panel[column] = panel[column].groupby(level="ticker").shift(-1)
+        return panel, notes
+
+    monkeypatch.setattr(E, "build_panel", leaking)
+    panel, _ = E.build_panel(prices, filings, NO_TRADES)
+    assert not E.check_point_in_time(prices, filings, NO_TRADES, panel, max_tickers=None)["ok"]
+
+
+def test_a_market_return_that_looks_a_day_ahead_fails_the_check(prices, monkeypatch):
+    """The market's return is taken again from the prices up to each cut, not sliced."""
+    filings = dense_results(prices)
+    honest = E.market_returns
+    monkeypatch.setattr(E, "market_returns", lambda table: honest(table).shift(-1).fillna(0.0))
+    panel, _ = E.build_panel(prices, filings, NO_TRADES)
+    assert not E.check_point_in_time(prices, filings, NO_TRADES, panel, max_tickers=None)["ok"]
+
+
+def test_the_cuts_fall_on_days_with_filings_and_trades(prices):
+    filings, trades = random_records(prices)
+    panel, _ = E.build_panel(prices, filings, trades)
+    check = E.check_point_in_time(prices, filings, trades, panel, max_tickers=None)
+    for cut in pd.to_datetime(check["cuts"]):
+        assert (filings["filed"] == cut).any() and (trades["filed"] == cut).any()
+    # Without any record the cuts are the evenly spread days, as before.
+    empty, _ = E.build_panel(prices, NO_FILINGS, NO_TRADES)
+    plain = E.check_point_in_time(prices, NO_FILINGS, NO_TRADES, empty, max_tickers=None)
+    assert plain["ok"] and len(plain["cuts"]) == 3 and plain["records_on_cut_days"] == 0
+
+
+# --- what a source covers ----------------------------------------------------------------
+def test_outside_what_a_source_covers_its_columns_are_blank_not_zero(prices):
+    filings = filings_of(
+        SOURCE_BEGAN, ("AAA", "2021-06-01", E.FILING), ("AAA", "2021-06-01", E.EARNINGS)
+    )
+    trades = trades_of(TRADES_BEGAN, ("AAA", "2021-06-01", "ANN", 1, 500.0))
+    from_filings = [name for name in E.COLUMNS if not name.startswith("insider_")]
+    from_filings = [name for name in from_filings if name not in E.GROUP_COLUMNS]
+    from_trades = [name for name in E.COLUMNS if name.startswith("insider_")]
+
+    # The filings source knows AAA and BBB and ends on 2021-06-30.
+    cover = E.Coverage(tickers=frozenset({"AAA", "BBB"}), until=pd.Timestamp("2021-06-30"))
+    panel, _ = E.build_panel(prices, filings, trades, filings_cover=cover)
+    assert at(panel, "2021-07-01", "AAA", "filings_90d") == 1  # the day after its last day
+    assert at(panel, "2021-07-01", "AAA", "days_since_earnings") == 30
+    assert at(panel, "2021-07-01", "BBB", "filings_90d") == 0  # covered, and nothing filed
+    assert panel.loc[pd.Timestamp("2021-07-02") :, from_filings].isna().all().all()
+    assert panel.xs("CCC", level="ticker")[from_filings].isna().all().all()
+    # The trades come from another source, which was not limited.
+    assert at(panel, "2021-07-02", "AAA", "insider_buyers_90d") == 1
+    assert at(panel, "2021-07-02", "CCC", "insider_buyers_90d") == 0
+
+    limited, _ = E.build_panel(prices, filings, trades, trades_cover=cover)
+    assert at(limited, "2021-07-01", "AAA", "insider_buy_usd_90d") == 500
+    assert limited.loc[pd.Timestamp("2021-07-02") :, from_trades].isna().all().all()
+    assert limited.xs("CCC", level="ticker")[from_trades].isna().all().all()
+    assert at(limited, "2021-07-02", "AAA", "filings_90d") == 1
+
+    # Coverage is a fact about the source, so the check passes with it and
+    # tells a table built without it apart.
+    covers = {"filings_cover": cover, "trades_cover": cover}
+    both, _ = E.build_panel(prices, filings, trades, **covers)
+    assert E.check_point_in_time(prices, filings, trades, both, max_tickers=None, **covers)["ok"]
+    assert not E.check_point_in_time(prices, filings, trades, both, max_tickers=None)["ok"]
+
+
+def test_a_time_of_day_on_a_filing_does_not_count_the_day_twice(prices):
+    stamps = [pd.Timestamp(text) for text in ("2019-12-02", "2021-06-01 08:30", "2021-06-01 17:45")]
+    filings = pd.DataFrame({"ticker": ["EEE", "AAA", "AAA"], "filed": stamps, "kind": E.FILING})
+    panel, _ = E.build_panel(prices, filings, NO_TRADES)
+    assert at(panel, "2021-06-02", "AAA", "filings_90d") == 1
+
+
+def test_the_market_return_does_not_depend_on_the_order_of_the_rows(prices):
+    shuffled = prices.sample(frac=1.0, random_state=3)
+    pd.testing.assert_series_equal(E.market_returns(shuffled), E.market_returns(prices))
+
+
 # --- in the cache: files of their own, behind the same seal -------------------------------
 def test_the_events_are_stored_next_to_the_prices_and_split_at_the_seal(cache):
     filings, trades = random_records(cache)

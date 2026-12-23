@@ -655,11 +655,17 @@ could read it.**
   *before* `t`. The day of the event or of the trade, which is earlier, is never used for
   timing.
 - **A trade is counted once, from its first filing.** When a form is filed again with
-  corrections, the table keeps both filings with the same trades.
+  corrections, the table keeps both filings. What a person did on one day is counted from the
+  first filing that reports it, with the numbers of that filing, since those were what the
+  public knew.
 - **Events fade.** After 365 days an event no longer shows.
 - **Checked on the finished table.** The build hides every filing made on or after a date and
   every price after it, builds the table again, and compares, for a sample of 200 tickers at
-  three dates (`data.events.check_point_in_time`). A table that fails is not written.
+  three dates (`data.events.check_point_in_time`). The dates are chosen among days on which
+  those companies filed something, because only such a day can show a filing used a day too
+  early. A table that fails is not written. The same rules are also written a second time as
+  slow, plain loops, and the tests compare the two on random tables
+  (`tests/test_events_reference.py`).
 - **Sealed like the prices.** Rows from 2024 on go into a file of their own behind the same seal,
   and the build prints counts for the open period only.
 
@@ -680,7 +686,8 @@ The columns (`data.events.COLUMNS`):
 | `sector`, `industry` | The company's sector and industry as code numbers, for comparing a company with its peers |
 
 The `days_since_` columns are blank when there was no such event in the last year. The counts
-are zeros when nothing was filed, and blank only before the table begins.
+are zeros when nothing was filed. They are blank where the table cannot say: before it begins,
+for a company it has no row of at all, and on days after its last record.
 
 ```python
 from data.loader import load_events, load_prices
@@ -702,8 +709,22 @@ Things to know:
   can still use is whether the price keeps drifting the same way afterwards.
 - **Sector codes are hidden from the researcher.** A strategy sees `sector` and `industry` as
   numbers that are reshuffled for every strategy file, like the ticker ids, so it can compare a
-  bank with other banks and cannot pick out "technology". An LLM knows which sectors did well.
-  The names behind the stored codes are in `meta.json`, for you.
+  bank with other banks and cannot pick "technology" by its number. An LLM knows which sectors
+  did well. Code could still tell sectors apart by their data (the largest one, the one that
+  moves with oil); the researcher is told not to and the auditor to look for it. The names
+  behind the stored codes are in `meta.json`, for you.
+- **Blank is not zero.** Sharadar's insiders table has no row of any kind for some companies,
+  mostly ones that stopped trading before about 2010 (found on its ticker list: under a tenth
+  of the companies whose prices end before 2008, nearly all of those still trading in 2010).
+  For such a company "no insider bought" is not known, so its insider columns are blank. The
+  build prints how many companies that is. Research that starts before about 2010 should keep
+  in mind that a blank there goes with a company that did not survive.
+- **Download the events with the prices.** If the events or insiders file ends before the
+  prices do, because the prices were downloaded again later, the rows after its last record
+  are blank and the build prints a warning. `python -m data.sharadar --add-events` downloads
+  both tables again.
+- **A fund on the board counts as an insider.** A trade that several owners report, such as a
+  fund and its manager, counts once for each of them.
 - **Industries are mostly today's.** The labels are those of the ticker list as it stands now.
   Where Sharadar's actions table records that a company's SIC code changed, the days before the
   change get the label that most companies with the old code have. A company whose business

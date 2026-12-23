@@ -756,9 +756,12 @@ def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
 
     A sector's code would otherwise be the same in every file, and a
     researcher who knows which sectors did well could pick them out by
-    number. After the shuffle a code says only which rows belong together:
-    the same rows share a code as before, which code it is depends on
-    ``seed`` like the ticker ids do, and a missing label stays missing.
+    number. After the shuffle the number itself says nothing: the same rows
+    share a code as before, which code it is depends on ``seed`` like the
+    ticker ids do, and a missing label stays missing. What the shuffle
+    cannot hide is what a group looks like (how many companies it has, how
+    they move), so code can still tell groups apart by their data; that is
+    left to the researcher's rules and the auditor, as with the ticker ids.
     """
     present = [name for name in LABEL_COLUMNS if name in prices.columns]
     if not present:
