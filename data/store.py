@@ -167,6 +167,20 @@ def remove_fundamentals(directory: Path | None = None) -> bool:
     return found
 
 
+def has_dollar_volume(directory: Path | None = None) -> bool:
+    """Whether the cached prices say how much each stock is traded (``dollar_volume``).
+
+    Reads the names of the columns only, not the prices.
+    """
+    import pyarrow.parquet as parquet
+
+    path = (data_dir() if directory is None else Path(directory)) / PRICES_FILE
+    try:
+        return DOLLAR_VOLUME_COLUMN in parquet.read_schema(path).names
+    except (OSError, ValueError):  # no cache, or a file that is not a parquet table
+        return False
+
+
 def read_meta(directory: Path | None = None) -> dict:
     """What ``meta.json`` says about the cache, or an empty dict if it is missing or unreadable."""
     path = (data_dir() if directory is None else Path(directory)) / META_FILE

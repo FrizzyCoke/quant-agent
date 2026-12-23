@@ -918,9 +918,13 @@ tests train the PyTorch example and are skipped when PyTorch is not installed.
 ### A stock list that changes over time
 
 On a cache built by `python -m data.sharadar` (see the main README), the stock
-list is not fixed: each month it is the 500 most traded US stocks as of that
+list is not fixed: each month it is the 1,500 most traded US stocks as of that
 month, including companies that later failed. The prices then have one more
-column, `in_universe`, which is True on the days a ticker is on the list.
+column, `in_universe`, which is True on the days a ticker is on the list, and
+a column `dollar_volume`, which says how much each stock is traded (the median
+dollars a day over the year before the last month end). The referee charges a
+trading cost per stock that depends on it, and the researcher, the auditor and
+the report are told the rule (`referee/costs.py`).
 
 The harness applies the list. It does not rely on the strategy code to do so:
 

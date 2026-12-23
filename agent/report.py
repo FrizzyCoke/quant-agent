@@ -762,6 +762,14 @@ def _dev_periods_line(session: Session) -> str:
     )
 
 
+def costs_line(session: Session) -> str:
+    """What a trade costs in this session's backtests, for the head of the report."""
+    note = session.backend.cost_note
+    if not note:
+        return "the same for every stock (the referee's flat rate per dollar traded)."
+    return f"by stock: {note}."
+
+
 def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
     cfg, splits, budget = session.config, session.splits, session.budget
     outcome = outcome or {}
@@ -788,6 +796,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
         f"- Book: {rules_text(cfg.book, None)}. Baseline: {baseline_label(baseline, cfg.book)}.",
         f"- Company financials: {financials_line(session)}",
+        f"- Trading costs: {costs_line(session)}",
         f"- Splits: {splits.describe()}",
         f"- Dev periods: {_dev_periods_line(session)}",
         f"- Model: {cfg.model}",

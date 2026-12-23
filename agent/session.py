@@ -165,6 +165,9 @@ class Session:
                 # ranked with a long-short one. (The long-short tag is left
                 # as it was before a session had a book.)
                 header.append(f"book={self.config.book}")
+            if self.backend.cost_note:
+                # Results scored under another cost rule are not comparable.
+                header.append(self.backend.cost_note)
             digest.update("|".join(header).encode())
             dates = pd.DatetimeIndex(prices.index.get_level_values("date")).as_unit("ns")
             digest.update(dates.asi8.tobytes())

@@ -18,16 +18,23 @@ What this builds
 ----------------
 * **A tradable list that changes over time.** On the last trading day of each
   month, every US common stock is ranked by its median daily dollar volume
-  (close x volume) over the year before. The top ``--size`` (default 500) are
-  the tradable universe for the following month. Only data up to the ranking
-  day is used, so the list for a month is known before the month begins.
-* **A watchlist, for history.** A stock that enters the top 500 needs earlier
+  (close x volume) over the year before. The top ``--size`` (default 1,500)
+  are the tradable universe for the following month. Only data up to the
+  ranking day is used, so the list for a month is known before the month
+  begins. The largest 500 or so are the companies everyone follows; the next
+  thousand are smaller, followed by fewer people, and cost more to trade.
+* **A watchlist, for history.** A stock that enters the list needs earlier
   prices for its features. Showing all of its earlier prices would leak: a row
   would be in the table because of what the stock did later. So a ticker comes
   into view the day after it first ranks in the top ``--watchlist`` (default
-  twice the size), stays in view until it stops trading, and is tradable only
-  while it is in the top ``--size``. Everything in the table on a given day is
-  there because of data from before that day.
+  500 more than the size), stays in view until it stops trading, and is
+  tradable only while it is in the top ``--size``. Everything in the table on
+  a given day is there because of data from before that day.
+* **How much each stock is traded.** The number each ranking used is kept in
+  the column ``dollar_volume``: the median dollars traded per day over the
+  year before the last month end. It is the same all month and known before
+  the month begins. The referee's trading costs depend on it
+  (referee/costs.py): a trade in a thinly traded stock costs more.
 * **Total-return prices.** Open, high, low and close are adjusted for splits,
   cash dividends and spinoffs; volume for splits.
 * **A final loss for companies that failed.** A stock that stops trading is
@@ -38,9 +45,9 @@ What this builds
   Shumway (1997, "The Delisting Bias in CRSP Data") for such delistings; it is
   a convention, not an observed price.
 
-The result is written to the usual cache (``data.store``), with one more
-column, ``in_universe``. The loader, the referee and the research agent read
-it from there.
+The result is written to the usual cache (``data.store``), with two more
+columns, ``in_universe`` and ``dollar_volume``. The loader, the referee and
+the research agent read it from there.
 
 Company financials
 ------------------
@@ -117,8 +124,12 @@ _MAX_PAGES = 20
 SOURCE = "Sharadar"
 
 DEFAULT_START = "2007-01-01"  # three years before the first split, for long lookbacks
-DEFAULT_SIZE = 500
-WATCHLIST_FACTOR = 2
+DEFAULT_SIZE = 1500
+# The watchlist is this many ranks longer than the list. A longer one adds
+# rows (the whole panel is in memory in every training run) and hardly any
+# history: a stock that climbs onto the list was near it for months before,
+# and a newly listed one has no earlier prices whatever the watchlist.
+WATCHLIST_EXTRA = 500
 # Raw prices are read from this long before ``start``: a year to rank on, and
 # a year in which the watchlist fills up.
 LEAD_IN = pd.Timedelta(days=730)
@@ -488,6 +499,53 @@ def month_end_positions(calendar: pd.DatetimeIndex) -> np.ndarray:
     return np.flatnonzero(months[1:] != months[:-1])
 
 
+def _rank_month_ends(
+    dollar_volume: pd.DataFrame, window: int, min_days: int, alive_days: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The month-end rankings: their positions in the calendar, and what each ranks on.
+
+    The second value has one row per ranking and one column per ticker: the
+    ticker's median dollar volume over the ``window`` days up to the ranking
+    day, NaN for a ticker that is not ranked that month.
+    """
+    values = dollar_volume.to_numpy(dtype="float32")
+    ends = month_end_positions(dollar_volume.index)
+    medians = np.full((len(ends), values.shape[1]), np.nan)
+    for k, end in enumerate(ends):
+        block = values[max(0, end - window + 1) : end + 1]
+        present = np.isfinite(block)
+        ranked = (present.sum(axis=0) >= min_days) & present[-alive_days:].any(axis=0)
+        if ranked.any():
+            medians[k, ranked] = np.nanmedian(block[:, ranked], axis=0)
+    return ends, medians
+
+
+def _lists(
+    ends: np.ndarray, medians: np.ndarray, n_days: int, size: int, watchlist: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``member`` and ``in_view`` of ``point_in_time_universe``, as arrays."""
+    n_tickers = medians.shape[1]
+    member = np.zeros((n_days, n_tickers), dtype=bool)
+    in_view = np.zeros((n_days, n_tickers), dtype=bool)
+    seen = np.zeros(n_tickers, dtype=bool)
+    for k, end in enumerate(ends):
+        ranked = np.isfinite(medians[k])
+        if ranked.any():
+            median = np.where(ranked, medians[k], -np.inf)
+            # Stable sort: equal volumes are ordered by ticker, so a rebuild
+            # from the same files gives the same list.
+            rank = np.empty(n_tickers, dtype=np.int64)
+            rank[np.argsort(-median, kind="stable")] = np.arange(n_tickers)
+            seen |= ranked & (rank < watchlist)
+            top = ranked & (rank < size)
+        else:
+            top = np.zeros(n_tickers, dtype=bool)
+        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
+        member[end + 1 : until + 1] = top
+        in_view[end + 1 : until + 1] = seen
+    return member, in_view
+
+
 def point_in_time_universe(
     dollar_volume: pd.DataFrame,
     size: int,
@@ -515,35 +573,45 @@ def point_in_time_universe(
     """
     if not 1 <= size <= watchlist:
         raise ValueError(f"need 1 <= size <= watchlist, got size={size}, watchlist={watchlist}")
-    values = dollar_volume.to_numpy(dtype="float32")
-    n_days, n_tickers = values.shape
-    member = np.zeros((n_days, n_tickers), dtype=bool)
-    in_view = np.zeros((n_days, n_tickers), dtype=bool)
-    seen = np.zeros(n_tickers, dtype=bool)
-    ends = month_end_positions(dollar_volume.index)
-    for k, end in enumerate(ends):
-        block = values[max(0, end - window + 1) : end + 1]
-        present = np.isfinite(block)
-        ranked = (present.sum(axis=0) >= min_days) & present[-alive_days:].any(axis=0)
-        if ranked.any():
-            median = np.full(n_tickers, -np.inf)
-            median[ranked] = np.nanmedian(block[:, ranked], axis=0)
-            # Stable sort: equal volumes are ordered by ticker, so a rebuild
-            # from the same files gives the same list.
-            rank = np.empty(n_tickers, dtype=np.int64)
-            rank[np.argsort(-median, kind="stable")] = np.arange(n_tickers)
-            seen |= ranked & (rank < watchlist)
-            top = ranked & (rank < size)
-        else:
-            top = np.zeros(n_tickers, dtype=bool)
-        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
-        member[end + 1 : until + 1] = top
-        in_view[end + 1 : until + 1] = seen
+    ends, medians = _rank_month_ends(dollar_volume, window, min_days, alive_days)
+    member, in_view = _lists(ends, medians, len(dollar_volume), size, watchlist)
 
     def frame(table: np.ndarray) -> pd.DataFrame:
         return pd.DataFrame(table, index=dollar_volume.index, columns=dollar_volume.columns)
 
     return frame(member), frame(in_view)
+
+
+def ranked_dollar_volume(
+    dollar_volume: pd.DataFrame,
+    *,
+    window: int = RANK_WINDOW,
+    min_days: int = RANK_MIN_DAYS,
+    alive_days: int = ALIVE_DAYS,
+) -> pd.DataFrame:
+    """How much each ticker is traded, as it was known on each day: dates x tickers.
+
+    The value on a day is the number the last ranking before it used: the
+    ticker's median daily dollar volume over the ``window`` days up to the
+    last trading day of the month before (see ``point_in_time_universe``). So
+    it is the same all month and depends only on data dated before the day.
+    NaN where the ticker was not ranked that month, and before the first
+    ranking.
+    """
+    ends, medians = _rank_month_ends(dollar_volume, window, min_days, alive_days)
+    return _spread_over_days(ends, medians, dollar_volume.index, dollar_volume.columns)
+
+
+def _spread_over_days(
+    ends: np.ndarray, medians: np.ndarray, calendar: pd.DatetimeIndex, tickers: pd.Index
+) -> pd.DataFrame:
+    """The rankings' medians as a dates x tickers table: each day has its last ranking's."""
+    n_days = len(calendar)
+    table = np.full((n_days, len(tickers)), np.nan, dtype="float32")
+    for k, end in enumerate(ends):
+        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
+        table[end + 1 : until + 1] = medians[k]
+    return pd.DataFrame(table, index=calendar, columns=tickers)
 
 
 # --- the price panel ------------------------------------------------------------
@@ -554,6 +622,7 @@ def read_bars(
     start: pd.Timestamp,
     *,
     split_close: bool = False,
+    known_volume: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Adjusted daily bars of every (day, ticker) that is in view, from ``start`` on.
 
@@ -561,12 +630,21 @@ def read_bars(
     ``in_universe``, and counts of the rows that were repaired or dropped.
     With ``split_close`` the table has one more column, ``SPLIT_CLOSE``: the
     close adjusted for splits only, which the financials need and the cache
-    does not store.
+    does not store. With ``known_volume`` (the table of
+    ``ranked_dollar_volume``, on the same days and tickers as ``in_view``) it
+    has the column ``dollar_volume``.
     """
     calendar = in_view.index
-    kept = in_view.columns[in_view.to_numpy().any(axis=0)]
+    in_any = in_view.to_numpy().any(axis=0)
+    kept = in_view.columns[in_any]
     in_view_at = in_view[kept].to_numpy()
     member_at = member[kept].to_numpy()
+    if known_volume is not None:
+        if not (
+            known_volume.index.equals(calendar) and known_volume.columns.equals(member.columns)
+        ):
+            raise ValueError("known_volume must be on the days and tickers of the stock list")
+        volume_at = known_volume.to_numpy()[:, in_any]
     start_day = np.datetime64(pd.Timestamp(start).date(), "D")
     notes = {"rows_without_price": 0, "rows_off_calendar": 0, "open_high_low_filled": 0}
     pieces = []
@@ -601,6 +679,8 @@ def read_bars(
         bars["close"] = adjusted
         bars["volume"] = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
         bars[store.UNIVERSE_COLUMN] = member_at[position, code]
+        if known_volume is not None:
+            bars[store.DOLLAR_VOLUME_COLUMN] = volume_at[position, code].astype("float64")
         if split_close:
             bars[SPLIT_CLOSE] = close.astype("float32")
         piece = pd.DataFrame(bars)
@@ -674,6 +754,10 @@ def add_delisting_bars(
             "close": price.to_numpy(),
             "volume": 0.0,
             store.UNIVERSE_COLUMN: False,
+            # The stock is no longer traded on an exchange. With no volume
+            # known, selling what is left of a position pays the referee's
+            # highest rate (see referee/costs.py).
+            store.DOLLAR_VOLUME_COLUMN: np.nan,
         },
         index=pd.MultiIndex.from_arrays(
             [pd.DatetimeIndex(ended["bar_date"]), ended["ticker"]], names=store.INDEX_NAMES
@@ -703,22 +787,38 @@ def build(
     before it is saved.
     """
     start_stamp = pd.Timestamp(start)
-    watchlist = WATCHLIST_FACTOR * size if watchlist is None else watchlist
+    watchlist = size + WATCHLIST_EXTRA if watchlist is None else watchlist
     stocks = find_raw(directory, "stocks")
     tickers = eligible_tickers(find_raw(directory, "tickers"), categories)
     print(f"ranking {len(tickers):,} US common stocks by dollar volume ...", flush=True)
     volume = daily_dollar_volume(stocks, tickers, start_stamp - LEAD_IN)
     volume = volume.loc[trading_days(volume)]
-    member, in_view = point_in_time_universe(volume, size, watchlist)
+    if not 1 <= size <= watchlist:
+        raise ValueError(f"need 1 <= size <= watchlist, got size={size}, watchlist={watchlist}")
+    # One pass over the month ends gives the two lists and the dollar volume
+    # each ranking used, which is stored with the prices.
+    calendar, names = volume.index, volume.columns
+    ends, medians = _rank_month_ends(volume, RANK_WINDOW, RANK_MIN_DAYS, ALIVE_DAYS)
     del volume
+    lists = _lists(ends, medians, len(calendar), size, watchlist)
+    member, in_view = (pd.DataFrame(table, index=calendar, columns=names) for table in lists)
+    known_volume = _spread_over_days(ends, medians, calendar, names)
     print("reading the prices of the stocks in view ...", flush=True)
-    prices, notes = read_bars(stocks, member, in_view, start_stamp, split_close=split_close)
-    calendar = member.index
+    prices, notes = read_bars(
+        stocks, member, in_view, start_stamp, split_close=split_close, known_volume=known_volume
+    )
+    del known_volume
     delistings = read_delistings(find_raw(directory, "actions"), prices.index.unique("ticker"))
     prices, losses = add_delisting_bars(prices, delistings, calendar)
 
     dates = prices.index.get_level_values("date")
     tradable_per_day = prices[store.UNIVERSE_COLUMN].groupby(level="date").sum()
+    # How much the stocks on the list are traded, before the test period: per
+    # day the least and the middle one, then the median of those over the days.
+    on_list = prices.loc[
+        prices[store.UNIVERSE_COLUMN].to_numpy() & (dates < TEST_START), store.DOLLAR_VOLUME_COLUMN
+    ]
+    per_day = on_list.groupby(level="date").agg(["min", "median"]).median()
     # Details are given for the open period only, as in data/download.py: a
     # build must not show anyone what happened in the sealed test period.
     open_losses = losses[losses["bar_date"] < TEST_START]
@@ -733,6 +833,8 @@ def build(
         "tickers_before_test": int(prices[dates < TEST_START].index.unique("ticker").size),
         "tradable_per_day_median": float(tradable_per_day.median()),
         "tradable_per_day_min": int(tradable_per_day.min()),
+        "dollar_volume_least_traded": _dollars(per_day["min"]),
+        "dollar_volume_middle": _dollars(per_day["median"]),
         "delisting_returns": dict(DELISTING_RETURNS),
         "final_losses_before_test": {
             action: sorted(group["ticker"])
@@ -741,6 +843,11 @@ def build(
         "repairs": notes,
     }
     return prices, summary
+
+
+def _dollars(value) -> float | None:
+    """A dollar amount for meta.json: a plain number, or None when there is none."""
+    return float(value) if np.isfinite(value) else None
 
 
 # --- company financials ---------------------------------------------------------
@@ -1037,13 +1144,18 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
     )
     split_close = prices.pop(SPLIT_CLOSE)
     before_test = prices.index.get_level_values("date") < TEST_START
+    cached = store.read_open_prices()
+    if store.DOLLAR_VOLUME_COLUMN not in cached.columns:
+        # A cache built before that column existed. Its prices and rows are
+        # what counts here, and the financials do not use the column.
+        prices = prices.drop(columns=store.DOLLAR_VOLUME_COLUMN)
     # The open period is compared row by row. The sealed period is not read
     # here; the row count and the last day recorded when the cache was built
     # tell whether it is the same too.
     same_shape = all(
         meta.get(name) in (None, rebuilt[name]) for name in ("rows", "first_date", "last_date")
     )
-    if not same_shape or not same_prices(prices[before_test], store.read_open_prices()):
+    if not same_shape or not same_prices(prices[before_test], cached):
         print(
             f"The price files in {raw} do not give the prices that are in the cache: they "
             "were downloaded again, or changed, since the cache was built. The financials "
@@ -1090,6 +1202,12 @@ def format_summary(summary: dict, max_names: int = 12) -> str:
         f"tradable stocks per day: median {summary['tradable_per_day_median']:.0f}, "
         f"fewest {summary['tradable_per_day_min']}",
     ]
+    least, middle = summary["dollar_volume_least_traded"], summary["dollar_volume_middle"]
+    if least is not None and middle is not None:
+        lines.append(
+            f"dollars traded a day, on a typical day before the test period: ${least:,.0f} for "
+            f"the least traded stock on the list, ${middle:,.0f} for the one in the middle"
+        )
     for action, names in summary["final_losses_before_test"].items():
         shown = ", ".join(names[:max_names]) + (", ..." if len(names) > max_names else "")
         lines.append(
@@ -1110,13 +1228,16 @@ def main(argv=None) -> int:
         "--start", default=DEFAULT_START, help=f"first date (default {DEFAULT_START})"
     )
     parser.add_argument(
-        "--size", type=int, default=DEFAULT_SIZE, help=f"tradable stocks (default {DEFAULT_SIZE})"
+        "--size",
+        type=int,
+        default=DEFAULT_SIZE,
+        help=f"tradable stocks (default {DEFAULT_SIZE:,}; 500 is the list of earlier versions)",
     )
     parser.add_argument(
         "--watchlist",
         type=int,
         default=None,
-        help=f"stocks kept in view for their history (default {WATCHLIST_FACTOR} x size)",
+        help=f"stocks kept in view for their history (default size + {WATCHLIST_EXTRA})",
     )
     parser.add_argument(
         "--raw-dir", type=Path, default=None, help="where the downloaded files are kept"

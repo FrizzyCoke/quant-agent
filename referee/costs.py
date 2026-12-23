@@ -74,6 +74,16 @@ SPREAD_CAP_BPS = 50.0  # half the spread is never taken to be more than this
 MAX_BPS = BASE_BPS + SPREAD_CAP_BPS
 
 
+def describe() -> str:
+    """The rule in one sentence, for whoever reads a result scored with it."""
+    return (
+        f"every trade pays {BASE_BPS:g} bps of the dollars traded plus half the stock's "
+        "bid-ask spread, estimated from how much the stock is traded as "
+        f"{SPREAD_AT_REFERENCE_BPS:g} bps x sqrt(${REFERENCE_DOLLAR_VOLUME / 1e6:g} million / "
+        f"dollar_volume) and at most {SPREAD_CAP_BPS:g} bps (1 bp = 0.01%)"
+    )
+
+
 def cost_bps(dollar_volume):
     """The cost in bps of trading a dollar of a stock with this daily dollar volume.
 
