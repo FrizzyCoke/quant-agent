@@ -160,6 +160,8 @@ BODY = "def build_features(prices):\n    return prices\n"
         "import torch.distributed",
         "import torch\ntorch.ops.load_library('x.so')",
         "from torch import _C",
+        "import torch\nnet = torch.hub.load('someone/models', 'net')",
+        "from torch.autograd import profiler",
         "import torch\nnet = torch.nn.Linear(2, 1)\nnet.eval('1')",
         "import pandas as pd\ndef f(df):\n    return df.eval('a + b')",
     ],

@@ -91,6 +91,7 @@ BANNED_MODULE_PARTS = frozenset(
         "classes",
         "ops",
         "fx",
+        "profiler",
         "_C",
     }
 )
