@@ -34,7 +34,7 @@ from .interfaces import BackendError
 from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
-from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
+from .runner import DEV_PREDICTIONS, ID_ORDER, VALIDATION_PREDICTIONS
 from .session import Session
 from .strategy_check import StrategyError, check_source
 
@@ -556,6 +556,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
     }
     train_info["duration_s"] = duration
+    # How the hidden ids were dealt out, for whoever fits this run again.
+    train_info["id_order"] = ID_ORDER
     if ok:
         # Phase two: the same on validation, period by period, in a process
         # and a folder of its own. Whatever happens there is kept for

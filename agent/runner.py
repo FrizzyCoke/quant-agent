@@ -774,6 +774,15 @@ def smooth_scores(scores: pd.Series, halflife: float) -> pd.Series:
     return smoothed.reindex(scores.index).where(scores.notna())
 
 
+# How the hidden ids are dealt out. "keyed": by a keyed hash of each name, so
+# that the order of two names does not depend on the others. "whole_list": one
+# shuffle of the whole list, which is how runs were made before the daily
+# predictions needed the other; kept so that such a run can be fitted again
+# exactly as it was.
+ID_ORDER = "keyed"
+ID_ORDERS = (ID_ORDER, "whole_list")
+
+
 def shuffled_places(names: list[Any], seed: int, kind: str = "ticker") -> np.ndarray:
     """A place for each name, 0 to n-1, in an order decided by ``seed``.
 
@@ -789,7 +798,9 @@ def shuffled_places(names: list[Any], seed: int, kind: str = "ticker") -> np.nda
     return places
 
 
-def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[str, str]]:
+def hide_tickers(
+    prices: pd.DataFrame, seed: int, id_order: str = ID_ORDER
+) -> tuple[pd.DataFrame, dict[str, str]]:
     """Relabel tickers with opaque ids. Returns the panel and the way back.
 
     Which ticker gets which id is a shuffle decided by ``seed``, which the
@@ -804,19 +815,27 @@ def hide_tickers(prices: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, dict[st
     one in which the order of two tickers does not depend on which other
     tickers the panel holds (``shuffled_places``): a stock that is added to
     the data later slots in between the others without moving them, and a
-    model fitted again on the same rows comes out the same.
+    model fitted again on the same rows comes out the same. ``id_order``
+    ``"whole_list"`` is the shuffle runs were made with before that
+    (``ID_ORDERS``), for fitting such a run again as it was.
     """
+    if id_order not in ID_ORDERS:
+        raise ValueError(f"id_order must be one of {ID_ORDERS}, got {id_order!r}")
     tickers = sorted(prices.index.get_level_values("ticker").unique())
-    order = shuffled_places(tickers, seed)
+    if id_order == ID_ORDER:
+        order = shuffled_places(tickers, seed)
+    else:
+        order = np.random.default_rng(seed).permutation(len(tickers))
     width = max(3, len(str(len(tickers))))
     alias = {
         ticker: f"id{position:0{width}d}" for ticker, position in zip(tickers, order, strict=True)
     }
     hidden = prices.rename(index=alias, level="ticker").sort_index()
-    return hide_labels(hidden, seed), {hidden_id: ticker for ticker, hidden_id in alias.items()}
+    way_back = {hidden_id: ticker for ticker, hidden_id in alias.items()}
+    return hide_labels(hidden, seed, id_order), way_back
 
 
-def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
+def hide_labels(prices: pd.DataFrame, seed: int, id_order: str = ID_ORDER) -> pd.DataFrame:
     """Reshuffle the codes of the sector and industry columns, when the panel has them.
 
     A sector's code would otherwise be the same in every file, and a
@@ -833,11 +852,14 @@ def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
     if not present:
         return prices
     prices = prices.copy()
-    for name in present:
+    for position, name in enumerate(present):
         values = prices[name].to_numpy(dtype="float64")
         known = ~np.isnan(values)
         codes = np.unique(values[known])
-        shuffled = shuffled_places([repr(float(code)) for code in codes], seed, name)
+        if id_order == ID_ORDER:
+            shuffled = shuffled_places([repr(float(code)) for code in codes], seed, name)
+        else:
+            shuffled = np.random.default_rng([seed, position + 1]).permutation(len(codes))
         values[known] = shuffled[np.searchsorted(codes, values[known])]
         prices[name] = values.astype(prices[name].dtype)
     return prices
@@ -982,7 +1004,9 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
 
     # From here on every ticker is an opaque id; the real names come back
     # only when the scores are written, after the strategy code has finished.
-    prices, real_ticker = hide_tickers(pd.read_parquet(job["prices_path"]), ticker_seed)
+    prices, real_ticker = hide_tickers(
+        pd.read_parquet(job["prices_path"]), ticker_seed, str(job.get("id_order") or ID_ORDER)
+    )
     if phase == "dev":
         # Everything after dev is dropped before any strategy code runs:
         # whatever this process reports, an error message included, cannot

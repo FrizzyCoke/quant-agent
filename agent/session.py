@@ -18,6 +18,15 @@ from .interfaces import Backend, BackendError, ColumnGroup, load_backend
 from .research_log import ResearchLog
 
 
+def _listed_folders(path: Path) -> list[Path]:
+    """The folders named in ``path``, one to a line. None when there is no such file."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [Path(line) for line in lines if line.strip()]
+
+
 @dataclass
 class Session:
     config: AgentConfig
@@ -266,6 +275,9 @@ class Session:
             *self.config.protected_dirs,
             self.config.state_dir,
             self.config.memory_dir,
-            # The daily predictions, with real ticker names and today's dates.
+            # The daily predictions, with real ticker names and today's dates,
+            # and the folders their prices are kept in (written down by
+            # agent/predict.py), which hold the sealed period.
             self.config.predictions_dir,
+            *_listed_folders(self.config.predictions_dir / "price_folders.txt"),
         ]

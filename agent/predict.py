@@ -106,7 +106,7 @@ from .runner import (
 )
 from .session import Session
 from .settings import SettingsError, find_settings, load_settings
-from .training import PACKAGE_PARENT, _private_dirs, _run_phase, ticker_seed
+from .training import CUT_SHORT, PACKAGE_PARENT, _private_dirs, _run_phase, ticker_seed
 
 RECORD_FILE = "record.jsonl"
 FOLLOWING_FILE = "following.json"
@@ -117,6 +117,10 @@ EARLIER_DIR = "earlier"
 # Under the workspace's state folder: the copy of the prices the fits read and
 # their working files. Removed when the command ends, however it ends.
 WORK_DIR = "live"
+PENDING_DIR = "pending"  # a choice of model on its way into the record
+PRICE_FOLDERS_FILE = "price_folders.txt"
+LOCK_FILE = "predict.lock"
+OLD_ID_ORDER = "whole_list"
 PICKS_COLUMNS = ("ticker", "score", "rank", "weight", "previous_weight", "action")
 FORMAT_VERSION = 1
 
@@ -247,8 +251,16 @@ def verify_record(pred_dir: Path) -> tuple[list[str], list[str]]:
     """
     problems: list[str] = []
     remarks: list[str] = []
+    if (pred_dir / PENDING_DIR).is_dir():
+        remarks.append(
+            "a change of model was interrupted (the computer stopped in the middle of it). "
+            "`python -m agent.predict --repair`, or the next daily run, finishes or drops it; "
+            "until then the description of the model may not match the record"
+        )
     path = pred_dir / RECORD_FILE
     if not path.is_file():
+        if (pred_dir / FOLLOWING_FILE).is_file():
+            problems.append(f"{FOLLOWING_FILE} is there, but no line of the record chose a model")
         return problems, ["there is no record yet"]
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):
@@ -289,6 +301,9 @@ def verify_record(pred_dir: Path) -> tuple[list[str], list[str]]:
         last_date = max(last_date, day)
         name = str(entry.get("picks_file"))
         named.add(Path(name).name)
+        if name != f"{PICKS_DIR}/{day}.csv":
+            problems.append(f"line {number}: {name} is not where the picks of {day} are kept")
+            continue
         file = pred_dir / name
         if not file.is_file():
             problems.append(f"line {number}: the picks file {name} is missing")
@@ -337,24 +352,32 @@ def verify_record(pred_dir: Path) -> tuple[list[str], list[str]]:
     return problems, remarks
 
 
-def repair_record(pred_dir: Path, now: datetime) -> list[str]:
-    """Take off the end of a record that a crash left unfinished. Returns what was done.
+def repair_record(pred_dir: Path, now: datetime) -> tuple[list[str], bool]:
+    """Take off the end of a record that a crash left unfinished.
+
+    Returns what was done, in words, and whether the record is whole after it.
 
     Two things a power cut can leave: a last line that was not written to
-    its end, and a last entry whose picks file never reached the disk. Each
-    is taken off, nothing else is touched, and a line saying so is added, so
-    that the record shows it was repaired. The bytes that are taken off are
-    kept beside the record.
+    its end, and a last entry whose picks file never reached the disk whole.
+    Each is taken off, nothing else is touched, and a line saying so is
+    added, so that the record shows it was repaired. What is taken off is
+    kept beside the record: the lines, and the picks file if there was one.
+
+    At most ONE day's entry goes, the last. A crash cannot leave more than
+    that, so more than that is not a repair, and a record with an earlier
+    day's file missing or changed stays a record with a problem.
     """
     path = pred_dir / RECORD_FILE
     if not path.is_file():
-        return ["There is no record to repair."]
+        return ["There is no record to repair."], not verify_record(pred_dir)[0]
     raw = path.read_bytes()
     lines = raw.split(b"\n")
     tail = lines.pop()  # what follows the last end of line: nothing, in a whole record
     lines = [line for line in lines if line]
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
     removed: list[bytes] = []
     why: list[str] = []
+    set_aside: Path | None = None
     if tail:
         removed.append(tail)
         why.append("an unfinished last line")
@@ -367,33 +390,59 @@ def repair_record(pred_dir: Path, now: datetime) -> list[str]:
             removed.append(lines.pop())
             why.append("a last line that could not be read")
             continue
-        file = pred_dir / str(entry.get("picks_file"))
-        if entry.get("kind") == "picks" and (
-            not file.is_file() or sha256(file.read_bytes()) != entry.get("picks_sha256")
-        ):
-            removed.append(lines.pop())
-            why.append(f"the entry of {entry.get('signal_date')}, whose picks file is not whole")
-            file.unlink(missing_ok=True)
-            continue
+        day = str(entry.get("signal_date"))
+        name = f"{PICKS_DIR}/{day}.csv"
+        # Only a file in the place this command keeps picks in is ever looked
+        # at or moved, whatever the line says.
+        if entry.get("kind") == "picks" and entry.get("picks_file") == name and _is_day(day):
+            file = pred_dir / name
+            whole = file.is_file() and sha256(file.read_bytes()) == entry.get("picks_sha256")
+            if not whole:
+                removed.append(lines.pop())
+                why.append(f"the entry of {day}, whose picks file is not whole")
+                if file.is_file():
+                    set_aside = pred_dir / f"record.removed-{stamp}.{day}.csv"
+                    os.replace(file, set_aside)
         break
     if not removed:
-        return ["The end of the record is whole: nothing was taken off."]
-    kept = pred_dir / f"record.removed-{now.strftime('%Y%m%dT%H%M%SZ')}.txt"
+        problems, _ = verify_record(pred_dir)
+        if problems:
+            return [
+                "The end of the record is whole, so nothing was taken off.",
+                f"The record has problems this cannot repair: {problems[0]}",
+            ], False
+        return ["The end of the record is whole: nothing was taken off."], True
+    kept = pred_dir / f"record.removed-{stamp}.txt"
     kept.write_bytes(b"\n".join(reversed(removed)) + b"\n")
     _write(path, b"".join(line + b"\n" for line in lines))
     append_entry(
         pred_dir,
-        {"kind": "repair", "saved_utc": _utc(now), "taken_off": why, "kept_in": kept.name},
+        {
+            "kind": "repair",
+            "saved_utc": _utc(now),
+            "taken_off": why,
+            "kept_in": kept.name,
+            "picks_kept_in": None if set_aside is None else set_aside.name,
+        },
     )
     done = [f"Taken off the record: {text}." for text in why]
     done.append(f"What was taken off is kept in {kept}.")
+    if set_aside is not None:
+        done.append(f"The picks file that did not match its entry is kept as {set_aside}.")
     problems, _ = verify_record(pred_dir)
     done.append(
         "The record is as it was written again."
         if not problems
         else f"The record still has problems that this cannot repair: {problems[0]}"
     )
-    return done
+    return done, not problems
+
+
+def _is_day(text: str) -> bool:
+    try:
+        return pd.Timestamp(text).strftime("%Y-%m-%d") == text
+    except (TypeError, ValueError):
+        return False
 
 
 def picks_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -563,6 +612,9 @@ def prepare_following(
                 "target": member.target,
                 "horizon": int(member.horizon),
                 "smooth_halflife": float(member.smooth_halflife or 0.0),
+                # How the hidden ticker ids were dealt out when it was trained
+                # (agent/runner.py): the rows of a fit are in that order.
+                "id_order": str((member.train or {}).get("id_order") or OLD_ID_ORDER),
             }
         )
     settings, settings_from = session_settings(log, record)
@@ -600,23 +652,31 @@ def commit_following(
     sources: dict[str, str],
     now: datetime,
 ) -> None:
-    """Make ``following`` the model of the record from here on."""
+    """Make ``following`` the model of the record from here on.
+
+    In three steps, so that a crash at any point leaves a folder the next
+    start can put right (``settle_pending``): the description and the code
+    are written to ``pending/``; the "follow" line is added to the record,
+    which is the moment the choice is made; then they are moved into place.
+    """
     old = read_following(pred_dir)
-    if old is not None:
-        # The model followed so far goes aside with its code, under its number.
-        aside = pred_dir / EARLIER_DIR / f"{int(old['segment']):02d}-{old['run']}"
-        aside.mkdir(parents=True, exist_ok=True)
-        if (pred_dir / MODEL_DIR).is_dir():
-            shutil.rmtree(aside / MODEL_DIR, ignore_errors=True)
-            shutil.move(str(pred_dir / MODEL_DIR), str(aside / MODEL_DIR))
-        shutil.copyfile(pred_dir / FOLLOWING_FILE, aside / FOLLOWING_FILE)
+    pending = pred_dir / PENDING_DIR
+    shutil.rmtree(pending, ignore_errors=True)
     for part in following["recipe"]["components"]:
-        _write(pred_dir / MODEL_DIR / part["file"], sources[part["run"]].encode("utf-8"))
+        _write(pending / MODEL_DIR / part["file"], sources[part["run"]].encode("utf-8"))
     following = {**following, "followed_since_utc": _utc(now)}
     # Keys in the order they were put in: a blend's members are combined in
     # the order of its weights, and the last digit of a sum depends on it.
     data = (json.dumps(following, indent=2) + "\n").encode()
-    _write(pred_dir / FOLLOWING_FILE, data)
+    _write(pending / FOLLOWING_FILE, data)  # last: with it, what is pending is whole
+    if old is not None:
+        # A copy of the model followed so far goes aside, under its number.
+        aside = pred_dir / EARLIER_DIR / f"{int(old['segment']):02d}-{old['run']}"
+        shutil.rmtree(aside, ignore_errors=True)
+        aside.mkdir(parents=True)
+        if (pred_dir / MODEL_DIR).is_dir():
+            shutil.copytree(pred_dir / MODEL_DIR, aside / MODEL_DIR)
+        shutil.copyfile(pred_dir / FOLLOWING_FILE, aside / FOLLOWING_FILE)
     append_entry(
         pred_dir,
         {
@@ -628,6 +688,42 @@ def commit_following(
             "replaces": None if old is None else old["run"],
         },
     )
+    settle_pending(pred_dir)
+
+
+def settle_pending(pred_dir: Path) -> str | None:
+    """Finish, or undo, a choice of model that a crash interrupted. Says which, if any.
+
+    What is in ``pending/`` becomes the followed model if the record's last
+    "follow" line names it by its fingerprint (the choice was made; only the
+    moving was left). Otherwise the choice never reached the record, and
+    what is pending is thrown away.
+    """
+    pending = pred_dir / PENDING_DIR
+    if not pending.is_dir():
+        return None
+    staged = pending / FOLLOWING_FILE
+    chosen = None
+    record = pred_dir / RECORD_FILE
+    if staged.is_file() and record.is_file():
+        for line in record.read_bytes().split(b"\n"):
+            try:
+                entry = json.loads(line) if line else None
+            except ValueError:
+                entry = None
+            if isinstance(entry, dict) and entry.get("kind") == "follow":
+                chosen = entry
+    done = None
+    if chosen is not None and chosen.get("following_sha256") == sha256(staged.read_bytes()):
+        if (pending / MODEL_DIR).is_dir():
+            shutil.rmtree(pred_dir / MODEL_DIR, ignore_errors=True)
+            os.replace(pending / MODEL_DIR, pred_dir / MODEL_DIR)
+        os.replace(staged, pred_dir / FOLLOWING_FILE)
+        done = f"the choice of {chosen.get('run')} was in the record and is now in place"
+    elif staged.is_file() or any(pending.iterdir()):
+        done = "a choice of model that never reached the record was dropped"
+    shutil.rmtree(pending, ignore_errors=True)
+    return done
 
 
 # --- the prices ---------------------------------------------------------------------
@@ -713,19 +809,49 @@ def update_live_data(live_dir: Path, research_dir: Path, groups: list[str]) -> l
     # The loader ends with 1 when it wrote the cache and its checks found
     # problems. Python ends with 1 as well when the loader crashed. What
     # tells them apart is whether a cache was written in this run.
-    try:
-        built = pd.Timestamp(store.read_meta(cache).get("built_at_utc"))
-        fresh = bool(built >= started)
-    except (TypeError, ValueError):
-        fresh = False
+    new_meta = store.read_meta(cache)
+    built = built_at(cache)
+    fresh = built is not None and built >= started
     if code not in (0, 1) or not fresh:
         raise PredictError(
             "the download or the build of the latest prices failed (see above), and the "
             f"prices in {cache} are not from this run. Nothing was saved for today."
         )
+    if code == 1 and new_meta.get("checks_ok") is not False:
+        # The prices were written and their checks passed, and the loader
+        # still ended with an error: it stopped in a later step.
+        raise PredictError(
+            "the loader stopped with an error after it had written the prices (see above). "
+            "Nothing was saved for today."
+        )
     if code == 1:
         return ["the loader's checks found problems in the downloaded prices"]
     return []
+
+
+def built_at(cache: Path) -> pd.Timestamp | None:
+    """When a price cache was built (UTC), if it says."""
+    from data import store
+
+    try:
+        built = pd.Timestamp(store.read_meta(cache).get("built_at_utc"))
+    except (TypeError, ValueError, OSError):
+        return None
+    if built is pd.NaT:
+        return None
+    return built.tz_localize("UTC") if built.tzinfo is None else built.tz_convert("UTC")
+
+
+def note_price_folder(pred_dir: Path, folder: Path) -> None:
+    """Remember where the latest prices are kept, for the sandbox of later research.
+
+    ``Session.protected_dirs`` reads this list: strategy code of a research
+    session in this workspace is kept out of these folders, wherever they are.
+    """
+    path = pred_dir / PRICE_FOLDERS_FILE
+    known = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    if str(folder) not in known:
+        _write(path, ("\n".join([*known, str(folder)]) + "\n").encode("utf-8"))
 
 
 # --- scores -------------------------------------------------------------------------
@@ -760,6 +886,7 @@ def _score_component(
         "target": part["target"],
         "horizon": part["horizon"],
         "smooth_halflife": part["smooth_halflife"],
+        "id_order": part.get("id_order") or OLD_ID_ORDER,
         "seed": 0,
         "n_jobs": max(1, min(4, os.cpu_count() or 1)),
         "splits": {
@@ -778,7 +905,17 @@ def _score_component(
     path = out_dir / LIVE_PREDICTIONS
     if not result.get("ok") or not path.is_file() or path.is_symlink():
         error = str(result.get("error") or "no scores were written")
-        raise PredictError(f"the model of {part['run']} could not be fitted: {error[:1500]}")
+        if result.get("error") and error != CUT_SHORT and not error.startswith("training timed"):
+            # Anything else is, or may quote, words of the strategy code,
+            # which had the latest prices in front of it. Only the kind of
+            # error is passed on, so that nothing of them leaves with it.
+            kind = str(result.get("error_type") or "a process that ended without a result")
+            error = (
+                f"the fit stopped ({kind[:60]}). The message is not shown, because the code "
+                "was looking at the latest prices. `python -m agent.run --rerun` runs the "
+                "same code on the research data, where its messages can be read."
+            )
+        raise PredictError(f"the model of {part['run']} could not be fitted: {error}")
     frame = pd.read_parquet(path)
     if list(frame.columns) != ["date", "ticker", "score"]:
         raise PredictError(f"unexpected score columns from {part['run']}: {list(frame.columns)}")
@@ -1265,7 +1402,6 @@ def _say(text: str = "") -> None:
 
 def run(args: argparse.Namespace, now: datetime | None = None) -> int:
     """The command. Returns 0 (saved in time, or nothing to do) or 1 (see ``main``)."""
-    from data import seal, store
 
     base = base_config(args)
     pred_dir = base.predictions_dir
@@ -1284,10 +1420,6 @@ def run(args: argparse.Namespace, now: datetime | None = None) -> int:
     if args.status:
         _say(status_text(pred_dir))
         return 0
-    if args.repair:
-        for text in repair_record(pred_dir, datetime.now(timezone.utc)):
-            _say(text)
-        return 0
     if args.switch and not args.run:
         raise PredictError("--switch goes with --run: name the run to follow from now on")
     if not base.log_path.is_file():
@@ -1295,6 +1427,42 @@ def run(args: argparse.Namespace, now: datetime | None = None) -> int:
             f"{base.workdir} is not a workspace with research in it (no research log). Name "
             "the folder you gave agent.run with --workdir."
         )
+    lock = _lock(base)
+    if lock is False:
+        raise PredictError(
+            "another `python -m agent.predict` is at work in this workspace. Nothing was "
+            "done; start again when it has finished."
+        )
+    try:
+        return _run_locked(args, base, pred_dir, now)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _lock(base: AgentConfig) -> Any:
+    """One command at a time per workspace. None when the system offers no lock."""
+    try:
+        from .keepgoing import SearchLock
+    except ImportError:  # the agent's extra packages are not installed
+        return None
+    lock = SearchLock(base.state_dir / LOCK_FILE)
+    return lock if lock.acquire() else False
+
+
+def _run_locked(
+    args: argparse.Namespace, base: AgentConfig, pred_dir: Path, now: datetime | None
+) -> int:
+    from data import seal, store
+
+    settled = settle_pending(pred_dir)
+    if settled:
+        _say(f"A change of model was interrupted last time: {settled}.")
+    if args.repair:
+        done, whole = repair_record(pred_dir, datetime.now(timezone.utc))
+        for text in done:
+            _say(text)
+        return 0 if whole else 1
     # Before anything is downloaded or read: this command works with the seal on.
     if os.environ.get(seal.UNSEAL_ENV_VAR):
         raise PredictError(
@@ -1352,14 +1520,15 @@ def run(args: argparse.Namespace, now: datetime | None = None) -> int:
 
     research_dir = Path(store.data_dir()).resolve()
     remarks: list[str] = []
+    kept_in: Path | None = None
     if data["demo"]:
         cache: Path | None = None
     elif args.data_dir is not None:
         if args.update:
             raise PredictError("--update fills the folder of --live-dir; leave out --data-dir")
-        cache = args.data_dir.resolve()
+        cache = kept_in = args.data_dir.resolve()
     else:
-        live_dir = (args.live_dir or _default_live_dir()).resolve()
+        live_dir = kept_in = (args.live_dir or _default_live_dir()).resolve()
         cache = live_dir / "cache"
         if args.update:
             remarks += update_live_data(live_dir, research_dir, data["groups"])
@@ -1390,8 +1559,12 @@ def run(args: argparse.Namespace, now: datetime | None = None) -> int:
                 research_dir,
                 remarks,
                 now,
+                None if cache is None else built_at(cache),
             )
         finally:
+            if kept_in is not None and kept_in != research_dir and pred_dir.is_dir():
+                # From now on research in this workspace is kept out of that folder.
+                note_price_folder(pred_dir, kept_in)
             # The working copy of the prices holds the sealed period. It goes,
             # with every score of a day other than the one that was saved.
             shutil.rmtree(work, ignore_errors=True)
@@ -1413,6 +1586,7 @@ def _predict(
     research_dir: Path,
     remarks: list[str],
     now: datetime | None,
+    built: pd.Timestamp | None = None,
 ) -> int:
     config = session.config
     data = following["data"]
@@ -1495,12 +1669,30 @@ def _predict(
             "unfinished prices of a day in progress, and a prediction made from them could "
             "not be made again. Nothing was saved; run again after the close."
         )
+    if built is not None and market_days.is_trading_day(day) and built < market_days.close_utc(day):
+        raise PredictError(
+            f"these prices were put together at {_local(built.to_pydatetime())}, before the "
+            f"close of their last day, {_iso(day)}. That day's row is from a day in progress, "
+            f"and a prediction made from it could not be made again. Nothing was saved; "
+            f"{how_to_update}."
+        )
     trade_date = market_days.next_trading_day(day)
     close = market_days.close_utc(trade_date)
     _say(
         f"The prices end on {_iso(day)}. Predictions from that close are for trading at the "
         f"close of {trade_date.isoformat()}."
     )
+
+    def nothing_new() -> int:
+        """The exit code when the day in the prices is one the record already has."""
+        if now < close:
+            return 0
+        _say(
+            f"MIND: the close they were for ({trade_date.isoformat()}) has passed and the "
+            f"prices hold no later day, so nothing was saved for today. To bring the "
+            f"prices up to date, {how_to_update}."
+        )
+        return 1
 
     already = next((e for e in recorded if e["signal_date"] == _iso(day)), None)
     if already is not None and not is_new:
@@ -1509,14 +1701,7 @@ def _predict(
             f"{'in time' if already.get('on_time') else 'late'}). Nothing was changed."
         )
         _say(f"See {pred_dir / str(already['picks_file'])}")
-        if now >= close:
-            _say(
-                f"MIND: the close they were for ({trade_date.isoformat()}) has passed and the "
-                f"prices hold no later day, so nothing was saved for today. To bring the "
-                f"prices up to date, {how_to_update}."
-            )
-            return 1
-        return 0
+        return nothing_new()
 
     prices_path = config.state_dir / WORK_DIR / "prices.parquet"
     shutil.rmtree(prices_path.parent, ignore_errors=True)
@@ -1576,15 +1761,20 @@ def _predict(
                 "Mind: this run was never scored on validation, so nothing says yet that it "
                 "works outside the dev period it was tuned on."
             )
+        older = [
+            part["run"]
+            for part in chosen["recipe"]["components"]
+            if part.get("id_order") == OLD_ID_ORDER
+        ]
+        if older:
+            _say(
+                f"Mind: {', '.join(older)} was trained before the hidden ticker ids were dealt "
+                "out so that they stay put when a stock is added to the data. It is fitted "
+                "here the way it was trained, so its scores can shift a little more than "
+                "another run's on a day the stock list changes. A run trained from now on "
+                "(`python -m agent.run --rerun`) does not have this."
+            )
         return chosen
-
-    if is_new and already is not None:
-        following = follow_from_here()
-        _say(
-            f"The predictions of {_iso(day)} were already saved by the model followed "
-            "before. The new model starts with the next day's prices."
-        )
-        return 0
 
     period = session.backend.live_period(day)
     _say(
@@ -1601,6 +1791,16 @@ def _predict(
         raise PredictError(
             f"the model gave no score to any tradable stock on {_iso(day)}. Nothing was saved."
         )
+    if is_new and already is not None:
+        # The day has its entry, from the model followed before, and a day
+        # has one entry. The new model was fitted and gave scores, which is
+        # what it takes to be followed; its first entry is the next day's.
+        following = follow_from_here()
+        _say(
+            f"The predictions of {_iso(day)} were already saved by the model followed "
+            "before. The new model starts with the next day's prices."
+        )
+        return nothing_new()
     history = earlier_scores(pred_dir, entries, segment, day)
     book = book_today(rules, history, today, facts)
     table = picks_table(today, book)

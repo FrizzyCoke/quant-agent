@@ -370,6 +370,8 @@ def test_nothing_is_scored_and_only_the_latest_day_is_kept(workdir, monkeypatch,
         f"predictions/picks/{DAY2}.csv",
         # Each read of the sealed prices, written down by the data layer.
         f"state/demo_cache/{store.TEST_ACCESS_LOG}",
+        # An empty file: one command at a time per workspace.
+        f"state/{predict.LOCK_FILE}",
     }
     # The working copy of the prices and the scores of earlier days are gone.
     assert not (workdir / "state" / predict.WORK_DIR).exists()
@@ -836,13 +838,17 @@ def test_update_builds_the_folder_with_the_research_caches_stock_list(
     live = tmp_path / "live"
     calls = []
 
-    def loader(code, writes_cache=True):
+    def loader(code, writes_cache=True, checks_ok=None):
         """Stands in for `python -m data.sharadar`: ends with ``code``."""
 
         def fake_run(command, cwd, env, check):
             calls.append((command, env[store.DATA_DIR_ENV_VAR]))
             if writes_cache:
-                meta = {"built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+                meta = {
+                    "built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+                    # As the loader writes it: False when its checks found problems.
+                    "checks_ok": code == 0 if checks_ok is None else checks_ok,
+                }
                 (live / "cache" / store.META_FILE).write_text(json.dumps(meta))
             return type("Done", (), {"returncode": code})()
 
@@ -896,8 +902,13 @@ def test_update_builds_the_folder_with_the_research_caches_stock_list(
     assert predict.update_live_data(live, research, []) == [
         "the loader's checks found problems in the downloaded prices"
     ]
-    # ... and so does a loader that crashed. Then the cache is not from this
-    # run, whatever was in the folder before, and nothing is predicted from it.
+    # ... and so does a loader that crashed. After it wrote the prices (in the
+    # financials, say), their checks had passed and it still ended with 1:
+    monkeypatch.setattr(predict.subprocess, "run", loader(1, checks_ok=True))
+    with pytest.raises(predict.PredictError, match="stopped with an error after it had written"):
+        predict.update_live_data(live, research, [])
+    # Before it wrote them, the cache is not from this run, whatever was in
+    # the folder before, and nothing is predicted from it.
     old = {"built_at_utc": "2026-12-01T00:00:00+00:00"}
     (live / "cache" / store.META_FILE).write_text(json.dumps(old))
     for code in (0, 1):
