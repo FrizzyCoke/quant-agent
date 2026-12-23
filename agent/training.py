@@ -16,6 +16,17 @@ from typing import Any
 
 import pandas as pd
 
+from referee.portfolio import check_rules
+
+from .book import (
+    MARKET_FILE,
+    MARKET_LABEL,
+    MARKET_PARAMS,
+    MARKET_RULES,
+    MARKET_SOURCE,
+    fingerprint_with_rules,
+    is_long_only,
+)
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
 from .modelspec import missing_packages, validate_params
@@ -82,6 +93,10 @@ class TrainRequest:
     smooth_halflife: float = 0.0
     hypothesis: str = ""
     baseline: bool = False
+    # Trade rules of its own for this run (referee/portfolio.py). None: the
+    # session's standard book. The researcher's train_model never sets this;
+    # the baseline and a rerun of a run that had rules do.
+    trade_rules: dict[str, Any] | None = None
 
 
 @dataclass
@@ -120,6 +135,11 @@ def _validate(request: TrainRequest) -> dict[str, Any]:
         raise RequestError("smooth_halflife must be a number of days")
     if not 0 <= smooth <= MAX_SMOOTH_HALFLIFE:
         raise RequestError(f"smooth_halflife must be between 0 and {MAX_SMOOTH_HALFLIFE:g}")
+    if request.trade_rules is not None:
+        try:
+            request.trade_rules = check_rules(request.trade_rules)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
     return params
 
 
@@ -339,6 +359,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         smooth,
         data_tag,
     )
+    if request.trade_rules is not None:
+        mark = fingerprint_with_rules(mark, request.trade_rules)
     previous = session.log.find_fingerprint(mark)
     if previous is not None:
         same_labels = (previous.target, previous.horizon) == (request.target, request.horizon)
@@ -440,6 +462,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         baseline=request.baseline,
         error=error,
         train=train_info,
+        trade_rules=request.trade_rules,
     )
     record = session.log.runs()[run_id]
     if ok:
@@ -491,6 +514,7 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         "dev",
         returns_path=fresh_returns_path(session.config, run_id, "dev"),
         start=session.dev_start(),
+        rules=record.trade_rules,
     )
     session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -513,6 +537,7 @@ def _restore_dev_returns(session: Session, record: RunRecord) -> None:
             "dev",
             returns_path=fresh_returns_path(session.config, record.run_id, "dev"),
             start=session.dev_start(),
+            rules=record.trade_rules,
         )
     except (BackendError, ValueError, KeyError, OSError, RuntimeError):
         pass  # the result on record stands; only the paired test goes without
@@ -533,6 +558,7 @@ def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         predictions,
         "validation",
         returns_path=fresh_returns_path(session.config, run_id, "validation"),
+        rules=record.trade_rules,
     )
     session.log.append("eval", run_id=run_id, split="validation", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -553,19 +579,40 @@ def prediction_similarity(session: Session, run_a: str, run_b: str) -> float | N
 
 
 def ensure_baseline(session: Session) -> RunRecord | None:
-    """Train 12-1 momentum once, outside the run budget, and score it on dev."""
+    """Train the session's baseline once, outside the run budget, and score it on dev.
+
+    In a buy-only session the baseline is the market: every stock on the list
+    held in equal amounts (see agent/book.py). In a long-short session it is
+    12-1 momentum. The momentum file is written to the sandbox either way: it
+    is the example the researcher starts from.
+    """
     target = session.config.sandbox_dir / BASELINE_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(BASELINE_SOURCE, encoding="utf-8")
-    request = TrainRequest(
-        strategy_file=BASELINE_FILE,
-        model="signal",
-        target="xs_demean",
-        horizon=session.config.horizon,
-        hypothesis="Baseline: 12-1 momentum, the benchmark to beat.",
-        baseline=True,
-    )
-    outcome = train(session, request, source=BASELINE_SOURCE)
+    if is_long_only(session.config.book):
+        (session.config.sandbox_dir / MARKET_FILE).write_text(MARKET_SOURCE, encoding="utf-8")
+        source = MARKET_SOURCE
+        request = TrainRequest(
+            strategy_file=MARKET_FILE,
+            model="signal",
+            params=dict(MARKET_PARAMS),
+            target="xs_demean",
+            horizon=session.config.horizon,
+            hypothesis=f"Baseline: {MARKET_LABEL}. The benchmark to beat.",
+            baseline=True,
+            trade_rules=dict(MARKET_RULES),
+        )
+    else:
+        source = BASELINE_SOURCE
+        request = TrainRequest(
+            strategy_file=BASELINE_FILE,
+            model="signal",
+            target="xs_demean",
+            horizon=session.config.horizon,
+            hypothesis="Baseline: 12-1 momentum, the benchmark to beat.",
+            baseline=True,
+        )
+    outcome = train(session, request, source=source)
     if not outcome.ok or outcome.record is None:
         return outcome.record
     record, _ = evaluate_run(session, outcome.record.run_id)

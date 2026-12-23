@@ -53,6 +53,9 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "train_timeout_s": ("train_timeout_s", _COUNT),
         "baseline": ("baseline", _SWITCH),
     },
+    "trading": {
+        "book": ("book", _TEXT),
+    },
     "data": {
         "universe": ("universe", _TEXT),
         "tickers": ("tickers", _NAMES),

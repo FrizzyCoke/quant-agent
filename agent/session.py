@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .book import is_long_only, standard_rules
 from .budget import BudgetTracker
 from .config import MIN_FIT_DAYS, AgentConfig, Period, Splits
 from .interfaces import Backend, BackendError, load_backend
@@ -34,6 +35,14 @@ class Session:
     _prices: pd.DataFrame | None = field(default=None, repr=False)
     _data_tag: str | None = field(default=None, repr=False)
     _dev_periods: tuple[Period, ...] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Every scoring of this session goes through its backend, so this is
+        # the one place that says which book a run without rules of its own
+        # is scored with.
+        # (A session that only reads a workspace's files has no backend.)
+        if self.backend is not None:
+            self.backend.default_rules = standard_rules(self.config.book)
 
     @classmethod
     def create(cls, config: AgentConfig, backend: Backend | None = None) -> Session:
@@ -138,6 +147,8 @@ class Session:
         last one, without changing a single date or row count, and a run
         trained on the old prices must not be handed back, or ranked, as if it
         had been made on the new ones.
+
+        It also covers the book of the session (``config.book``).
         """
         if self._data_tag is None:
             prices = self.prices()
@@ -149,6 +160,11 @@ class Session:
                 self.config.universe,
                 *map(str, columns),
             ]
+            if is_long_only(self.config.book):
+                # Another book is another exam: a buy-only result is never
+                # ranked with a long-short one. (The long-short tag is left
+                # as it was before a session had a book.)
+                header.append(f"book={self.config.book}")
             digest.update("|".join(header).encode())
             dates = pd.DatetimeIndex(prices.index.get_level_values("date")).as_unit("ns")
             digest.update(dates.asi8.tobytes())

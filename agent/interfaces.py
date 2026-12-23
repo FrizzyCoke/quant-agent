@@ -17,6 +17,9 @@ What it relies on:
   of metrics including ``valid`` and ``flags``. It accepts ``"dev"`` and
   ``"validation"``. Given ``returns_path=...`` it also saves the daily returns
   behind the metrics there, for ``referee.evaluate.read_daily_returns``.
+  Given ``rules=...`` (trade rules, see ``referee.portfolio``) it builds the
+  book those describe instead of its own, and the result has ``rules`` and
+  ``book``.
 * ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
   result has the keys ``train``, ``fit``, ``dev`` and ``validation``, and
   ``get_walk_forward()``, which lists the periods of ``dev`` and of
@@ -123,6 +126,11 @@ class Backend:
     fundamentals_source: str = ""
     fundamentals_columns: dict[str, str] = field(default_factory=dict)
     fundamentals_rule: str = ""
+    # The trade rules a run is scored with when it names none of its own: the
+    # standard book of the session (``agent.book.standard_rules``). None is
+    # the referee's own long-short book. Set by the session that uses this
+    # backend.
+    default_rules: dict[str, Any] | None = None
 
     @property
     def has_fundamentals(self) -> bool:
@@ -250,6 +258,7 @@ class Backend:
         split: str,
         returns_path: Path | None = None,
         start: str | None = None,
+        rules: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Score predictions on dev or on validation. There is no other split here.
 
@@ -260,6 +269,10 @@ class Backend:
         ``start`` is for dev only: the first day of the first dev period the
         session can use, when its prices begin too late for the earlier ones
         (``Session.dev_periods``). Validation is always scored whole.
+
+        ``rules`` are the trade rules that turn the scores into positions
+        (``referee/portfolio.py``). Without them the session's standard book
+        is used (``default_rules``).
         """
         first, end = self.window(split)
         later = start is not None and pd.Timestamp(start) != first
@@ -280,6 +293,9 @@ class Backend:
         extra: dict[str, Any] = {} if returns_path is None else {"returns_path": returns_path}
         if later:
             extra["start"] = first
+        rules = self.default_rules if rules is None else rules
+        if rules is not None:
+            extra["rules"] = rules
         raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")

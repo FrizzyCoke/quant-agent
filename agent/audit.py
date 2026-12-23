@@ -32,11 +32,13 @@ from functools import lru_cache
 from typing import Any
 
 from . import periods
+from .book import baseline_label, is_long_only, rules_text
 from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested
-from .research_log import RunRecord, latest_baseline, on_data, ranked
+from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
+from .traderules import book_lines, variants
 from .training import prediction_similarity
 
 # The three things the auditor is asked to judge, in the order they are shown.
@@ -392,10 +394,15 @@ def search_record(session: Session, record: RunRecord) -> SearchRecord:
     base = baseline.metric("sharpe") if baseline is not None else None
     if sharpe is not None and base is not None:
         found.dev_lead = sharpe - base
-    found.dev_allowance = luck_allowance(len(tries), int(record.metric("n_days") or 0))
     if baseline is not None:
         found.dev_test = lead_test(session, record, baseline, "dev")
         found.dev_best = best_of(session, tries, baseline, "dev")
+    # Buy-only books all move with the market: the error of a lead over it is
+    # the paired test's, far below that of a Sharpe ratio on its own.
+    lead_error = (
+        found.dev_test["se"] if found.dev_test is not None and is_long_only(cfg.book) else None
+    )
+    found.dev_allowance = luck_allowance(len(tries), int(record.metric("n_days") or 0), lead_error)
     own_code = _code_id(session, record.run_id)
     for other in runs.values():
         if other.run_id == record.run_id:
@@ -500,6 +507,24 @@ def _period_lines(session: Session, record: RunRecord, baseline: RunRecord | Non
     return lines
 
 
+def _traded(session: Session, record: RunRecord, runs: dict[str, RunRecord]) -> str:
+    """A run's trade rules in words and, when it shares its scores, with which runs."""
+    text = rules_text(session.config.book, record.trade_rules) + "."
+    family = variants(runs, record)
+    if record.based_on and record.based_on != record.run_id:
+        text += (
+            f" Nothing was trained for this run: it trades the stored scores of "
+            f"{record.based_on}, and the code and settings above are that run's."
+        )
+    if len(family) > 1:
+        text += (
+            f" {len(family)} sets of trade rules were scored on dev for these scores "
+            f"({', '.join(r.run_id for r in family)}); each is a try, and all are in the "
+            "search table below."
+        )
+    return text
+
+
 def _search_table(session: Session, record: RunRecord) -> list[str]:
     runs = on_data(session.log.runs(), session.data_tag())
     rows = list(runs.values())
@@ -520,6 +545,7 @@ def _search_table(session: Session, record: RunRecord) -> list[str]:
         mark = " (this run)" if other.run_id == record.run_id else ""
         name = other.run_id + (" (baseline)" if other.baseline else mark)
         settings = _given(other, MAX_TABLE_SETTINGS_CHARS).replace("|", "/")
+        settings += own_rules_note(other).replace("|", "/")
         lines.append(
             f"| {name} | {_code_id(session, other.run_id) or 'n/a'} | {other.model} | "
             f"{settings} | {other.target} | {other.horizon} | {other.smooth_halflife:g} | "
@@ -638,6 +664,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
     code = strip_commentary(run_source(session, record.run_id))
     noise = validation_noise(session, record, baseline)
     search = search_record(session, record)
+    runs = on_data(session.log.runs(), session.data_tag())
     info = record.train
     refit = info.get("validation_fit") or {}
     features = [str(name) for name in info.get("features") or []]
@@ -653,6 +680,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
         f"{_json(info.get('params_used') or record.params, MAX_SETTINGS_CHARS)}",
         f"- Label (built by the harness): {record.target}, {record.horizon}-day horizon",
         f"- Smoothing half-life applied to the scores: {record.smooth_halflife:g} days",
+        f"- How the scores are traded: {_traded(session, record, runs)}",
         # The names are the researcher's own words: quoted, so that one cannot
         # pass for a line of this file.
         f"- Features ({len(features)}): {json.dumps(features[:40])}",
@@ -697,12 +725,14 @@ def build_case(session: Session, record: RunRecord) -> Case:
     ]
     if baseline is not None:
         lines += [
-            f"- Baseline (12-1 momentum, run {baseline.run_id}) on dev: "
+            f"- Baseline ({baseline_label(baseline)}, run {baseline.run_id}) on dev: "
             f"{_referee_line(baseline, 'dev')}",
             f"- Baseline on validation: {_referee_line(baseline, 'validation')}",
         ]
     else:
         lines.append("- There is no baseline run to compare with.")
+    for split in ("dev", "validation"):
+        lines += [f"- On {split}. {line}" for line in book_lines(session, record, baseline, split)]
     lines += _period_lines(session, record, baseline)
 
     lines += ["", "## Noise yardsticks (arithmetic by the harness)", ""]

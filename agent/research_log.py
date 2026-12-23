@@ -81,6 +81,12 @@ class RunRecord:
     # The auditor's review (see agent/auditor.py). It is written after the
     # run was scored on validation, so the researcher never sees it either.
     audit: dict[str, Any] | None = None
+    # Trade rules of its own (see referee/portfolio.py), every key filled in.
+    # None: the run is scored with the standard book of its session.
+    trade_rules: dict[str, Any] | None = None
+    # For a run made by the trade_rules tool: the run whose stored scores it
+    # uses. Its own scores are a copy of that run's; only the rules differ.
+    based_on: str | None = None
 
     @property
     def blend(self) -> dict[str, Any] | None:
@@ -256,6 +262,28 @@ def _by_period(record: RunRecord, metric: str) -> str:
     return f", {metric} by period " + " / ".join(_fmt(value, 2) for value in values)
 
 
+def own_rules_note(record: RunRecord) -> str:
+    """ ", trade rules: hold 0.1, keep 0.4, rank (scores of r003)" for a run with its own."""
+    rules = record.trade_rules
+    if not isinstance(rules, dict):
+        return ""
+    bits = [
+        f"hold {rules.get('hold'):g}",
+        f"keep {rules.get('keep'):g}",
+        str(rules.get("weighting")),
+    ]
+    if rules.get("risk") not in (None, "none"):
+        bits.append(str(rules["risk"]))
+    if rules.get("max_weight") is not None:
+        bits.append(f"max_weight {rules['max_weight']:g}")
+    if rules.get("rebalance_every") not in (None, 1):
+        bits.append(f"every {rules['rebalance_every']} days")
+    if rules.get("band"):
+        bits.append(f"band {rules['band']:g}")
+    origin = f" (scores of {record.based_on})" if record.based_on else ""
+    return f", trade rules: {', '.join(bits)}{origin}"
+
+
 def _train_ic(record: RunRecord) -> str:
     return f", train_ic {_fmt(record.train.get('train_ic'), 4)}"
 
@@ -311,6 +339,7 @@ def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | No
             f"cagr {_fmt(record.metric('cagr'))}, maxdd {_fmt(record.metric('max_drawdown'))}, "
             f"turnover {_fmt(record.metric('turnover'), 1)}"
             + ("" if record.blend is not None else _train_ic(record))
+            + own_rules_note(record)
             + _by_period(record, metric)
             + (f" | {record.hypothesis[:120]}" if record.hypothesis else "")
         )

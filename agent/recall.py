@@ -23,6 +23,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from .book import baseline_label
 from .config import RECALL_FOLDER, REFERENCES_FOLDER
 from .library import (
     MAX_ERROR_CHARS,
@@ -93,7 +94,8 @@ def render_tried(memory: Memory) -> str:
         baseline = memory.baseline_of(group[0])
         if baseline is not None:
             lines += [
-                f"The 12-1 momentum baseline there ({baseline.run_id}): dev {metric} "
+                f"The baseline there ({baseline_label(baseline.run)}, {baseline.run_id}): dev "
+                f"{metric} "
                 f"{fmt(baseline.metric(metric))}.",
                 "",
             ]

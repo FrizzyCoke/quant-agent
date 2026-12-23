@@ -41,6 +41,14 @@ UNIVERSE_NOTES = {
     ),
 }
 
+# What kind of book a session builds from its scores (see referee/portfolio.py
+# and agent/book.py). "long_only" buys the best of the ranking and never sells
+# short; the bar it has to beat is holding every stock on the list. "long_short"
+# is the referee's dollar-neutral book, measured against 12-1 momentum. A
+# session has one book, and runs of different books are never compared.
+BOOK_CHOICES = ("long_only", "long_short")
+DEFAULT_BOOK = "long_only"
+
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
 # little here, and a different model is less likely to share its blind spots.
@@ -64,6 +72,7 @@ RESEARCH_TOOLS = (
     "train_model",
     "evaluate",
     "blend",
+    "trade_rules",
     "read_research_log",
     "write_research_log",
 )
@@ -205,6 +214,8 @@ class AgentConfig:
     shortlist: int = DEFAULT_SHORTLIST
     train_timeout_s: int = 900
     universe: str = DEFAULT_UNIVERSE
+    # Buy-only, or long and short (see BOOK_CHOICES).
+    book: str = DEFAULT_BOOK
     tickers: list[str] | None = None
     start: str | None = None
     # Give strategy code the company financials next to the prices (see
@@ -245,6 +256,8 @@ class AgentConfig:
             raise ValueError("shortlist must be 0 or more")
         if self.universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
+        if self.book not in BOOK_CHOICES:
+            raise ValueError(f"book must be one of {BOOK_CHOICES}")
         if not 0 < self.audit_budget_usd < math.inf:
             raise ValueError("audit_budget_usd must be positive and finite")
 

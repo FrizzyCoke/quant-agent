@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from referee.portfolio import describe_rules
+
+from .book import MARKET_LABEL, is_long_only, starting_rules
 from .config import MAX_HORIZON, MODEL_CHOICES, RECALL_FOLDER, REFERENCES_FOLDER
 from .recall import digest
 from .research_log import summarize
@@ -105,6 +108,78 @@ fair test.
 """
 
 
+# How a run is scored, for each kind of book. {standard} is the standard book in words.
+LONG_ONLY_SCORING = """evaluate runs the referee's backtest on dev. This is a buy-only session: \
+your scores are a ranking, and unless a run has trade rules of its own the book is this: \
+{standard}. Nothing is ever sold short and all of the capital is invested, so the book rises and \
+falls with the market whatever you do. A score dated t trades at the close of t+1, and every \
+trade pays a cost per dollar traded, so turnover is expensive: slower signals, or the \
+smooth_halflife option, reduce it.
+
+The bar is the market itself. The baseline run is {market}, put back to equal once a month and \
+paying the same costs: what the money would have made with no picking at all. Runs are ranked \
+by dev {rank_by} over all periods together. The Sharpe ratio of a buy-only book is mostly the \
+market's own, so read a run by its lead over the baseline and by the paired test of that lead, \
+never by its own number.
+
+evaluate also gives a run's return a year next to the market's, its beta (how much the book \
+moves when the market moves by one) and its alpha (the return a year that is left once the \
+market's moves are taken out). Stocks that swing more than the market earn more in rising \
+years without anybody picking well. Neither the Sharpe ratio nor alpha rewards that, so do not \
+chase return through volatile stocks: a lead that is only beta is not a finding.
+
+Only the top of your ranking is bought. What the scores say about the rest changes nothing, \
+while the IC is measured over the whole ranking: a good IC can come with a poor book and the \
+reverse. A signal that is good at telling which stocks to avoid earns nothing here."""
+
+LONG_SHORT_SCORING = """evaluate runs the referee's backtest on dev: each day your scores are \
+turned into a rank-weighted, dollar-neutral long-short book (unless a run has trade rules of \
+its own); a score dated t trades at the close of t+1; the book is rebalanced daily and pays a \
+cost per dollar traded. So turnover is expensive. A signal with a good IC can still lose money \
+after costs if its ranking changes a lot from day to day; slower signals, or the \
+smooth_halflife option, reduce turnover. Runs are ranked by dev {rank_by} over all periods \
+together."""
+
+TRADE_RULES = """
+# Trade rules
+
+How scores become positions is a second decision, apart from the model. trade_rules takes a \
+run you have trained and makes a new run that trades the same stored scores by other rules; \
+nothing is trained again. The settings, each with its standard value in the tool's description:
+- hold: the share of the ranking that is {held}. Smaller is a more concentrated book: more of \
+the best scores, fewer names to spread the noise over.
+- keep: a name that is already held stays until it has left this wider share. It stops the \
+book from selling a stock that slipped a few places and buying it back a week later.
+- weighting: equal amounts, more in the higher ranked (rank), or more where the score stands \
+out further (score). risk=inverse_vol gives calmer stocks more. max_weight caps one name.
+- rebalance_every: look at the ranking only every so many days. In between nothing is traded.
+- band: leave a position alone while it is close to its target, instead of trading every \
+small difference.
+How to use it:
+- Find scores worth trading first. Rules cannot make money from a ranking that says nothing; \
+they decide how much of an edge survives costs and how concentrated the bet is.
+- Have a reason that comes from the run: turnover is eating the result (compare sharpe with \
+sharpe before costs), the signal is slow enough to trade weekly, one position is too large.
+- Every set of rules is a try. It costs a training run, is ranked like any run, and raises \
+the bar that luck sets, exactly as another model would. Sweeping hold from 0.05 to 0.5 on one \
+model is ten tries on one idea. Decide what to test, test it once, and take the answer.
+- evaluate shows the same scores under the standard rules next to the new ones: that \
+difference is the rules alone.
+"""
+
+
+def scoring_rules_for(session: Session) -> str:
+    """The part of the prompt on how a run is scored, for the session's book."""
+    cfg = session.config
+    if is_long_only(cfg.book):
+        return LONG_ONLY_SCORING.format(
+            standard=describe_rules(starting_rules(cfg.book)).removeprefix("buy-only: "),
+            market=MARKET_LABEL.removeprefix("the market: "),
+            rank_by=cfg.rank_by,
+        )
+    return LONG_SHORT_SCORING.format(rank_by=cfg.rank_by)
+
+
 def fundamentals_rules_for(session: Session) -> str:
     """The part of the contract on company financials, or "" for a session without them."""
     backend = session.backend
@@ -143,6 +218,10 @@ def system_prompt(session: Session) -> str:
     )
     periods_note = session.periods_note()
     periods_note = f" {periods_note}." if periods_note else ""
+    scoring_rules = scoring_rules_for(session)
+    trade_rules = TRADE_RULES.format(
+        held="bought, from the top" if is_long_only(cfg.book) else "held on each side"
+    )
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
 a cross-sectional equity signal that holds up out of sample, by running honest \
 experiments. Nobody will answer questions while you work, so make decisions yourself and keep \
@@ -167,6 +246,9 @@ round should improve the features or the model.
 - load_data: describes the price panel (it does not return the panel itself).
 - train_model: trains one configuration from a strategy file. Costs one training run.
 - evaluate: scores a trained run on the dev period. Free.
+- trade_rules: trades the stored scores of a trained run by other rules (how much of the \
+ranking is held, how the money is spread, how readily the book is changed). Costs one training \
+run, like a model.
 - read_research_log / write_research_log: your memory. It persists across sessions and already \
 records every run and score automatically. Read it first; do not repeat what has been tried.
 - Read, Write, Edit, Glob, Grep: for files in your sandbox directory only (the current directory). \
@@ -252,12 +334,7 @@ idea still works on periods you did not steer by.
 
 # How runs are scored
 
-evaluate runs the referee's backtest on dev: each day your scores are turned into a rank-weighted, \
-dollar-neutral long-short book; a score dated t trades at the close of t+1; the book is rebalanced \
-daily and pays a cost per dollar traded. So turnover is expensive. A signal with a good IC can \
-still lose money after costs if its ranking changes a lot from day to day; slower signals, or the \
-smooth_halflife option, reduce turnover. Runs are ranked by dev {cfg.rank_by} over all periods \
-together.
+{scoring_rules}
 
 evaluate also gives the result of each period next to the baseline's, in how many periods the \
 run was ahead, and what is left without its best period. Read them before the headline number. \
@@ -265,7 +342,7 @@ The periods are different markets, and an idea with a real mechanism behind it s
 one of them. A result carried by a single period is a fit to that period: treat it as refuted, \
 not as something to tune. A period is short, though, so one lost period among several does not \
 refute an idea either.
-
+{trade_rules}
 # Hindsight is look-ahead too
 
 You have read about these years: which companies and sectors rose, when the crashes and \
@@ -291,7 +368,8 @@ never trained does not use budget.
 - If evaluate reports scores nearly identical to an existing run, you have rebuilt the same bet; \
 move to a different idea.
 - You have {cfg.max_runs} training runs and ${cfg.budget_usd:.2f} of model spend. Each tool \
-result shows what is left. Spend runs on distinct ideas.
+result shows what is left. Spend runs on distinct ideas. Other trade rules for a model you \
+already have come out of the same runs.
 
 # Finishing
 
@@ -312,6 +390,6 @@ def kickoff_prompt(session: Session) -> str:
         f"Budget for this session: {cfg.max_runs} training runs and ${cfg.budget_usd:.2f}.\n\n"
         f"Research log so far:\n{history}\n\n"
         f"{earlier}"
-        "Start by calling load_data and reading the baseline strategy file, then begin the "
-        "research loop."
+        f"Start by calling load_data and reading the example strategy file ({BASELINE_FILE}), "
+        "then begin the research loop."
     )

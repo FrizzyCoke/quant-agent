@@ -33,6 +33,7 @@ from .blendmath import (
     WEIGHT_CHOICES,
     parse_recipe,
 )
+from .book import baseline_label, is_long_only, rules_text
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .library import earlier_search
@@ -44,6 +45,8 @@ from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
 from .runner import UNIVERSE_COLUMN, hide_tickers
 from .session import Session
 from .strategy_check import StrategyError
+from .traderules import apply_rules, book_lines, same_scores_lines
+from .traderules import schema as trade_rules_schema
 from .training import (
     MAX_SMOOTH_HALFLIFE,
     RequestError,
@@ -550,13 +553,20 @@ class ResearchTools:
         metric = session.config.rank_by
         order = ranked(runs, metric)
         baseline = latest_baseline(runs)
+        test = None
         if record.valid:
             # Dev only, like everything else shown here.
             lines += summary_lines(
                 session, record, None if record.baseline else baseline, metric, "dev"
             )
+            # How the scores were traded and, buy-only, how that did against the market.
+            lines += book_lines(session, record, baseline, "dev")
+            lines += same_scores_lines(session, record)
         if baseline is not None and baseline.run_id != record.run_id:
-            lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
+            lines.append(
+                f"Baseline {baseline.run_id} ({baseline_label(baseline)}): "
+                f"{format_metrics(baseline)}"
+            )
             # Dev only, like everything else shown here.
             test = lead_test(session, record, baseline, "dev")
             if test is not None:
@@ -587,7 +597,10 @@ class ResearchTools:
         # they are its own. One that starts from scratch is told nothing of them.
         search = earlier_search(session, metrics.get("n_days"))
         before = search.earlier if search is not None and search.shown else 0
-        allowance = luck_allowance(len(order) + before, metrics.get("n_days"))
+        # Buy-only books all move with the market, so their leads over it are
+        # measured far more sharply than a Sharpe ratio on its own.
+        lead_error = test["se"] if test is not None and is_long_only(session.config.book) else None
+        allowance = luck_allowance(len(order) + before, metrics.get("n_days"), lead_error)
         luck = (
             f" With this many tries on this much data, a Sharpe lead of about {allowance:.2f} "
             "over the baseline or over your other runs is what luck alone produces."
@@ -636,6 +649,30 @@ class ResearchTools:
             *check_lines(record),
             "A blend is a configuration like any other: it used a training run and it counts "
             "as a try.",
+        ]
+        return _result("\n".join(lines) + self._budget())
+
+    # ------------------------------------------------------------------
+    async def trade_rules(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._trade_rules, args)
+
+        return await self._guarded(work)
+
+    def _trade_rules(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        run_id = str(args.get("run_id", "")).strip()
+        with self._lock:
+            outcome = apply_rules(session, run_id, args, str(args.get("hypothesis", "")))
+        record = outcome.record
+        if not outcome.ok or record is None:
+            return _result(outcome.message + self._budget(), is_error=True)
+        lines = [
+            outcome.message,
+            f"Its rules: {rules_text(session.config.book, record.trade_rules)}.",
+            *self._dev_lines(record, cached=outcome.reused),
+            "Other trade rules are a configuration like any other: this used a training run "
+            "and it counts as a try.",
         ]
         return _result("\n".join(lines) + self._budget())
 
@@ -725,6 +762,16 @@ def build_server(session: Session):
             f"and counts as a try. Needs {MIN_MEMBERS} to {MAX_MEMBERS} members.",
             BLEND_SCHEMA,
         )(tools.blend),
+        tool(
+            "trade_rules",
+            "Trade the stored scores of a trained run by other rules, and score the result on "
+            "dev: which share of the ranking is held, how the money is spread over it, and "
+            "how readily the book is changed. Nothing is trained; the result is a new run "
+            f"with a run_id of its own. A run starts with the standard rules "
+            f"({rules_text(session.config.book, None)}). Settings you leave out keep their "
+            "standard value. Uses one training run from the budget and counts as a try.",
+            trade_rules_schema(session.config.book),
+        )(tools.trade_rules),
         tool(
             "read_research_log",
             "Read the research log: every configuration tried so far (including in earlier "

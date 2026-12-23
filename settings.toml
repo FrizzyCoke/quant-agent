@@ -43,8 +43,18 @@ shortlist = 3
 # Seconds allowed for each of the two phases of a training run (dev, then
 # validation). A run fits the model before every period: four times for dev.
 train_timeout_s = 900
-# Train the 12-1 momentum baseline first. Runs are judged against it.
+# Train the baseline first (the market when buy-only, else 12-1 momentum).
+# Runs are judged against it.
 baseline = true
+
+[trading]
+# What the scores are turned into.
+#   "long_only"   buy the best of the ranking and never sell short. The bar to
+#                 beat is holding every stock on the list in equal amounts.
+#   "long_short"  every stock weighted by rank, the upper half bought and the
+#                 lower half sold short. The bar is 12-1 momentum.
+# Results of the two are never compared, so each needs a workspace of its own.
+book = "long_only"
 
 [data]
 # What is ranked: "stocks" or "etfs". Never both in one session.

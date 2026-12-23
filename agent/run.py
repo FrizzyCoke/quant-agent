@@ -43,8 +43,11 @@ from claude_agent_sdk import (
 from . import config as config_module
 from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
+from .book import baseline_label, rules_text
 from .config import (
     ALLOWED_TOOLS,
+    BOOK_CHOICES,
+    DEFAULT_BOOK,
     DEFAULT_UNIVERSE,
     FILE_TOOLS,
     MAX_HORIZON,
@@ -348,6 +351,7 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     session.prices()  # fail here, with a clear message, if there is no price cache
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {config.universe}")
+    console.say(f"[harness] book: {rules_text(config.book, None)}")
     console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] dev periods: {dev_periods_line(session)}")
@@ -368,7 +372,10 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
     outcome: dict[str, Any] = {}
     try:
         if config.baseline:
-            console.say("[harness] training the 12-1 momentum baseline (not counted in the budget)")
+            console.say(
+                f"[harness] training the baseline ({baseline_label(book=config.book)}), not "
+                "counted in the budget"
+            )
             record = ensure_baseline(session)
             if record is not None and record.evaluated:
                 console.say(
@@ -436,6 +443,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
     console.say(f"[harness] rerun of {run_id} from {source.workdir}, unchanged")
     console.say(f"[harness] data: {session.backend.name}")
     console.say(f"[harness] universe: {session.backend.universe_note(config.universe)}")
+    console.say(f"[harness] book: {rules_text(config.book, source.record.trade_rules)}")
     console.say(f"[harness] company financials: {'yes' if config.fundamentals else 'no'}")
     console.say(f"[harness] splits: {session.splits.describe()}")
     console.say(f"[harness] dev periods: {dev_periods_line(session)}")
@@ -485,7 +493,7 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
     try:
         baseline = None
         if config.baseline:
-            console.say("[harness] training the 12-1 momentum baseline")
+            console.say(f"[harness] training the baseline ({baseline_label(book=config.book)})")
             baseline = ensure_baseline(session)
             if baseline is None or not baseline.valid:
                 baseline = None
@@ -539,7 +547,22 @@ def data_settings(config: AgentConfig) -> dict[str, Any]:
         "start": config.start,
         "demo": config.demo,
         "fundamentals": config.fundamentals,
+        # Not data, but it decides which runs a later command can compare
+        # just as the data does: a buy-only result is never set beside a
+        # long-short one.
+        "book": config.book,
     }
+
+
+def recorded_book(log: ResearchLog) -> str | None:
+    """The book of the last session started in a workspace, or None for an empty log.
+
+    A session from before there was a choice built the long-short book.
+    """
+    if not any(event["kind"] == "session" for event in log.events()):
+        return None
+    book = recorded_data_settings(log).get("book", "long_short")
+    return book if book in BOOK_CHOICES else "long_short"
 
 
 def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
@@ -597,6 +620,11 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
         if fundamentals != config.fundamentals:
             taken.append("with company financials" if fundamentals else "prices only")
         config.fundamentals = fundamentals
+    book = recorded_book(ResearchLog(config.log_path))
+    if args.book is None and book is not None:
+        if book != config.book:
+            taken.append(f"book {book}")
+        config.book = book
     return taken
 
 
@@ -614,6 +642,7 @@ FLAG_FIELDS = {
     "shortlist": "shortlist",
     "train_timeout": "train_timeout_s",
     "universe": "universe",
+    "book": "book",
     "start": "start",
     "fundamentals": "fundamentals",
     "baseline": "baseline",
@@ -702,6 +731,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         f"stocks and ETFs are never ranked against each other (default {DEFAULT_UNIVERSE}).",
     )
     parser.add_argument(
+        "--book",
+        choices=BOOK_CHOICES,
+        help="What the scores are turned into. long_only: buy the best of the ranking, never "
+        "sell short; the bar to beat is holding every stock on the list in equal amounts. "
+        "long_short: every stock weighted by rank, the upper half bought and the lower half "
+        f"sold short; the bar is 12-1 momentum (default {DEFAULT_BOOK}).",
+    )
+    parser.add_argument(
         "--tickers",
         help="Comma-separated tickers, all from the chosen universe. "
         "Default: every ticker of that universe in the price cache.",
@@ -717,7 +754,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--baseline",
         action=argparse.BooleanOptionalAction,
-        help="Train the 12-1 momentum baseline first (default: yes). --no-baseline skips it.",
+        help="Train the baseline first: the market in a buy-only session, 12-1 momentum in a "
+        "long-short one (default: yes). --no-baseline skips it.",
     )
     parser.add_argument(
         "--demo",
@@ -885,6 +923,15 @@ def main(argv: list[str] | None = None) -> int:
             audit = outcome.get("audit") or {}
             return 1 if args.audit_shortlist and audit.get("errors") else 0
         if args.rerun:
+            if args.book is None:
+                # "Unchanged" includes the kind of book the run was scored with.
+                there = AgentConfig(goal="(rerun source)", workdir=Path(args.rerun[0]))
+                book = (
+                    recorded_book(ResearchLog(there.log_path)) if there.log_path.is_file() else None
+                )
+                if book is not None and book != config.book:
+                    console.say(f"[harness] book of the workspace the run comes from: {book}")
+                    config.book = book
             _, outcome = run_rerun(config, Path(args.rerun[0]), args.rerun[1])
         else:
             _, outcome = run_research(config)

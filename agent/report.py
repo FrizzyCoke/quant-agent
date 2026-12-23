@@ -22,13 +22,15 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
+from .book import baseline_label, rules_text
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested
 from .rerun import reruns_by_run
-from .research_log import RunRecord, latest_baseline, on_data, ranked
+from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
 from .shortlist import contenders
+from .traderules import report_section as trade_rules_section
 
 
 def _num(value: float | None, digits: int = 3) -> str:
@@ -50,7 +52,7 @@ def _params(record: RunRecord) -> str:
     bits = [f"{k}={v}" for k, v in sorted(used.items())]
     if record.smooth_halflife:
         bits.append(f"smooth_halflife={record.smooth_halflife:g}")
-    return ", ".join(bits) or "defaults"
+    return (", ".join(bits) or "defaults") + own_rules_note(record)
 
 
 def _versus(record: RunRecord, baseline: RunRecord | None, metric: str, split: str) -> str:
@@ -294,8 +296,8 @@ def _validation_section(
         lines.append(
             f"{called} On validation its {metric} is "
             f"{_num(pick.metric(metric, 'validation'))}, against "
-            f"{_num(baseline.metric(metric, 'validation'))} for the 12-1 momentum baseline "
-            f"({baseline.run_id})."
+            f"{_num(baseline.metric(metric, 'validation'))} for the baseline "
+            f"({baseline_label(baseline)}, {baseline.run_id})."
         )
     elif pick.validation_valid:
         lines.append(
@@ -738,6 +740,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
+        f"- Book: {rules_text(cfg.book, None)}. Baseline: {baseline_label(baseline, cfg.book)}.",
         f"- Company financials: {financials_line(session)}",
         f"- Splits: {splits.describe()}",
         f"- Dev periods: {_dev_periods_line(session)}",
@@ -790,6 +793,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     )
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
+    lines += trade_rules_section(session, order, baseline)
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
     left_out = [record for run_id, record in all_runs.items() if run_id not in runs]
     lines += _trust_section(session, order, baseline, splits.test_start, left_out)
@@ -827,11 +831,13 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         if baseline is not None and best.run_id != baseline.run_id:
             lines.append(
                 f"Best on dev: **{best.run_id}** with {metric} {_num(best.metric(metric))}, "
-                f"against {_num(baseline.metric(metric))} for the 12-1 momentum baseline "
-                f"({baseline.run_id})."
+                f"against {_num(baseline.metric(metric))} for the baseline "
+                f"({baseline_label(baseline)}, {baseline.run_id})."
             )
         elif baseline is not None:
-            lines.append("Nothing tried so far beats the 12-1 momentum baseline on dev.")
+            lines.append(
+                f"Nothing tried so far beats the baseline ({baseline_label(baseline)}) on dev."
+            )
         lines.append("")
         lines += _period_table(session, order, baseline, metric, "dev")
 
