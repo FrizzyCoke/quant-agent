@@ -58,6 +58,11 @@ UNIVERSE_COLUMN = "in_universe"
 # month end. The stock list is ranked on it and the referee's trading costs
 # depend on it (referee/costs.py). Fixed for the month, from earlier data only.
 DOLLAR_VOLUME_COLUMN = "dollar_volume"
+# What meta.json says under "volume" when the cached volume goes with the
+# cached prices: both carry later dividends and splits, in opposite directions,
+# so that close * volume is the dollars traded that day. A cache with
+# ``dollar_volume`` always says so (see ``volume_matches_prices``).
+VOLUME_BASIS = "close x volume is the dollars traded"
 INDEX_NAMES = ["date", "ticker"]
 # Everything a cache folder holds. A cache from another source is moved aside
 # whole, with its logs, before a new one is written (see ``set_aside``).
@@ -179,6 +184,16 @@ def has_dollar_volume(directory: Path | None = None) -> bool:
         return DOLLAR_VOLUME_COLUMN in parquet.read_schema(path).names
     except (OSError, ValueError):  # no cache, or a file that is not a parquet table
         return False
+
+
+def volume_matches_prices(directory: Path | None = None) -> bool:
+    """Whether the cache says its volume goes with its prices (``VOLUME_BASIS``).
+
+    A cache that has ``dollar_volume`` and does not say so is not to be used:
+    its ``close * volume`` is not the dollars traded, and set against
+    ``dollar_volume`` it shows which stocks paid dividends later.
+    """
+    return read_meta(directory).get("volume") == VOLUME_BASIS
 
 
 def read_meta(directory: Path | None = None) -> dict:

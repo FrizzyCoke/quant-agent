@@ -14,6 +14,7 @@ import pytest
 
 from agent import auditor
 from agent.demo_data import make_demo_prices
+from agent.interfaces import BackendError
 from agent.prompts import DOLLAR_VOLUME_RULES, system_prompt
 from agent.report import build_report
 from agent.session import Session
@@ -43,7 +44,12 @@ def panel() -> pd.DataFrame:
 
 def write_cache(directory, prices) -> None:
     store.save_prices(prices, directory)
-    meta = {"source": "Sharadar bulk files", "kind": "point_in_time", "universe_note": NOTE}
+    meta = {
+        "source": "Sharadar bulk files",
+        "kind": "point_in_time",
+        "universe_note": NOTE,
+        "volume": store.VOLUME_BASIS,
+    }
     (directory / store.META_FILE).write_text(json.dumps(meta))
 
 
@@ -123,6 +129,18 @@ def build_features(prices):
     outcome = train(session, TrainRequest(strategy_file=file, model="ridge", hypothesis="h"))
     assert outcome.ok, outcome.message
     assert outcome.record.train["lookahead_check"].startswith("passed")
+
+
+def test_a_cache_that_does_not_state_its_volume_is_refused(volume_cache, tmp_path):
+    """The column without the statement is an unfinished build, and the leak is back on it."""
+    meta = store.read_meta()
+    for wrong in (None, sharadar.SPLIT_VOLUME_BASIS):
+        said = {k: v for k, v in meta.items() if k != "volume"} | (
+            {"volume": wrong} if wrong else {}
+        )
+        (volume_cache / store.META_FILE).write_text(json.dumps(said))
+        with pytest.raises(BackendError, match="unfinished version of the loader"):
+            real_session(tmp_path / str(wrong))
 
 
 def test_everyone_is_told_the_rule(volume_cache, tmp_path):

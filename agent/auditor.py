@@ -163,6 +163,10 @@ dollars (its level is safe to use, unlike that of close or volume). close * volu
 dollars traded on the day, in real dollars as well: volume is adjusted by the inverse of the \
 price adjustment, so the product carries nothing of later splits or dividends. The referee's \
 trading cost depends on dollar_volume: {note}.
+- Because of that adjustment, the digits of a price or of volume give the adjustment away: a \
+volume that is not a whole number, or a price off the cent grid, belongs to a stock that paid a \
+dividend later. Code that takes a remainder of a price or of volume, rounds one and compares, \
+or counts decimals is look-ahead, and the harness's price-level check does not see it.
 """
 
 

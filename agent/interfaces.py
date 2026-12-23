@@ -388,7 +388,17 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
-    cost_note = str(referee_costs.describe()) if store.has_dollar_volume() else ""
+    cost_note = ""
+    if store.has_dollar_volume():
+        if not store.volume_matches_prices():
+            raise BackendError(
+                "The price cache has a `dollar_volume` column but does not say that its volume "
+                "goes with its prices, so it was built by an unfinished version of the loader: "
+                "on it, close * volume / dollar_volume shows which stocks paid dividends later. "
+                "Build it again from the files you have: "
+                "`python -m data.sharadar --skip-download`."
+            )
+        cost_note = str(referee_costs.describe())
 
     # Company financials, when the cache has them. Read only by a session
     # that asks for them.

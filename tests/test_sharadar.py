@@ -389,6 +389,40 @@ def test_close_times_volume_is_the_dollars_traded_whatever_was_paid_out_later(bu
     assert paid_later < 0.95 and abs(payer / other - 1) < 0.02
 
 
+def test_volume_holds_through_splits_payouts_and_days_without_trading(tmp_path):
+    """A stock that split and paid out, days nothing traded, and a volume the file left empty."""
+    folder = write_raw(tmp_path / "raw", zipped=False)
+    stocks = pd.read_csv(folder / "stocks.csv", keep_default_na=False, na_values=[""])
+    day = pd.to_datetime(stocks["date"])
+    rank = day.rank(method="dense").to_numpy()
+    mixed = (stocks["ticker"] == "BIG1").to_numpy()
+    # BIG1 pays out all along and splits two for one in mid 2021. Sharadar's
+    # close and volume are restated for the split already, so only the price
+    # as it was quoted shows it; closeadj carries the payouts.
+    stocks.loc[mixed, "closeadj"] *= 0.7 + 0.3 * rank[mixed] / rank.max()
+    stocks.loc[mixed & (day < "2021-07-01"), "closeunadj"] *= 2
+    idle = mixed & day.isin(pd.to_datetime(["2021-02-10", "2021-02-11"]))
+    stocks.loc[idle, "volume"] = 0.0
+    empty = (stocks["ticker"] == "BIG2") & (day == "2021-02-10")
+    stocks.loc[empty, "volume"] = np.nan
+    stocks.to_csv(folder / "stocks.csv", index=False)
+
+    prices, _ = sharadar.build(folder, start=START, size=SIZE, watchlist=WATCHLIST)
+    source = stocks[day.dt.dayofweek < 5].assign(date=day).set_index(["date", "ticker"])
+    true_dollars = (source["close"] * source["volume"].fillna(0.0)).reindex(prices.index)
+    real = true_dollars.notna()  # every bar but the two that book a failure
+    assert real.sum() == len(prices) - 2
+    volume = prices["volume"]
+    assert np.isfinite(volume).all() and (volume >= 0).all()
+    np.testing.assert_allclose((prices["close"] * volume)[real], true_dollars[real], rtol=1e-9)
+    for when in ("2021-02-10", "2021-02-11"):
+        assert volume.loc[(pd.Timestamp(when), "BIG1")] == 0.0
+    assert volume.loc[(pd.Timestamp("2021-02-10"), "BIG2")] == 0.0
+    # The payouts are in the prices, so the test is not empty.
+    first = rows_of(prices, "BIG1").index[0]
+    assert prices.loc[(first, "BIG1"), "close"] < 0.9 * source.loc[(first, "BIG1"), "close"]
+
+
 def test_the_volume_of_earlier_versions_can_still_be_built(raw, built):
     prices, summary = built
     old, old_summary = sharadar.build(

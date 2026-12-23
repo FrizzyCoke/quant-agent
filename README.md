@@ -529,7 +529,10 @@ What it builds, and why:
   adjusted volume for splits only. That left `close * volume` short by every dividend the stock
   went on to pay, and next to a column in true dollars it would have told a strategy how much a
   stock was going to pay out: a leak from the future. An independent review of this change found
-  it, and a test now holds `close * volume` to the dollars in Sharadar's file.
+  it, and a test now holds `close * volume` to the dollars in Sharadar's file. A cache built
+  earlier keeps its old volume until it is rebuilt; with financials added, its
+  `close * volume / marketcap` has a weaker form of the same tell, which only a rebuild
+  (`python -m data.sharadar --skip-download`) removes.
 - **Prices from 2007** (`--start`), a year before the first split, so that lookbacks of up to a
   year have history when 2008 begins. They are adjusted for splits, dividends and spinoffs.
 - **A final loss for companies that failed.** A stock that stops trading is marked at its last
@@ -550,11 +553,16 @@ Things to know:
   `data/raw/` and `data/cache/` are in `.gitignore`. Under its terms, a subscriber who has paid
   for less than twelve months deletes both folders within 30 days of cancelling. Prices stay on
   your machine: the research agent sends the LLM scores and summaries, never the price table.
-- **Runs take longer.** The panel has many times the rows of the Yahoo one. With Sharadar's real
-  ticker list and made-up prices of the real size (47 million rows in, about 6 million rows in the
-  cache), the build took about two minutes and 2.5 GB of memory, and one training run of the
-  research agent one to two minutes and up to 3 GB. If training runs time out, raise
-  `train_timeout_s` in `settings.toml`.
+- **Runs take longer, and need memory.** The panel has many times the rows of the Yahoo one.
+  Measured on 4 cores with Sharadar's real ticker list and made-up prices of the real size (47
+  million rows in): the build took under two minutes and 3 GB of memory and left about 10
+  million rows in the cache. One training run of the research agent on that cache (it fits the
+  model six times) took about 6 minutes with a ridge or a tree model and about 32 minutes with
+  the small neural net, and needed 9 to 12 GB of memory at its peak, depending on how the
+  strategy builds its features. With `--size 500` the same runs took 3 and 10 minutes and 5 to
+  7 GB. On a machine with 16 GB or less, build with `--size 1000` or `--size 500`. If training
+  runs time out, raise `train_timeout_s` in `settings.toml`. The table is in
+  [agent/README.md](agent/README.md#run-time).
 - **It is a new dataset.** Results on it are not comparable with results on the 40 Yahoo stocks,
   and the research agent does not rank the two together.
 - **What is still hindsight.** Which securities count as US common stock is Sharadar's

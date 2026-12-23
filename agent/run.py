@@ -84,6 +84,17 @@ STOP_REASONS = {
 }
 
 
+def tool_timeout_ms(cfg: AgentConfig) -> int:
+    """How long Claude Code waits for one tool call, in milliseconds.
+
+    One training call runs the dev phase and then the validation phase, and
+    each may use the whole of `train_timeout_s`, so the wait covers both plus
+    two minutes for loading and scoring. With a shorter wait a slow model
+    that stays inside its limits would still be given up on.
+    """
+    return (2 * cfg.train_timeout_s + 120) * 1000
+
+
 def build_options(session: Session, server: Any) -> ClaudeAgentOptions:
     """Everything that defines what the agent can and cannot do."""
     cfg = session.config
@@ -116,8 +127,10 @@ def build_options(session: Session, server: Any) -> ClaudeAgentOptions:
         },
         # Raw API stream events carry the final token counts used for budgeting.
         include_partial_messages=True,
-        # Give a training call time to finish before Claude Code gives up on it.
-        env={"MCP_TOOL_TIMEOUT": str((cfg.train_timeout_s + 120) * 1000)},
+        # Give a training call time to finish before Claude Code gives up on
+        # it: one call runs two phases (dev, then validation), each with the
+        # whole limit to itself.
+        env={"MCP_TOOL_TIMEOUT": str(tool_timeout_ms(cfg))},
     )
 
 
@@ -693,7 +706,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--train-timeout",
         type=int,
-        help=f"Seconds allowed per training run (default {_default('train_timeout_s')}).",
+        help=(
+            "Seconds allowed for each of the two phases of a training run "
+            f"(default {_default('train_timeout_s')})."
+        ),
     )
     parser.add_argument(
         "--universe",
