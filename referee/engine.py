@@ -23,6 +23,8 @@ import math
 import numpy as np
 import pandas as pd
 
+from referee.portfolio import build_book, check_rules, trailing_volatility
+
 # --- locked settings ---------------------------------------------------------
 EXECUTION_LAG = 1  # trading days between the signal's close and the trade's close
 TRADING_DAYS_PER_YEAR = 252
@@ -270,6 +272,7 @@ def score_predictions(
     cost_bps: float = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
     periods=None,
+    rules: dict | None = None,
 ) -> dict:
     """Score wide predictions against a wide table of close prices: the metrics only.
 
@@ -284,6 +287,7 @@ def score_predictions(
         cost_bps=cost_bps,
         tradable=tradable,
         periods=periods,
+        rules=rules,
     )
     return result
 
@@ -298,6 +302,7 @@ def score_with_daily_returns(
     cost_bps: float = DEFAULT_COST_BPS,
     tradable: pd.DataFrame | None = None,
     periods=None,
+    rules: dict | None = None,
 ) -> tuple[dict, pd.DataFrame]:
     """Score wide predictions against a wide table of close prices.
 
@@ -309,6 +314,11 @@ def score_with_daily_returns(
 
     - ``"long_short"``: predictions are scores (higher = more attractive) and
       become a dollar-neutral rank-weighted portfolio, see ``long_short_weights``.
+      With ``rules`` the scores become the book those trade rules describe
+      instead (``referee.portfolio``): only part of the ranking, bought only
+      or bought and sold short, traded less often. The result then has a key
+      ``book`` with the average number of names held and how much of the
+      capital was invested, and a key ``rules`` with the rules in full.
     - ``"weights"``: predictions are portfolio weights, used as given. Negative
       weights are shorts. The absolute weights may sum to at most 1 per day.
 
@@ -324,8 +334,8 @@ def score_with_daily_returns(
     ``periods`` to the result: the result of each period on its own, cut out
     of the one backtest (see ``period_results``).
 
-    The portfolio is rebalanced to its target every day. A day in the window
-    with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
+    The portfolio is rebalanced to its target every day, unless ``rules`` say
+    otherwise. A day in the window with no predictions is a day in cash. Costs are ``cost_bps`` per dollar
     traded, where the traded amount is the distance between the target weights
     and the weights the previous day's portfolio drifted to.
 
@@ -338,6 +348,10 @@ def score_with_daily_returns(
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    if rules is not None:
+        if mode != "long_short":
+            raise ValueError("trade rules turn scores into weights; mode 'weights' takes none")
+        rules = check_rules(rules)
     cost_bps = float(cost_bps)
     if not (math.isfinite(cost_bps) and cost_bps >= 0):
         raise ValueError(f"cost_bps must be a non-negative number, got {cost_bps}")
@@ -412,9 +426,23 @@ def score_with_daily_returns(
             "no predictions; the portfolio is in cash on those days"
         )
 
+    # What each position earns. A missing bar is marked at the last known price.
+    bar_missing = (
+        close.shift(-EXECUTION_LAG).isna() | close.shift(-(EXECUTION_LAG + 1)).isna()
+    ).loc[dates]
+    outcome = holding_return.loc[dates].fillna(0.0)
+
     # Target weights.
-    if mode == "long_short":
+    book = None
+    if mode == "long_short" and rules is None:
         weights = long_short_weights(scores)
+    elif mode == "long_short":
+        # The rules may weigh by how much a stock has moved lately: its
+        # volatility up to the close its score is dated on.
+        volatility = (
+            trailing_volatility(marks).loc[dates] if rules["risk"] == "inverse_vol" else None
+        )
+        weights, book = build_book(scores, outcome, rules, volatility)
     else:
         weights = scores.fillna(0.0)
         gross = weights.abs().sum(axis=1)
@@ -427,16 +455,12 @@ def score_with_daily_returns(
             )
 
     # Daily returns before costs.
-    bar_missing = (
-        close.shift(-EXECUTION_LAG).isna() | close.shift(-(EXECUTION_LAG + 1)).isna()
-    ).loc[dates]
     n_stale = int(((weights != 0) & bar_missing).to_numpy().sum())
     if n_stale:
         warnings.append(
             f"{n_stale} ticker-days were marked at the last known price because a price bar "
             "was missing"
         )
-    outcome = holding_return.loc[dates].fillna(0.0)
     gross_return = (weights * outcome).sum(axis=1)
 
     # Costs. After a day's returns the weights have drifted; the trade is the
@@ -505,6 +529,9 @@ def score_with_daily_returns(
         "coverage": coverage,
         "cost_bps": cost_bps,
     }
+    if rules is not None:
+        result["rules"] = rules
+        result["book"] = book
     if periods is not None:
         result["periods"] = period_results(daily, daily_ic, periods)
     return result, daily
