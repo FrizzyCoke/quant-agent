@@ -714,6 +714,27 @@ for the ridge at 500 and 472 s and 8.6 GB at 1,500, slower and lighter. A
 machine with 16 GB that is also running other things is at its limit with the
 default list; build the cache with `--size 1000` or `--size 500` there.
 
+Since the guards against look-ahead were strengthened, a run computes its
+features more often (at seven cut days instead of four on a history with four
+dev periods, and on restated prices twice instead of once) and each time in a
+worker process of its own (see "A process for every computation"). Measured
+here on made-up caches, a ridge on the same 11 features built per ticker,
+both phases together, memory as the peak of the whole family of processes:
+
+| Rows in the cache | Before | Workers forked (Linux) | Workers started afresh (the way Windows and macOS do it) |
+|---|---|---|---|
+| 5.1 million | 91 s, 4.4 GB | 110 s, 4.9 GB | 116 s, 4.2 GB |
+| 11.0 million | 245 s, 9.8 GB | 268 s, 9.5 GB | 274 s, 8.5 GB |
+
+So a tenth to a quarter more time and no more memory: the training process no
+longer builds the features itself, and only one worker computes at a time.
+The second and third columns were measured on Linux; on Windows starting a
+Python process and loading the libraries is slower than there, and no run has
+been timed on it. A strategy file that imports PyTorch makes every freshly
+started worker load PyTorch, about four seconds each, most of it while the
+worker before it is still computing; on the small demo panel, where a
+computation takes less than that, such a run took 20 seconds against 8.
+
 `--train-timeout` is a limit for each phase, and its default is 1,800 seconds
 (it was 900) so that a neural net on the default list fits inside it: its dev
 phase took 902 seconds and its validation phase about 1,000 here. On a slower
@@ -1662,7 +1683,7 @@ more than half of the time.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,780 tests in all, thirty to forty minutes on four cores with
+About 1,890 tests in all, thirty to forty minutes on four cores with
 `pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of

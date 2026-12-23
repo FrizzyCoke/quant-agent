@@ -1175,6 +1175,12 @@ def import_libraries(source: str) -> None:
                 importlib.import_module(name)
             except ImportError:
                 pass  # the strategy's own import reports it
+    torch = sys.modules.get("torch") if "torch" in wanted else None
+    if torch is not None:
+        # PyTorch loads a large part of itself when the first optimizer is
+        # made (about three seconds). One number and no arithmetic: enough to
+        # have that loaded, and nothing that starts a pool of threads.
+        torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
 
 
 def warm_up_torch(n_threads: int) -> None:
