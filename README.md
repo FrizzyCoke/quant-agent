@@ -136,8 +136,7 @@ the file. A key written into `settings.toml` by mistake stops the run with a mes
    key for a few cents, and the numbers mean nothing:
 
    ```bash
-   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 \
-       --demo --workdir demo_workspace
+   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 --demo --workdir demo_workspace
    ```
 
    The first lines it prints say which settings file and which key it found.
@@ -164,6 +163,64 @@ the file. A key written into `settings.toml` by mistake stops the run with a mes
 If a session is cut short, `python -m agent.run --score-shortlist --audit-shortlist` finishes
 the job from the log without running the researcher again. It works on the data the workspace's
 last session used, so there is nothing to retype.
+
+### Everything together on Sharadar data, in order
+
+The parts described in this file were built one after another, and each has a section of its
+own. This is the order that uses all of them, with a Sharadar subscription that has prices,
+fundamentals, events and insiders (the Bundle). The commands are the same in PowerShell, each
+on one line (`runs\first` works as well as `runs/first` there).
+
+```bash
+pip install -e ".[dev,agent]"                 # add ,torch for neural nets of the agent's own
+
+# 1. Prices: the 1,500 most traded US stocks as of each day, with a trading cost per stock.
+#    With the files already in data/raw/sharadar/, add --skip-download.
+python -m data.sharadar
+# 2. Company financials, then events and insider trades, added to that cache.
+python -m data.sharadar --add-fundamentals
+python -m data.sharadar --add-events
+python -m data.checks
+# 3. Optional, and the one step that costs usage: announcement texts and their scores.
+#    First put SEC_USER_AGENT=Your Name you@example.com in .env. Try 20 before the rest.
+python -m data.edgar --limit 20
+python -m agent.text_scoring --show 3
+python -m agent.text_scoring --check-hiding 20
+python -m agent.text_scoring --limit 20
+python -m data.edgar                          # all of them: hours, can be stopped and resumed
+python -m agent.text_scoring --estimate
+python -m agent.text_scoring
+python -m data.edgar --build
+# 4. Is the pipeline sound on this data? It has to print PASSED before any result counts.
+python -m agent.sanity --models ridge,lightgbm
+# 5. Research. A new --workdir for every kind of data: with other columns it is another dataset.
+python -m agent.run --goal "beat holding the market after costs" --workdir runs/first --fundamentals --events --keep-going --total-runs 60
+python -m agent.dashboard
+```
+
+What to know before starting:
+
+- **Memory.** On 1,500 stocks one training run needs 9 to 12 GB at its peak, and the sanity
+  check is made of training runs. On a machine with 16 GB or less, build with `--size 1000`
+  or `--size 500` (step 1 again, then step 2 is redone by itself when the downloaded files are
+  there; see [the larger stock list](#a-larger-stock-list-without-survivorship-bias)).
+- **Step 1 again undoes steps 2 and 3 in part.** A rebuild of the prices builds the
+  financials and the events again from the downloaded files, and removes the table of
+  announcement scores, because each belongs to one set of prices. The downloaded texts and
+  their scores are kept: `python -m data.edgar` and `python -m data.edgar --build` bring the
+  table back without scoring anything twice.
+- **A cache built by an earlier version** (500 stocks, no `dollar_volume` column) has no cost
+  per stock, and with financials added its volume carries a weak tell of later dividends.
+  Step 1 with `--skip-download` builds it again from the files already downloaded; do that
+  before adding anything to it.
+- **Announcement scores come with a standing doubt** (the scoring model may know how things
+  went on, see [below](#company-announcements-scored-by-a-language-model)), so start without
+  `--announcements`, and add it in a workspace of its own to see what it changes.
+- **`--keep-going`** runs round after round until `--total-runs` is reached or you stop it
+  (Ctrl+C, or `python -m agent.run --workdir runs/first --stop` in a second window). Only then
+  is validation looked at, once. Without it the command is one session of `max_runs` runs.
+- **Buy-only is the default.** The bar is the market: every stock on the list in equal
+  amounts. A result is its lead over that bar, not its own Sharpe ratio.
 
 What the agent can and cannot do:
 
@@ -564,9 +621,9 @@ shifted column: it comes from *when a number became public*. See
 [Company financials](#company-financials).
 
 To test all of it together, `python -m agent.sanity` runs the whole pipeline on a copy of the
-prices with each day's returns shuffled among the tickers, where every score has to be zero,
-and on a copy with planted signals, which have to be found. It uses dev only and writes
-nothing to the real research. See
+prices with each day's returns shuffled among the tickers, where every score has to be zero
+and a buy-only book has to earn what the market earns, and on a copy with planted signals,
+which have to be found. It uses dev only and writes nothing to the real research. See
 [The sanity check](agent/README.md#the-sanity-check-is-the-pipeline-itself-sound).
 
 ## Data

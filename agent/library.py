@@ -69,7 +69,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from referee.portfolio import check_rules, describe_rules
+from referee.portfolio import check_rules
 
 from . import config as config_module
 from .book import LONG_ONLY_STANDARD, LONG_SHORT_PLAIN, fingerprint_with_rules
@@ -94,6 +94,7 @@ from .research_log import (
     latest_baseline,
     on_data,
     ranked,
+    rules_note,
 )
 from .session import Session
 from .settings import SettingsError, find_settings, load_settings
@@ -1025,16 +1026,12 @@ def settings_line(run: dict[str, Any]) -> str:
         text += f", {run.get('target')}, horizon {run.get('horizon')}"
     if finite(run.get("smooth_halflife")):
         text += f", smooth {float(run['smooth_halflife']):g}"
+    # Before the parameters and in few words: the lists this line goes into
+    # cut it short, and the rules are what tells such a run from the run
+    # whose scores it trades.
+    text += rules_note(run.get("trade_rules"), run.get("based_on"))
     if run.get("params"):
         text += f", {flat(json.dumps(run['params'], sort_keys=True, default=str), 120)}"
-    rules = run.get("trade_rules")
-    if isinstance(rules, dict):
-        try:
-            text += f"; trade rules: {describe_rules(rules)}"
-        except ValueError:
-            text += f"; trade rules: {flat(json.dumps(rules, sort_keys=True, default=str), 160)}"
-        if run.get("based_on"):
-            text += f" (the scores of {run['based_on']})"
     return text
 
 

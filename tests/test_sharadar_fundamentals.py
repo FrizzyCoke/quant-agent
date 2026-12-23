@@ -436,7 +436,11 @@ def test_a_cache_with_dollar_volume_that_does_not_state_its_volume_is_refused(
     assert add(folder) == 2
     said = capsys.readouterr().err
     assert "unfinished version" in said and "downloaded again" not in said
-    assert f"--skip-download --fundamentals --size {SIZE} --watchlist {WATCHLIST}" in said
+    # The command it names builds this cache again, with its own first day.
+    rebuild = (
+        f"--skip-download --fundamentals --start {START} --size {SIZE} --watchlist {WATCHLIST}"
+    )
+    assert rebuild in said
     assert price_files(cache_dir) == before and not store.has_fundamentals()
 
 
@@ -471,7 +475,7 @@ def test_financials_are_not_added_to_prices_from_other_files(
     err = capsys.readouterr().err
     assert "do not give the prices that are in the cache" in err and "nothing was written" in err
     # The way out keeps the list the cache was built with, whatever today's default is.
-    assert f"--fundamentals --size {SIZE} --watchlist {WATCHLIST}" in err
+    assert f"--fundamentals --start {START} --size {SIZE} --watchlist {WATCHLIST}" in err
     assert not store.has_fundamentals() and price_files(cache_dir) == before
     assert "fundamentals" not in store.read_meta()
 
