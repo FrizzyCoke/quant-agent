@@ -210,7 +210,8 @@ def test_a_log_from_before_the_library_is_placed_by_what_its_session_recorded(tm
     assert len(snapshot["notes"]) == 1
     line = library.dataset_line(dataset)
     assert line == (
-        "simulated demo prices, stocks; about 40 tickers a day; 40 of today's large stocks; "
+        "simulated demo prices, stocks; long-short book; about 40 tickers a day; "
+        "40 of today's large stocks; "
         "scored the earlier way: one model, fitted on 2010-01-01 to 2016-11-26 and scored on "
         "2017-01-01 to 2019-11-26 only, never fitted again"
     )
@@ -660,7 +661,8 @@ def test_a_rerun_is_counted_with_the_search_it_was_chosen_from(earlier, tmp_path
     assert "These figures count the tries in the tables of this report only" in report
 
     # The auditor's case file says the same, as arithmetic.
-    config = config_from(parse_args(arguments))
+    # (The rerun took the long-short book from the workspace the run comes from.)
+    config = config_from(parse_args([*arguments, "--book", "long_short"]))
     session = Session.create(config)
     attach(session)
     case = build_case(session, session.log.runs()["r002"])

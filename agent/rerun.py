@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .book import fingerprint_with_rules
+from .book import MOMENTUM_LABEL, book_of_baseline, fingerprint_with_rules
 from .config import AgentConfig
 from .interfaces import BackendError
 from .research_log import ResearchLog, RunRecord, fingerprint, latest_baseline, on_data
@@ -112,7 +112,10 @@ def read_source(workdir: Path, run_id: str) -> Source:
             f"{', '.join(known[-15:]) or 'none'}"
         )
     if record.baseline:
-        raise RerunError(f"{run_id} is the baseline, which is trained on the new data anyway")
+        kind = "market" if book_of_baseline(record) == "long_only" else MOMENTUM_LABEL
+        raise RerunError(
+            f"{run_id} is the {kind} baseline, which is trained on the new data anyway"
+        )
     if record.status != "trained":
         raise RerunError(f"{run_id} failed in training there, so there is nothing to repeat")
 

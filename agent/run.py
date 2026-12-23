@@ -43,7 +43,7 @@ from claude_agent_sdk import (
 from . import config as config_module
 from .audit import overall_verdict, validation_noise
 from .auditor import audit_shortlist, describe
-from .book import baseline_label, rules_text
+from .book import baseline_label, book_of_baseline, rules_text
 from .config import (
     ALLOWED_TOOLS,
     BOOK_CHOICES,
@@ -554,15 +554,27 @@ def data_settings(config: AgentConfig) -> dict[str, Any]:
     }
 
 
-def recorded_book(log: ResearchLog) -> str | None:
-    """The book of the last session started in a workspace, or None for an empty log.
+def recorded_book(log: ResearchLog, run_id: str | None = None) -> str | None:
+    """The book a workspace's runs were scored with, or None when nothing tells.
 
-    A session from before there was a choice built the long-short book.
+    With ``run_id``, the book of that run: a workspace can hold sessions of
+    both kinds, and the baseline a run was compared with says which it was
+    (the market for a buy-only session, 12-1 momentum for a long-short one).
+    Without it, the book of the last session. A session from before there was
+    a choice recorded none, and built the long-short book.
     """
-    if not any(event["kind"] == "session" for event in log.events()):
-        return None
-    book = recorded_data_settings(log).get("book", "long_short")
-    return book if book in BOOK_CHOICES else "long_short"
+    runs = log.runs()
+    baselines = [record for record in runs.values() if record.baseline]
+    if run_id is not None and run_id in runs:
+        beside = [r for r in baselines if r.data_tag == runs[run_id].data_tag]
+        if beside:
+            return book_of_baseline(beside[-1])
+    book = recorded_data_settings(log).get("book")
+    if book in BOOK_CHOICES:
+        return book
+    if baselines:
+        return book_of_baseline(baselines[-1])
+    return "long_short" if runs else None
 
 
 def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
@@ -584,10 +596,15 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
     one. So each data setting that was not given on the command line is taken
     from the log. Returns what was taken over, for the console.
     """
+    taken: list[str] = []
+    book = recorded_book(ResearchLog(config.log_path))
+    if args.book is None and book is not None:
+        if book != config.book:
+            taken.append(f"book {book}")
+        config.book = book
     recorded = recorded_data_settings(ResearchLog(config.log_path))
     if not recorded:
-        return []  # a log from before sessions recorded this, or no session yet
-    taken: list[str] = []
+        return taken  # a log from before sessions recorded this, or no session yet
     universe = recorded.get("universe")
     if args.universe is None and universe in UNIVERSE_CHOICES:
         if universe != config.universe:
@@ -620,11 +637,6 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
         if fundamentals != config.fundamentals:
             taken.append("with company financials" if fundamentals else "prices only")
         config.fundamentals = fundamentals
-    book = recorded_book(ResearchLog(config.log_path))
-    if args.book is None and book is not None:
-        if book != config.book:
-            taken.append(f"book {book}")
-        config.book = book
     return taken
 
 
@@ -926,9 +938,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.book is None:
                 # "Unchanged" includes the kind of book the run was scored with.
                 there = AgentConfig(goal="(rerun source)", workdir=Path(args.rerun[0]))
-                book = (
-                    recorded_book(ResearchLog(there.log_path)) if there.log_path.is_file() else None
-                )
+                book = None
+                if there.log_path.is_file():
+                    book = recorded_book(ResearchLog(there.log_path), args.rerun[1])
                 if book is not None and book != config.book:
                     console.say(f"[harness] book of the workspace the run comes from: {book}")
                     config.book = book

@@ -126,6 +126,11 @@ def baseline_label(record: Any = None, book: str | None = None) -> str:
     return MARKET_LABEL if book is not None and is_long_only(book) else MOMENTUM_LABEL
 
 
+def book_of_baseline(record: Any) -> str:
+    """The book of the session that trained this baseline run."""
+    return "long_only" if baseline_label(record) == MARKET_LABEL else "long_short"
+
+
 def fingerprint_with_rules(scores_fingerprint: str, trade_rules: dict[str, Any]) -> str:
     """Identity of a set of scores traded by given rules.
 
