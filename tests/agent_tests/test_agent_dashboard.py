@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -334,6 +335,37 @@ def test_each_dataset_a_workspace_has_used_is_shown_on_its_own(tmp_path):
     assert new["dataset"]["tickers"] == 500 and new["spent_usd"] == 0.5
     assert new["periods"]["fit"] == ["2010-01-01", "2016-11-26"]
     assert new["periods"]["test_start"] == "2024-01-01"
+    assert "refits" not in new["periods"]
+
+
+def test_the_periods_of_a_walked_dev_are_read_from_the_session(tmp_path):
+    """Since dev is walked through in periods the session describes its boundaries
+    another way, and prices that begin late lose the first dev periods."""
+    described = Session.create(make_config(tmp_path)).splits.describe()
+    for scored_from, dev, refits in (
+        ("2011-01-03", "2011-01-01", ["2013-01-01", "2015-01-01", "2017-01-01"]),
+        ("2013-01-02", "2013-01-01", ["2015-01-01", "2017-01-01"]),
+    ):
+        workdir = tmp_path / scored_from
+        log = hand_log(workdir)
+        log.append(
+            "session",
+            event="start",
+            model="claude-opus-5-6",
+            goal="g",
+            dataset={"tag": "d1", "universe": "stocks", "tickers": 500, "splits": described},
+        )
+        add_run(log, "r001", 0.1, baseline=True, start=scored_from, end="2019-11-26")
+        (study,) = build_data([workdir])[0]["studies"]
+        assert study["periods"] == {
+            "fit": ["2008-01-01", str(pd.Timestamp(dev).date() - pd.Timedelta(days=1))],
+            "dev": [dev, "2019-11-26"],
+            "validation": ["2020-01-01", "2023-11-26"],
+            "test_start": "2024-01-01",
+            "refits": {"dev": refits, "validation": ["2020-01-01", "2022-01-01"]},
+        }
+    page = (Path(dashboard.__file__).parent / "dashboard_page.html").read_text(encoding="utf-8")
+    assert "p.refits" in page and "trained again on everything before" in page
 
 
 def test_workspaces_are_found_in_the_folders_named(tmp_path, monkeypatch, capsys):

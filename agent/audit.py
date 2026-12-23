@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from . import periods
 from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested
@@ -456,6 +457,49 @@ def _referee_line(record: RunRecord, split: str) -> str:
     return text
 
 
+def _period_lines(session: Session, record: RunRecord, baseline: RunRecord | None) -> list[str]:
+    """The run's Sharpe ratio period by period, on dev and on validation, next to the baseline's.
+
+    Each period was scored by a model fitted on the days before it. Nothing
+    is listed for a window that was scored as a single period.
+    """
+    lines: list[str] = []
+    fits = {
+        "dev": record.train.get("periods") or [],
+        "validation": (record.train.get("validation_fit") or {}).get("periods") or [],
+    }
+    for split in ("dev", "validation"):
+        period_rows = periods.rows(record, baseline, "sharpe", split)
+        if len(period_rows) < 2:
+            continue
+        fitted_up_to = sorted(
+            (str(fit.get("start")), str(fit.get("fit_end")))
+            for fit in fits[split]
+            if isinstance(fit, dict) and fit.get("start") and fit.get("fit_end")
+        )
+        lines.append(
+            f"- {split.capitalize()} by period, Sharpe after costs (each period was scored by "
+            "a model fitted on the days up to the date given):"
+        )
+        for row in period_rows:
+            # The referee names a period by its first scored day, the runner by
+            # the calendar day it begins on, which is the same day or a few
+            # days earlier: the fit of a period is the last one begun by then.
+            fitted = [end for start, end in fitted_up_to if start <= row.start]
+            versus = "" if row.base is None else f", baseline {_num(row.base, 2)}"
+            lines.append(
+                f"  - {row.start} to {row.end}: {_num(row.value, 2)}{versus}"
+                + (f" (fitted up to {fitted[-1]})" if fitted else "")
+            )
+        found = periods.ahead(period_rows)
+        if found is not None:
+            lines.append(f"  - Ahead of the baseline in {found[0]} of {found[1]} periods.")
+        rest = periods.without_best_text(session, record, baseline, split)
+        if rest:
+            lines.append(f"  - {rest}")
+    return lines
+
+
 def _search_table(session: Session, record: RunRecord) -> list[str]:
     runs = on_data(session.log.runs(), session.data_tag())
     rows = list(runs.values())
@@ -555,11 +599,18 @@ def _earlier_research_lines(search: SearchRecord, run_id: str) -> list[str]:
         if earlier.allowance is not None
         else ""
     )
+    older = (
+        f" {earlier.earlier_way} of the earlier ones were scored another way: one model, "
+        "fitted once and scored on the last part of today's dev only. They were looks at "
+        "these years and are counted, but their dev results are not comparable with this run's."
+        if earlier.earlier_way
+        else ""
+    )
     return [
         f"- Earlier research: {earlier.earlier} other configuration(s) were scored on dev over "
         "these same years before, in other workspaces or on other data. They are not in the "
         f"table below and not in the figures above. {bearing}. Counting each configuration "
-        f"once, that is {earlier.total} tries.{allowance}"
+        f"once, that is {earlier.total} tries.{allowance}{older}"
     ]
 
 
@@ -605,11 +656,11 @@ def build_case(session: Session, record: RunRecord) -> Case:
         # The names are the researcher's own words: quoted, so that one cannot
         # pass for a line of this file.
         f"- Features ({len(features)}): {json.dumps(features[:40])}",
-        f"- Share of missing values per feature on the fit window: "
+        f"- Share of missing values per feature on the last dev fit window: "
         f"{info.get('feature_nan_frac_train')}",
-        f"- Rows the model was fitted on: {info.get('n_train_rows')} over "
+        f"- Rows the model was fitted on, last dev fit: {info.get('n_train_rows')} over "
         f"{info.get('n_train_days')} days",
-        f"- In-sample rank IC on the fit window: {info.get('train_ic')} over "
+        f"- In-sample rank IC on the last dev fit window: {info.get('train_ic')} over "
         f"{info.get('train_ic_days')} days",
     ]
     if info.get("importance"):
@@ -617,11 +668,13 @@ def build_case(session: Session, record: RunRecord) -> Case:
     lines += [
         f"- Dev scores: {info.get('n_pred_rows')} on {info.get('pred_days')} of "
         f"{info.get('dev_days')} dev days, coverage {info.get('pred_coverage')}",
-        f"- The harness's look-ahead replay, dev fit: {info.get('lookahead_check')}",
+        f"- The harness's look-ahead replay, dev fits: {info.get('lookahead_check')}",
+        f"- The harness's price-level check (features recomputed on prices restated for a "
+        f"later split of every ticker): {info.get('level_check', 'not run')}",
     ]
     if refit.get("ok"):
         lines.append(
-            "- The harness's look-ahead replay, refit for validation: "
+            "- The harness's look-ahead replay, fits for validation: "
             f"{refit.get('lookahead_check')}"
         )
     lines += [
@@ -637,10 +690,9 @@ def build_case(session: Session, record: RunRecord) -> Case:
         "",
         "## Referee results",
         "",
-        f"- This run on dev ({splits.dev_start} to {splits.dev_end}, fitted on "
-        f"{splits.train_start} to {splits.fit_end}): {_referee_line(record, 'dev')}",
-        f"- This run on validation ({splits.validation_start} to {splits.validation_end}, "
-        f"refitted on {splits.train_start} to {splits.train_end}): "
+        f"- This run on dev ({session.dev_start()} to {splits.dev_end}): "
+        f"{_referee_line(record, 'dev')}",
+        f"- This run on validation ({splits.validation_start} to {splits.validation_end}): "
         f"{_referee_line(record, 'validation')}",
     ]
     if baseline is not None:
@@ -651,6 +703,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
         ]
     else:
         lines.append("- There is no baseline run to compare with.")
+    lines += _period_lines(session, record, baseline)
 
     lines += ["", "## Noise yardsticks (arithmetic by the harness)", ""]
     lines.append(f"- Validation: {noise.text}.")

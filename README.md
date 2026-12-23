@@ -35,8 +35,9 @@ python -m baselines.run      # baseline scores on the validation split
 
 An LLM, run through the Claude Agent SDK, that does the research loop unattended: it writes a
 feature file, picks a small model (a plain factor, a linear model, LightGBM, a small net), has the
-harness train it and score it with `evaluate` on the **dev** period (the last three years of
-train), reads the result and decides what to try next. When the budget is used up, the harness
+harness train it and score it with `evaluate` on the **dev** window (2011 to 2019, walked through
+in four periods with the model fitted again before each), reads the result and decides what to try
+next. When the budget is used up, the harness
 scores the best few configurations on validation, once each, has a second model audit them, and
 writes a report: that shortlist, a verdict on each entry, a paired test of each entry against the
 baseline that says whether its lead is more than luck, and every configuration tried.
@@ -162,8 +163,8 @@ from data.loader import load_prices
 from referee.evaluate import evaluate, get_split_dates
 
 prices = load_prices()  # (date, ticker) rows; open, high, low, close, volume
-get_split_dates()  # {'train': ('2010-01-01', '2019-11-26'),
-#  'fit': ('2010-01-01', '2016-11-26'), 'dev': ('2017-01-01', '2019-11-26'),
+get_split_dates()  # {'train': ('2008-01-01', '2019-11-26'),
+#  'fit': ('2008-01-01', '2010-11-26'), 'dev': ('2011-01-01', '2019-11-26'),
 #  'validation': ('2020-01-01', '2023-11-26')}
 
 # One score per ticker per day, higher = more attractive. Here: 5-day reversal.
@@ -185,7 +186,9 @@ the test period.
 
 `evaluate(predictions, split="validation", *, mode="long_short", cost_bps=None)` returns a dict.
 `split` is `"train"`, `"validation"` or `"test"` (sealed), or one of the two parts of train,
-`"fit"` and `"dev"`:
+`"fit"` and `"dev"`. `evaluate(..., split="dev", start="2013-01-01")` scores dev from a later
+period on, for data that begins too late to fit a model for the first ones; validation and test
+are always scored whole.
 
 | key | meaning |
 | --- | --- |
@@ -197,6 +200,7 @@ the test period.
 | `sharpe_gross`, `cagr_gross` | Before costs. |
 | `coverage` | Share of trading days in the window that had predictions. |
 | `split`, `mode`, `cost_bps`, `start`, `end`, `n_days` | What was scored. |
+| `periods` | The same backtest period by period (see [Splits](#splits-and-the-purge-gap)): a list of dicts with `start`, `end`, `n_days`, `sharpe`, `sharpe_gross`, `ic`, `cagr`, `max_drawdown`, `turnover`. One entry for a split that has no periods. |
 
 Metrics that cannot be computed are NaN (for example the IC of a one-ticker strategy).
 
@@ -301,16 +305,45 @@ standard definitions, and the tests check them against quantstats and scipy.
 ## Splits and the purge gap
 
 ```
-train        2010-01-01 .. 2019-11-26
-  fit        2010-01-01 .. 2016-11-26      what a model is fitted on while ideas are compared
-  dev        2017-01-01 .. 2019-11-26      where ideas are compared, as often as you like
+train        2008-01-01 .. 2019-11-26
+  fit        2008-01-01 .. 2010-11-26      what the first model is fitted on
+  dev        2011-01-01 .. 2019-11-26      where ideas are compared, as often as you like
 validation   2020-01-01 .. 2023-11-26      for a few finished candidates, as few times as possible
 test         2024-01-01 .. latest          (sealed)
 ```
 
 Train is cut in two because a score you look at while choosing is a score you tune to. Compare
-ideas on dev. Keep validation for the few candidates that came out on top, refitted on all of
-train. The research agent is held to this: it only ever sees dev.
+ideas on dev. Keep validation for the few candidates that came out on top. The research agent is
+held to this: it only ever sees dev.
+
+**Walk-forward periods.** A model fitted once and then used for years is not how a strategy would
+be run, and one stretch of years is a narrow exam: an idea can suit 2017 to 2019 and nothing
+else. So dev and validation are each cut into periods. At the start of a period the model is
+fitted again, on everything from 2008 up to 35 days before the period, and that model makes the
+scores of that period only:
+
+```
+dev          2011-2012   model fitted on 2008-01-01 .. 2010-11-26
+             2013-2014   model fitted on 2008-01-01 .. 2012-11-26
+             2015-2016   model fitted on 2008-01-01 .. 2014-11-26
+             2017-2019   model fitted on 2008-01-01 .. 2016-11-26
+validation   2020-2021   model fitted on 2008-01-01 .. 2019-11-26
+             2022-2023   model fitted on 2008-01-01 .. 2021-11-26
+```
+
+No score ever comes from a model that saw its own period. The scores of a window are one
+backtest, and `evaluate` reports the result of the whole and of each period (`periods` in the
+result), so a result that one period carries shows. `referee.splits.walk_forward("dev")` lists
+the periods. The referee only scores what it is given: whoever makes the predictions does the
+refitting, as the research agent's harness does. Data that begins after 2008 loses the first dev
+periods (a period is used when there is about a year of history to fit on before it): the Yahoo
+cache and the demo begin in 2010, so their dev is 2013 to 2019, three periods.
+
+Refitting inside validation means the model of 2022-2023 is fitted on prices from 2020 and 2021.
+That is not a leak, since every score still comes from a model that saw only earlier days, and
+it is what makes validation test the same thing dev selected: a recipe (features, model,
+settings) that is refitted as time moves on. The sealed test period would be scored the same
+way.
 
 Each window ends 35 calendar days before the next one starts. Those days belong to no window.
 The reason: a model trained to predict "the return over the next N days" has labels that reach N
@@ -447,8 +480,8 @@ What it builds, and why:
   later. So a ticker's rows begin the day after it first ranks in the top 1,000 (`--watchlist`),
   and it is tradable only while it is in the top 500. The `in_universe` column says which days
   those are. Everything in the table on a given day is there because of data from before that day.
-- **Prices from 2007** (`--start`), three years before the first split, so that long lookbacks
-  have history when 2010 begins. They are adjusted for splits, dividends and spinoffs.
+- **Prices from 2007** (`--start`), a year before the first split, so that lookbacks of up to a
+  year have history when 2008 begins. They are adjusted for splits, dividends and spinoffs.
 - **A final loss for companies that failed.** A stock that stops trading is marked at its last
   price, which is about right for a takeover. After a bankruptcy the last exchange price
   overstates what holders got, so one more bar is added on the next trading day: -100% after a

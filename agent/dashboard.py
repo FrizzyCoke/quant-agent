@@ -34,7 +34,7 @@ import os
 import re
 import sys
 import webbrowser
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,12 @@ MAX_FEATURES = 40
 MAX_TEXT = 1200
 _SPLITS_TEXT = re.compile(
     r"fit (\S+) to (\S+), dev (\S+) to (\S+), validation (\S+) to (\S+), test from (\S+)"
+)
+# The same since dev and validation are walked through in periods, with the
+# model fitted again at the start of each (``Splits.describe``).
+_WALKED_TEXT = re.compile(
+    r"fit from (\S+); dev (\S+) to (\S+), model fitted again on ([^;]+); "
+    r"validation (\S+) to (\S+), model fitted again on ([^;]+); test from (\S+)"
 )
 
 
@@ -358,7 +364,8 @@ def _dataset(sessions: list[dict[str, Any]], tag: str) -> dict[str, Any]:
 def _periods(dataset: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
     """First and last day of each period: as the session recorded them, else as the results say."""
     periods: dict[str, Any] = {}
-    match = _SPLITS_TEXT.search(str(dataset.get("splits") or ""))
+    recorded = str(dataset.get("splits") or "")
+    match, walked = _SPLITS_TEXT.search(recorded), _WALKED_TEXT.search(recorded)
     if match:
         fit_start, fit_end, dev_start, dev_end, val_start, val_end, test_start = match.groups()
         periods = {
@@ -367,15 +374,55 @@ def _periods(dataset: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str
             "validation": [val_start, val_end],
             "test_start": test_start.rstrip(",."),
         }
+    elif walked:
+        fit_start, dev_start, dev_end, dev_fits, val_start, val_end, val_fits, test_start = (
+            walked.groups()
+        )
+        # Prices that begin late lose the first dev periods: the results say
+        # where dev began for this dataset.
+        scored = _scored_window(entries, "dev")
+        if scored and dev_start <= scored[0] <= dev_end:
+            dev_start = max(day for day in [*_days(dev_fits), dev_start] if day <= scored[0])
+        periods = {
+            # What the first model learns from. Later ones learn from more.
+            "fit": [fit_start, _day_before(dev_start)],
+            "dev": [dev_start, dev_end],
+            "validation": [val_start, val_end],
+            "test_start": test_start.rstrip(",."),
+            # The days on which the model was fitted again, on everything before.
+            "refits": {
+                "dev": [day for day in _days(dev_fits) if day > dev_start],
+                "validation": _days(val_fits),
+            },
+        }
     for split in SPLITS:
         if split in periods:
             continue
-        for entry in entries:
-            result = entry["results"][split]
-            if result and result.get("start") and result.get("end"):
-                periods[split] = [str(result["start"])[:10], str(result["end"])[:10]]
-                break
+        scored = _scored_window(entries, split)
+        if scored:
+            periods[split] = scored
     return periods
+
+
+def _scored_window(entries: list[dict[str, Any]], split: str) -> list[str] | None:
+    """First and last day of the first result there is on ``split``."""
+    for entry in entries:
+        result = entry["results"][split]
+        if result and result.get("start") and result.get("end"):
+            return [str(result["start"])[:10], str(result["end"])[:10]]
+    return None
+
+
+def _days(listed: str) -> list[str]:
+    """ISO dates out of "2011-01-01, 2013-01-01"."""
+    return re.findall(r"\d{4}-\d{2}-\d{2}", listed)
+
+
+def _day_before(day: str) -> str:
+    try:
+        return (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    except ValueError:
+        return day
 
 
 def _in_words(pick: dict[str, Any] | None, base: dict[str, Any] | None, tries: int) -> str:

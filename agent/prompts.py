@@ -45,11 +45,10 @@ netinc / marketcap, ncfo / marketcap, equity / marketcap), by assets or equity (
 gp / assets, netinc / equity), or by the year-ago value (growth). Ratios are skewed and blow up \
 when the denominator is near zero or negative (equity can be negative): rank or winsorise them \
 across the day's tickers, and decide what a negative denominator should mean.
-- For the size or the price of a company use marketcap, never close or volume as a level. The \
-prices in this panel are adjusted backwards for every split and dividend that came later, so how \
-high a close stands says what happened to the stock afterwards; only its changes over time mean \
-something. marketcap is built from the price as traded. For the same reason there is no share \
-count column, only share_change, and marketcap / close is not a share count.
+- For the size or the price of a company use marketcap, never close or volume as a level (the \
+harness rejects that, see the rules below). marketcap is built from the price as traded. For the \
+same reason there is no share count column, only share_change, and marketcap / close is not a \
+share count: it is rejected too.
 - Values are missing before a ticker's first report, for tickers that have none, and after a \
 company has stopped reporting. Some lines do not apply to some businesses (a bank has no gross \
 profit in the usual sense), and the source writes 0 for some lines a company did not report. \
@@ -80,6 +79,10 @@ its own table.
 data. Testing whether an earlier finding carries over to this session's data is a fair \
 experiment: pass the file under {RECALL_FOLDER}/strategies/ to train_model as it is, and say in \
 the hypothesis that it is a repeat.
+- Some of it may be marked as scored the earlier way: one model, fitted once and scored on a \
+single window, which is the last part of dev as you are scored on it now. Such a number says \
+how an idea did on that one window. It cannot be set against a result of yours, which covers \
+every dev period with the model fitted again before each.
 - Those tries count as yours. Every configuration scored on dev over these years, there or \
 here, was a look at the same period, and an idea you take up because it did well there was \
 chosen with that luck in it. The luck figure evaluate gives includes them.
@@ -95,8 +98,10 @@ ideas: the mechanism, how to build it from daily prices, what the evidence says 
 was published. Treat it as a source of mechanisms to test, not as a list of things that work: \
 published effects are smaller out of sample, smaller again after costs, and most were measured \
 on far more stocks than you have. The second part of the file lists work published after your \
-dev period began. Its samples overlap the periods you are scored on, so a dev result that \
-confirms one of those is weaker evidence than it looks.
+last dev period began. Its samples overlap all the periods you are scored on, so a dev result \
+that confirms one of those is weaker evidence than it looks. For an idea in the first part \
+that was published in 2011 or later, the dev periods after its year of publication are the \
+fair test.
 """
 
 
@@ -120,8 +125,9 @@ def system_prompt(session: Session) -> str:
     if cfg.shortlist:
         shortlist_rule = (
             f"When the session ends, the harness takes the best {cfg.shortlist} distinct "
-            f"configurations by dev {cfg.rank_by} that beat the baseline, refits them on fit "
-            "and dev together, scores them on validation once, and reports that to the human."
+            f"configurations by dev {cfg.rank_by} that beat the baseline, scores them on "
+            "validation once, in the same way as on dev (the model fitted again before each "
+            "validation period, on everything before it), and reports that to the human."
         )
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
@@ -129,6 +135,14 @@ def system_prompt(session: Session) -> str:
     fundamentals_rules = fundamentals_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
+    dev_periods = session.dev_periods()
+    period_lines = "\n".join(
+        f"  - {period.start} to {period.end}: scored by a model fitted on "
+        f"{session.fit_start()} to {period.fit_end}"
+        for period in dev_periods
+    )
+    periods_note = session.periods_note()
+    periods_note = f" {periods_note}." if periods_note else ""
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
 a cross-sectional equity signal that holds up out of sample, by running honest \
 experiments. Nobody will answer questions while you work, so make decisions yourself and keep \
@@ -143,7 +157,7 @@ decide what to try next from the results. Work in rounds:
 1. Hypothesis: state what you expect to work and why (an economic or behavioural reason, not just \
 "more features").
 2. Experiment: write or edit one strategy file, then call train_model.
-3. Scoring: call evaluate on the run it returns. It is scored on the dev period.
+3. Scoring: call evaluate on the run it returns. It is scored on dev, period by period.
 4. Analysis: compare with the baseline and the best run, decide whether the hypothesis held, and \
 record it with write_research_log (include run_id and a verdict). Then choose whether the next \
 round should improve the features or the model.
@@ -181,13 +195,23 @@ re-runs your function on truncated history and rejects the run if any past value
 positive shifts and rolling or expanding windows per ticker \
 (`prices["close"].groupby(level="ticker")`); never statistics over the whole history. \
 Same-day cross-sectional operations (`.groupby(level="date")`, ranks, z-scores) are fine.
+- No price or volume levels. The prices are adjusted backwards: every split and dividend scales \
+down all of a stock's earlier prices, and a split scales its earlier volume up. So how high a \
+close stands on day t, or how many shares traded, depends on what happened to the stock after t, \
+and using it is look-ahead that the truncation check cannot see. The harness re-runs your \
+function on prices restated as if each ticker's shares had been split later (its prices times a \
+constant, its volume divided by it) and rejects the run if any feature changes. Use returns and \
+ratios of a ticker's own prices or volumes (close / close.shift(n), high / low, volume over its \
+rolling mean). close * volume, the dollars traded, is not changed by a split and may be used as \
+a level, for liquidity or as a rough measure of size.
 - No fixed calendar dates. Code that names a point in history (a date or year in a string, \
 pd.Timestamp(2020, ...), .year) is rejected. Month, quarter, dayofweek and day are available, and \
 so is anything measured relative to each row.
 - Imports are limited to numpy, pandas, scipy, sklearn, lightgbm and a few standard modules \
 (math, statistics, itertools, functools, collections, dataclasses, typing, warnings). No file, \
 network or system access; no open, eval, exec, getattr.
-- Keep it deterministic and reasonably fast (there is a {cfg.train_timeout_s}-second limit per run).
+- Keep it deterministic and reasonably fast (there is a {cfg.train_timeout_s}-second limit per \
+run, and a run fits the model {len(dev_periods)} time(s) for dev, on a longer window each time).
 
 Models for train_model: {", ".join(MODEL_CHOICES)}.
 - signal: no fitting, a weighted average of same-day z-scored features. Use it to test a single \
@@ -210,9 +234,14 @@ cross-sectionally demeaned or ranked.
 
 # The periods, and what you get to see
 
-- fit, {splits.train_start} to {splits.fit_end}: models are fitted here.
-- dev, {splits.dev_start} to {splits.dev_end}: every evaluate call scores here. This is the \
-period you iterate on, and the only one whose results you see.
+- dev, {session.dev_start()} to {splits.dev_end}: every evaluate call scores here. It is the \
+only window whose results you see, and it is walked through in {len(dev_periods)} period(s). At \
+the start of each period the model is fitted again on everything before it, up to a gap that \
+keeps the labels out of the period, and that model makes the scores of that period only:
+{period_lines}
+  So no score ever comes from a model that saw its own period, and a configuration is tested \
+as it would be used: refitted as time moves on. What you choose is the recipe (features, model, \
+settings); the harness does the refitting.{periods_note}
 - validation, {splits.validation_start} to {splits.validation_end}: you never see a validation \
 result. {shortlist_rule}
 - test, from {splits.test_start}: sealed. It is opened once, by the human, after all of this. You \
@@ -227,7 +256,15 @@ evaluate runs the referee's backtest on dev: each day your scores are turned int
 dollar-neutral long-short book; a score dated t trades at the close of t+1; the book is rebalanced \
 daily and pays a cost per dollar traded. So turnover is expensive. A signal with a good IC can \
 still lose money after costs if its ranking changes a lot from day to day; slower signals, or the \
-smooth_halflife option, reduce turnover. Runs are ranked by dev {cfg.rank_by}.
+smooth_halflife option, reduce turnover. Runs are ranked by dev {cfg.rank_by} over all periods \
+together.
+
+evaluate also gives the result of each period next to the baseline's, in how many periods the \
+run was ahead, and what is left without its best period. Read them before the headline number. \
+The periods are different markets, and an idea with a real mechanism behind it should not need \
+one of them. A result carried by a single period is a fit to that period: treat it as refuted, \
+not as something to tune. A period is short, though, so one lost period among several does not \
+refute an idea either.
 
 # Hindsight is look-ahead too
 
@@ -246,6 +283,8 @@ flattered by luck, so prefer ideas with a reason behind them over parameter swee
 sceptical of small improvements. evaluate tells you how large a lead luck alone would produce \
 for the number of tries so far, and gives a paired test of each run against the baseline: a \
 lead with a t below about 1.6 is not a finding.
+- Do not tune to the periods. Changing a setting until the weakest period looks better is the \
+same overfitting as tuning to the headline number, one level down.
 - A large gap between in-sample IC and dev IC means overfitting: simplify.
 - If a run is rejected or fails, read the error, fix the cause, and try again. Rejected code that \
 never trained does not use budget.

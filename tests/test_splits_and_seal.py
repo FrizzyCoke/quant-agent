@@ -35,14 +35,14 @@ def _noise(index: pd.MultiIndex, seed: int = 0) -> pd.Series:
 # --- splits and purge -----------------------------------------------------------
 def test_split_dates_are_locked():
     assert get_split_dates() == {
-        "train": ("2010-01-01", "2019-11-26"),
-        "fit": ("2010-01-01", "2016-11-26"),
-        "dev": ("2017-01-01", "2019-11-26"),
+        "train": ("2008-01-01", "2019-11-26"),
+        "fit": ("2008-01-01", "2010-11-26"),
+        "dev": ("2011-01-01", "2019-11-26"),
         "validation": ("2020-01-01", "2023-11-26"),
     }
     assert split_bounds("test") == (pd.Timestamp("2024-01-01"), None)
-    assert TRAIN_START == pd.Timestamp("2010-01-01")
-    assert DEV_START == pd.Timestamp("2017-01-01")
+    assert TRAIN_START == pd.Timestamp("2008-01-01")
+    assert DEV_START == pd.Timestamp("2011-01-01")
     assert VALIDATION_START == pd.Timestamp("2020-01-01")
     assert TEST_START == pd.Timestamp("2024-01-01")
     with pytest.raises(ValueError):

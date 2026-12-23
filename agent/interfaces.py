@@ -18,7 +18,11 @@ What it relies on:
   ``"validation"``. Given ``returns_path=...`` it also saves the daily returns
   behind the metrics there, for ``referee.evaluate.read_daily_returns``.
 * ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
-  result has the keys ``train``, ``fit``, ``dev`` and ``validation``.
+  result has the keys ``train``, ``fit``, ``dev`` and ``validation``, and
+  ``get_walk_forward()``, which lists the periods of ``dev`` and of
+  ``validation`` with the end of the window each period's model is fitted on.
+  ``evaluate(..., split="dev", start=...)`` scores dev from a later period on,
+  and every result has a ``periods`` list with the result of each period.
 * ``data.store.data_dir()`` is where the price cache lives, and
   ``data.seal.UNSEAL_ENV_VAR`` names the variable that opens the test period.
 * ``data.universe.in_group(ticker, group)`` says whether a ticker is one of
@@ -51,7 +55,7 @@ import pandas as pd
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
 
-from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, UNIVERSE_NOTES, Splits
+from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, UNIVERSE_NOTES, Period, Splits
 
 
 class BackendError(RuntimeError):
@@ -78,6 +82,8 @@ def _clean_metric(value: Any) -> Any:
     """Turn numpy scalars into plain Python values so metrics serialise as JSON."""
     if isinstance(value, (list, tuple)):
         return [_clean_metric(v) for v in value]
+    if isinstance(value, dict):  # the result of one period
+        return {str(key): _clean_metric(v) for key, v in value.items()}
     if hasattr(value, "item") and not isinstance(value, (str, bytes)):
         try:
             value = value.item()
@@ -239,22 +245,41 @@ class Backend:
         raise ValueError(f"split must be 'dev' or 'validation', got {split!r}")
 
     def evaluate(
-        self, predictions: pd.Series, split: str, returns_path: Path | None = None
+        self,
+        predictions: pd.Series,
+        split: str,
+        returns_path: Path | None = None,
+        start: str | None = None,
     ) -> dict[str, Any]:
         """Score predictions on dev or on validation. There is no other split here.
 
         The agent's own tools only ever ask for dev. Validation is scored by
         the harness, for the shortlist, when a session ends. With
         ``returns_path`` the referee also saves the daily returns there.
+
+        ``start`` is for dev only: the first day of the first dev period the
+        session can use, when its prices begin too late for the earlier ones
+        (``Session.dev_periods``). Validation is always scored whole.
         """
-        start, end = self.window(split)
+        first, end = self.window(split)
+        later = start is not None and pd.Timestamp(start) != first
+        if later and split != "dev":
+            raise ValueError("only dev may be scored from a later start")
+        if later and pd.Timestamp(start) not in [
+            pd.Timestamp(p.start) for p in self.splits.dev_periods
+        ]:
+            raise ValueError(f"{start} is not the first day of a dev period")
+        if later:
+            first = pd.Timestamp(start)
         if not isinstance(predictions, pd.Series):
             raise TypeError("predictions must be a Series indexed by (date, ticker)")
         dates = predictions.index.get_level_values("date")
-        predictions = predictions[(dates >= start) & (dates <= end)]
+        predictions = predictions[(dates >= first) & (dates <= end)]
         if predictions.empty:
             raise BackendError(f"no predictions fall inside the {split} window")
-        extra = {} if returns_path is None else {"returns_path": returns_path}
+        extra: dict[str, Any] = {} if returns_path is None else {"returns_path": returns_path}
+        if later:
+            extra["start"] = first
         raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
@@ -263,6 +288,21 @@ class Backend:
 
 def _iso(value: Any) -> str:
     return pd.Timestamp(value).date().isoformat()
+
+
+def _periods(referee_splits: Any, split: str) -> tuple[Period, ...]:
+    """The walk-forward periods of ``split`` as the referee states them.
+
+    Empty for a referee that does not walk through its splits, which
+    ``Splits`` reads as one period.
+    """
+    listed = getattr(referee_splits, "get_walk_forward", None)
+    if not callable(listed):
+        return ()
+    return tuple(
+        Period(_iso(part["fit_end"]), _iso(part["start"]), _iso(part["end"]))
+        for part in listed()[split]
+    )
 
 
 def read_splits(referee_splits: Any = None) -> Splits:
@@ -281,6 +321,8 @@ def read_splits(referee_splits: Any = None) -> Splits:
             validation_start=_iso(dates["validation"][0]),
             validation_end=_iso(dates["validation"][1]),
             test_start=_iso(referee_splits.TEST_START),
+            dev_periods=_periods(referee_splits, "dev"),
+            validation_periods=_periods(referee_splits, "validation"),
         )
     except (ImportError, AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc

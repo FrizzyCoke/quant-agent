@@ -29,6 +29,7 @@ from .library import (
     Memory,
     Past,
     dataset_line,
+    earlier_way_note,
     finite,
     flat,
     fmt,
@@ -81,6 +82,14 @@ def render_tried(memory: Memory) -> str:
         lines += ["Nothing is on file yet.", ""]
     for label, dataset, same_data, group in _groups(memory):
         lines += [f"## {label}: {_where(same_data)}", "", f"Data: {dataset_line(dataset)}.", ""]
+        if group[0].earlier_way:
+            lines += [
+                "These runs were " + earlier_way_note(dataset) + ". That window is the last "
+                "part of dev as you are scored on it now. Your results cover every dev period, "
+                "with the model fitted again before each, so the numbers below cannot be set "
+                "against yours: read them as evidence about an idea on that one window.",
+                "",
+            ]
         baseline = memory.baseline_of(group[0])
         if baseline is not None:
             lines += [
@@ -171,11 +180,19 @@ def digest(session: Session) -> str:
         base = baseline.metric(metric) if baseline is not None else None
         lead = f", lead {fmt(past.metric(metric) - base, 2, True)}" if base is not None else ""
         test = finite((past.run.get("dev_test") or {}).get("tstat"))
+        how = ", scored the earlier way" if past.earlier_way else ""
         lines.append(
-            f"- {past.label} {past.run_id} ({'this' if past.same_data else 'other'} data): "
+            f"- {past.label} {past.run_id} ({'this' if past.same_data else 'other'} data{how}): "
             f"{flat(settings_line(past.run), 80)}, {metric} {fmt(past.metric(metric))}{lead}"
             + (f", paired t {test:.2f}" if test is not None else "")
             + f" | {flat(past.run.get('hypothesis'), 160)}"
+        )
+    older = memory.scored_the_earlier_way()
+    if older:
+        lines.append(
+            f"{len(older)} of these runs were {earlier_way_note(older[0].dataset)}. Their "
+            "numbers are for that one window, the last part of dev as it is now, and are not "
+            "comparable with a result over all of your dev periods."
         )
     lines.append(
         f"All of it, with the failures, is in {RECALL_FOLDER}/tried.md. The notes those "

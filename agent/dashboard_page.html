@@ -303,8 +303,14 @@ function colorOf(study, id) {
 function renderPeriods(study) {
   const p = study.periods || {};
   const days = (pair) => pair ? Math.max((new Date(pair[1]) - new Date(pair[0])) / 864e5, 30) : 0;
+  // Since dev and validation are walked through in periods, the model is fitted again
+  // at the start of each period, on everything before it.
+  const refits = p.refits ? [...(p.refits.dev || []), ...(p.refits.validation || [])] : [];
+  const fitNote = refits.length
+    ? "The first model learns from these years. The model is then trained again on everything before, at the start of each later period (" + refits.map((day) => day.slice(0, 4)).join(", ") + "), and each model scores only its own period."
+    : "The model learns from these years.";
   const parts = [
-    ["fit", "Fit", p.fit, "The model learns from these years.", "You know it as the training set."],
+    ["fit", "Fit", p.fit, fitNote, "You know it as the training set."],
     ["dev", "Dev", p.dev, "Every idea is scored here, and the researcher sees the score and uses it to choose and to tune.", "You know it as the validation set."],
     ["validation", "Validation", p.validation, "Only the few best ideas are scored here, once each, after the search has ended. The researcher never sees it.", "You know it as the test set."],
     ["test", "Test", p.test_start ? [p.test_start, null] : null, "Sealed. Nothing has been scored here. It is kept for one last check of one chosen idea.", "A second test set, held back."],

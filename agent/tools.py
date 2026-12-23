@@ -23,6 +23,7 @@ from .library import earlier_search
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
 from .paired import lead_test
+from .periods import summary_lines
 from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
 from .runner import UNIVERSE_COLUMN, hide_tickers
 from .session import Session
@@ -198,6 +199,30 @@ def _early_stopping_line(stopping: dict[str, Any]) -> str:
     )
 
 
+def dev_periods_line(session: Session) -> str:
+    """The dev periods a session scores, with the window each period's model is fitted on."""
+    first = session.fit_start()
+    parts = [
+        f"{period.start} to {period.end} (model fitted on {first} to {period.fit_end})"
+        for period in session.dev_periods()
+    ]
+    note = session.periods_note()
+    return "; ".join(parts) + (f". {note}." if note else ".")
+
+
+def _fits_line(info: dict[str, Any]) -> str | None:
+    """How often the model was fitted for dev, and on how much, from the runner's summary."""
+    fits = [fit for fit in info.get("periods") or [] if isinstance(fit, dict)]
+    if len(fits) < 2:
+        return None
+    sizes = ", ".join(f"up to {fit.get('fit_end')}: {fit.get('n_train_rows')} rows" for fit in fits)
+    return (
+        f"The model was fitted {len(fits)} times, once before each dev period, each time on "
+        f"everything up to a gap before the period ({sizes}). The in-sample figures above are "
+        "of the last fit."
+    )
+
+
 class ResearchTools:
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -271,6 +296,7 @@ class ResearchTools:
         lines = [
             f"Source: {backend.name}",
             f"Splits: {splits.describe()}",
+            f"Dev periods in this session: {dev_periods_line(session)}",
             f"This selection: {view_dates.min().date()} to {view_dates.max().date()}, "
             f"{view_dates.nunique()} trading days, {n_tickers} tickers, {len(view)} rows",
             f"Universe: {backend.universe_note(session.config.universe)}.",
@@ -372,17 +398,21 @@ class ResearchTools:
             f"Training rows: {info.get('n_train_rows')} over {info.get('n_train_days')} days",
             f"In-sample rank IC against the {record.horizon}-day forward return: "
             f"{info.get('train_ic')} over {info.get('train_ic_days')} days "
-            "(in-sample, on the fit window, so it flatters the model)",
+            "(in-sample, on the last fit window, so it flatters the model)",
         ]
         if info.get("importance"):
             lines.append(f"Importance or coefficients: {info['importance']}")
         stopping = info.get("early_stopping")
         if isinstance(stopping, dict):
             lines.append(_early_stopping_line(stopping))
+        fits = _fits_line(info)
+        if fits:
+            lines.append(fits)
         lines += [
             f"Dev predictions: {info.get('n_pred_rows')} scores on {info.get('pred_days')} of "
             f"{info.get('dev_days')} dev days, coverage {info.get('pred_coverage')}",
-            f"Look-ahead check: {info.get('lookahead_check')}",
+            f"Look-ahead check: {info.get('lookahead_check')}. Price-level check: "
+            f"{info.get('level_check', 'not run')}",
             f'Next: call evaluate with run_id="{record.run_id}" to score it on dev.',
         ]
         return _result("\n".join(lines) + self._budget())
@@ -401,9 +431,11 @@ class ResearchTools:
             record, cached = evaluate_run(session, run_id)
         metrics = record.metrics or {}
         splits = session.splits
+        n_periods = len(session.dev_periods())
+        walked = f", {n_periods} periods" if n_periods > 1 else ""
         lines = [
-            f"{record.run_id} on dev ({splits.dev_start} to "
-            f"{splits.dev_end}){' (already evaluated)' if cached else ''}: "
+            f"{record.run_id} on dev ({session.dev_start()} to "
+            f"{splits.dev_end}{walked}){' (already evaluated)' if cached else ''}: "
             f"{format_metrics(record)}"
         ]
         if not record.valid:
@@ -420,6 +452,11 @@ class ResearchTools:
         metric = session.config.rank_by
         order = ranked(runs, metric)
         baseline = latest_baseline(runs)
+        if record.valid:
+            # Dev only, like everything else shown here.
+            lines += summary_lines(
+                session, record, None if record.baseline else baseline, metric, "dev"
+            )
         if baseline is not None and baseline.run_id != record.run_id:
             lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
             # Dev only, like everything else shown here.
@@ -532,17 +569,19 @@ def build_server(session: Session):
         tool(
             "train_model",
             "Train one configuration: run build_features from a strategy file in the "
-            "sandbox, check it for look-ahead, fit the chosen model on the fit window "
-            f"({splits.train_start} to {splits.fit_end}) and store its scores for the dev "
-            f"window ({splits.dev_start} to {splits.dev_end}). Uses one training run from "
-            "the budget. Returns a run_id plus in-sample diagnostics; call evaluate for "
-            "the dev result.",
+            "sandbox, check it for look-ahead and for use of price levels, then walk through "
+            f"dev ({session.dev_start()} to {splits.dev_end}) period by period: before each "
+            "period the chosen model is fitted on everything from "
+            f"{session.fit_start()} up to a gap before the period, and that model makes the "
+            "scores of that period. Uses one training run from the budget. Returns a run_id "
+            "plus in-sample diagnostics; call evaluate for the dev result.",
             TRAIN_MODEL_SCHEMA,
         )(tools.train_model),
         tool(
             "evaluate",
             "Score a trained run on the dev window with the referee's backtest and return "
-            "IC, Sharpe, CAGR, max drawdown and turnover after costs. Dev only: validation "
+            "IC, Sharpe, CAGR, max drawdown and turnover after costs, for the whole of dev "
+            "and for each of its periods. Dev only: validation "
             "is scored by the harness for a shortlist when the session ends, and the test "
             "split cannot be scored from here at all.",
             EVALUATE_SCHEMA,

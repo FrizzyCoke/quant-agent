@@ -469,13 +469,21 @@ def test_the_dev_model_is_fitted_before_dev_starts(session):
     assert outcome.ok, outcome.message
     info = outcome.record.train
     days = session.prices().index.get_level_values("date").unique()
-    fit_days = days[days <= pd.Timestamp(session.splits.fit_end)]
-    # Labels come from fit-window prices only, so the last horizon + 1 days
-    # of the window cannot be trained on.
-    assert info["n_train_days"] <= len(fit_days) - 22
+    periods = session.dev_periods()
+    assert [fit["fit_end"] for fit in info["periods"]] == [p.fit_end for p in periods]
+    for fit, period in zip(info["periods"], periods, strict=True):
+        fit_days = days[days <= pd.Timestamp(period.fit_end)]
+        # Labels come from fit-window prices only, so the last horizon + 1 days
+        # of the window cannot be trained on.
+        assert 0 < fit["n_train_days"] <= len(fit_days) - 22
+        assert fit["pred_days"] == len(
+            days[(days >= pd.Timestamp(period.start)) & (days <= pd.Timestamp(period.end))]
+        )
+    # The figures at the top describe the last fit.
+    assert info["n_train_days"] == info["periods"][-1]["n_train_days"]
     assert info["dev_days"] == len(
         days[
-            (days >= pd.Timestamp(session.splits.dev_start))
+            (days >= pd.Timestamp(session.dev_start()))
             & (days <= pd.Timestamp(session.splits.dev_end))
         ]
     )
@@ -546,7 +554,7 @@ def test_a_failure_in_the_validation_refit_never_reaches_the_researcher(session)
     with pytest.raises(FileNotFoundError):
         validate_run(session, "r002")
     report = build_report(session, {"stop_reason": "test"})
-    assert "Refit on all of train (for validation) failed" in report
+    assert "The fit for validation failed" in report
     assert "LEAK-OF-WHAT-VALIDATION-LOOKED-LIKE" in report
 
 

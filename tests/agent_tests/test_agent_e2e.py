@@ -233,7 +233,7 @@ def test_recall_puts_earlier_research_in_front_of_the_researcher(tmp_path):
     assert "## first: other data than this session's" in results[1]["text"]
     assert "eighteen months of momentum, an earlier idea" in results[1]["text"]
     assert "Eighteen-month momentum held on dev" in results[2]["text"]
-    assert "Part 1: published before the dev period began" in results[3]["text"]
+    assert "Part 1: published before the last dev period began" in results[3]["text"]
     # The code of the earlier run trains as it is, straight from the folder.
     assert "Trained r002" in results[5]["text"] and not results[5]["is_error"]
     # It is the earlier idea again, so there is no other earlier try to allow for.

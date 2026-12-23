@@ -39,6 +39,15 @@ that knew it would be tuning on validation one session at a time.
 Results are matched by what was ranked (stocks or ETFs), by real or simulated
 prices, and by the period boundaries. A run made with other boundaries is
 kept but never shown or counted: its dev period could be another's validation.
+
+There is one exception, for results from before dev was walked through in
+periods. Then a model was fitted once and scored on one window (2017 to 2019),
+and validation and test were where they are now. That window is the last part
+of dev as it is today, so each of those results was a look at years dev still
+covers, and nothing in them comes from validation. They are counted as
+earlier tries, and wherever they are counted or shown they are marked as
+scored the earlier way: their dev numbers are for one window and one fit, and
+cannot be set against a result over all periods (see ``how_scored``).
 """
 
 from __future__ import annotations
@@ -48,6 +57,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -57,8 +67,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import config as config_module
-from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig
-from .interfaces import BackendError, read_splits
+from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
+from .interfaces import BackendError
 from .noise import luck_allowance
 from .paired import lead_test
 from .rerun import reruns_by_run
@@ -82,6 +92,9 @@ DEV_FIELDS = (
     "valid",
     "flags",
 )
+# And of each period of it (``periods`` in a dev result).
+PERIOD_FIELDS = ("start", "end", "n_days", "sharpe", "sharpe_gross", "ic", "cagr", "turnover")
+MAX_PERIODS = 24
 MAX_CODE_CHARS = 40_000
 MAX_ERROR_CHARS = 300
 MAX_NOTE_CHARS = 2000
@@ -90,6 +103,90 @@ MAX_FEATURES = 40
 
 class LibraryError(ValueError):
     """The workspace cannot be filed, or the library cannot be read."""
+
+
+# --- how a dev result was made ----------------------------------------------------
+# The period boundaries as sessions recorded them before dev was walked
+# through in periods: one fit window, one dev window.
+_SINGLE_WINDOW = re.compile(
+    r"^fit (\S+) to (\S+), dev (\S+) to (\S+), validation (\S+) to (\S+), "
+    r"test from (\S+) \(sealed\)$"
+)
+# What those boundaries were, for logs that did not record them. Every such
+# log was written before the boundaries first moved.
+SPLITS_BEFORE_PERIODS = (
+    "fit 2010-01-01 to 2016-11-26, dev 2017-01-01 to 2019-11-26, "
+    "validation 2020-01-01 to 2023-11-26, test from 2024-01-01 (sealed)"
+)
+SAME, EARLIER_WAY = "same", "earlier way"
+
+
+def single_window(recorded: Any) -> dict[str, str] | None:
+    """The windows of a result made with one fit and one dev window, or None."""
+    match = _SINGLE_WINDOW.match(str(recorded or ""))
+    if match is None:
+        return None
+    names = ("fit_start", "fit_end", "dev_start", "dev_end", "validation_start",
+             "validation_end", "test_start")  # fmt: skip
+    return dict(zip(names, match.groups(), strict=True))
+
+
+def how_scored(recorded: Any, splits: Splits) -> str | None:
+    """Whether results recorded with the boundaries ``recorded`` bear on a session with ``splits``.
+
+    ``SAME``: the same boundaries, so the same dev. ``EARLIER_WAY``: one fit
+    and one dev window, from before dev was walked through in periods, with
+    that window inside today's train period and validation and test where
+    they are now. Such a result was a look at years dev still covers, and
+    counts as a try, but its numbers are not comparable with today's. None:
+    anything else, which is never shown or counted, because its dev window
+    could reach into this session's validation.
+    """
+    if recorded == splits.describe():
+        return SAME
+    old = single_window(recorded)
+    if old is None or not splits.walk_forward:
+        return None
+    same_exam = (old["validation_start"], old["validation_end"], old["test_start"]) == (
+        splits.validation_start,
+        splits.validation_end,
+        splits.test_start,
+    )
+    # ISO dates compare as text.
+    inside_train = splits.train_start <= old["dev_start"] <= old["dev_end"] <= splits.train_end
+    return EARLIER_WAY if same_exam and inside_train else None
+
+
+# What has to agree for a dataset scored the earlier way to be taken as the
+# prices a session has now.
+_SAME_PRICES_FIELDS = ("universe", "demo", "tickers", "first", "last", "list", "fundamentals")
+
+
+def same_prices(dataset: dict[str, Any], now: dict[str, Any]) -> bool:
+    """Whether a dataset scored the earlier way is, as far as can be told, today's prices.
+
+    A data tag covers the period boundaries, so the same price cache has one
+    tag before dev was walked through in periods and another after. For
+    results from before, "the same data" is therefore judged by what a session
+    recorded about its prices: the universe, the number of tickers, the first
+    and last day, the rule for the stock list, and whether financials were
+    loaded. That cannot tell a newer download of the same list apart, which
+    errs on the side of counting a look at validation.
+    """
+    if not dataset.get("exact"):
+        return False
+    return all(dataset.get(name) == now.get(name) for name in _SAME_PRICES_FIELDS)
+
+
+def earlier_way_note(dataset: dict[str, Any]) -> str:
+    """One sentence on how a dataset's results were scored, when it was the earlier way."""
+    old = single_window(dataset.get("splits"))
+    if old is None:
+        return ""
+    return (
+        f"scored the earlier way: one model, fitted on {old['fit_start']} to {old['fit_end']} "
+        f"and scored on {old['dev_start']} to {old['dev_end']} only, never fitted again"
+    )
 
 
 # --- one workspace, as the library keeps it -------------------------------------
@@ -166,6 +263,8 @@ def describe_dataset(session: Session) -> dict[str, Any]:
         "universe": session.config.universe,
         "demo": bool(session.backend.synthetic),
         "splits": session.splits.describe(),
+        # The dev periods the data was long enough for, as (first day, last day).
+        "dev_periods": [[period.start, period.end] for period in session.dev_periods()],
         "tickers": int(prices.index.get_level_values("ticker").nunique()),
         "first": dates.min().date().isoformat(),
         "last": dates.max().date().isoformat(),
@@ -183,6 +282,7 @@ _DATASET_FIELDS = (
     "universe",
     "demo",
     "splits",
+    "dev_periods",
     "tickers",
     "first",
     "last",
@@ -201,17 +301,15 @@ def _datasets(
     runs: dict[str, RunRecord],
     starts: dict[str, dict[str, Any]],
     session: Session | None,
-    splits_now: str,
 ) -> dict[str, dict[str, Any]]:
     """Describe each dataset the workspace's runs were made on, by data tag.
 
     Best source first: the session that is filing (it has the data in hand),
     then what a session recorded about its data when it started. Logs written
     before sessions recorded that say only which universe they ranked; for
-    those the period boundaries are taken to be the ones in force now, which
-    holds for every log that has dev results at all (the boundaries have not
-    moved since the dev period was introduced). A run whose session recorded
-    nothing cannot be placed and is left out.
+    those the period boundaries are taken to be ``SPLITS_BEFORE_PERIODS``,
+    the ones in force until sessions began to record theirs. A run whose
+    session recorded nothing cannot be placed and is left out.
     """
     found: dict[str, dict[str, Any]] = {}
     described = [start.get("dataset") for start in starts.values()]
@@ -233,7 +331,7 @@ def _datasets(
                 "tag": record.data_tag,
                 "universe": data["universe"],
                 "demo": bool(data.get("demo")),
-                "splits": splits_now,
+                "splits": SPLITS_BEFORE_PERIODS,
                 "exact": False,
             }
     # A rough size for datasets nobody described: rows per day of the fits.
@@ -265,6 +363,19 @@ def _dev_test(config: AgentConfig, record: RunRecord, baseline: RunRecord | None
     return kept if kept["tstat"] is not None else None
 
 
+def _dev_result(metrics: dict[str, Any]) -> dict[str, Any] | None:
+    """What is kept of a dev result: the named fields, and the named fields of each period."""
+    kept = {name: metrics[name] for name in DEV_FIELDS if name in metrics}
+    listed = metrics.get("periods")
+    if isinstance(listed, list):
+        kept["periods"] = [
+            {name: period[name] for name in PERIOD_FIELDS if name in period}
+            for period in listed[:MAX_PERIODS]
+            if isinstance(period, dict)
+        ]
+    return kept or None
+
+
 def _run_entry(
     config: AgentConfig, record: RunRecord, baseline: RunRecord | None
 ) -> dict[str, Any]:
@@ -291,7 +402,7 @@ def _run_entry(
         "features": [str(name) for name in (record.train.get("features") or [])[:MAX_FEATURES]],
         "train_ic": finite(record.train.get("train_ic")),
         "error": error,
-        "dev": {name: metrics[name] for name in DEV_FIELDS if name in metrics} or None,
+        "dev": _dev_result(metrics),
         "dev_test": _dev_test(config, record, baseline),
         "code": code,
         # Without the code a run cannot be recognised elsewhere: it counts as itself.
@@ -317,8 +428,7 @@ def build_snapshot(config: AgentConfig, session: Session | None = None) -> dict[
         for e in events
         if e["kind"] == "session" and e.get("event") == "start"
     }
-    splits_now = (session.splits if session is not None else read_splits()).describe()
-    datasets = _datasets(runs, starts, session, splits_now)
+    datasets = _datasets(runs, starts, session)
 
     entries, unplaced = [], 0
     looks: Counter[str] = Counter()
@@ -474,6 +584,10 @@ class Past:
     dataset: dict[str, Any]
     same_data: bool  # made on the very data of the session that is asking
     own: bool  # made in the asking workspace (on other data)
+    # Scored with one fit on one dev window, before dev was walked through in
+    # periods (see ``how_scored``): a try that counts, with a number that
+    # cannot be set against a result of today's.
+    earlier_way: bool = False
 
     @property
     def run_id(self) -> str:
@@ -515,6 +629,10 @@ class Memory:
     def scored(self) -> list[Past]:
         """Earlier configurations with a valid dev result, baselines aside."""
         return [p for p in self.past if not p.baseline and p.metric(self.metric) is not None]
+
+    def scored_the_earlier_way(self) -> list[Past]:
+        """Those of ``scored`` that were made with one fit on one dev window."""
+        return [p for p in self.scored() if p.earlier_way]
 
     def own_run_ids(self) -> set[str]:
         return {p.run_id for p in self.past if p.own}
@@ -577,11 +695,20 @@ def read_memory(session: Session) -> Memory:
     cfg = session.config
     own = workspace_id(session.log.events())
     tag = session.data_tag()
-    splits = session.splits.describe()
+    splits = session.splits
     snapshots = Library(cfg.memory_dir).read()
     labels = _labels(snapshots)
     datasets = _all_datasets(snapshots)
     memory = Memory(metric=cfg.rank_by)
+    now = describe_dataset(session)
+
+    def these_prices(data_tag: Any, dataset: dict[str, Any]) -> bool:
+        """Made on the prices this session has: the same tag, or the same prices before the
+        boundaries changed."""
+        if data_tag == tag:
+            return True
+        earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
+        return earlier_way and same_prices(dataset, now)
 
     def bears(data_tag: Any) -> dict[str, Any] | None:
         dataset = datasets.get(str(data_tag))
@@ -589,7 +716,7 @@ def read_memory(session: Session) -> Memory:
             dataset is None
             or dataset.get("universe") != cfg.universe
             or bool(dataset.get("demo")) != bool(session.backend.synthetic)
-            or dataset.get("splits") != splits
+            or how_scored(dataset.get("splits"), splits) is None
         ):
             return None
         return dataset
@@ -608,7 +735,9 @@ def read_memory(session: Session) -> Memory:
             same = run.get("data_tag") == tag
             if mine and same:
                 continue  # in this workspace's own log, and counted there
-            memory.past.append(Past(label, ident, run, dataset, same, mine))
+            earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
+            on_these = these_prices(run.get("data_tag"), dataset)
+            memory.past.append(Past(label, ident, run, dataset, on_these, mine, earlier_way))
         for note in snapshot.get("notes") or []:
             if not isinstance(note, dict) or bears(note.get("data_tag")) is None:
                 continue
@@ -617,9 +746,10 @@ def read_memory(session: Session) -> Memory:
             memory.notes.append({**note, "workspace": ident, "label": label})
         for data_tag, count in (snapshot.get("validation_looks") or {}).items():
             same = data_tag == tag
-            if bears(data_tag) is None or (mine and same) or not finite(count):
+            dataset = bears(data_tag)
+            if dataset is None or (mine and same) or not finite(count):
                 continue
-            memory.looks.append((label, same, int(count)))
+            memory.looks.append((label, these_prices(data_tag, dataset), int(count)))
     memory.past.sort(key=lambda p: (str(p.run.get("ts", "")), p.label, p.run_id))
     memory.notes.sort(key=lambda n: str(n.get("ts", "")))
     return memory
@@ -643,6 +773,9 @@ class EarlierSearch:
 
     here: int  # configurations scored on dev on this data in this workspace
     earlier: int  # other configurations scored on dev in earlier research
+    # How many of ``earlier`` were only ever scored the earlier way: one fit,
+    # one dev window (see ``how_scored``). They are in the count all the same.
+    earlier_way: int
     # Runs here that are a configuration on file again, whether on purpose or
     # by coincidence. Each is one idea and is counted once, with the runs here.
     repeated: list[str]
@@ -710,10 +843,12 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
         days = [r.metric("n_days") for r in here] + [p.metric("n_days") for p in memory.scored()]
         n_days = int(max((d for d in days if d), default=0))
     earlier = len(before - mine)
+    as_now = {p.idea for p in memory.scored() if not p.earlier_way}
     rerun = reruns_by_run(session.log)
     return EarlierSearch(
         here=len(here),
         earlier=earlier,
+        earlier_way=len(before - mine - as_now),
         repeated=[r.run_id for r in here if ideas[r.run_id] in before],
         reruns=[r.run_id for r in here if r.run_id in rerun],
         shown=was_shown(session),
@@ -751,6 +886,8 @@ def dataset_line(dataset: dict[str, Any]) -> str:
         parts.append(str(dataset["note"]).rstrip("."))
     if not dataset.get("exact") and not dataset.get("note"):
         parts.append("not described when it was used")
+    if earlier_way_note(dataset):
+        parts.append(earlier_way_note(dataset))
     return "; ".join(parts)
 
 

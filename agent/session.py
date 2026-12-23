@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 
 from .budget import BudgetTracker
-from .config import AgentConfig, Splits
-from .interfaces import Backend, load_backend
+from .config import MIN_FIT_DAYS, AgentConfig, Period, Splits
+from .interfaces import Backend, BackendError, load_backend
 from .research_log import ResearchLog
 
 
@@ -33,6 +33,7 @@ class Session:
     memory_error: str | None = None
     _prices: pd.DataFrame | None = field(default=None, repr=False)
     _data_tag: str | None = field(default=None, repr=False)
+    _dev_periods: tuple[Period, ...] | None = field(default=None, repr=False)
 
     @classmethod
     def create(cls, config: AgentConfig, backend: Backend | None = None) -> Session:
@@ -71,6 +72,63 @@ class Session:
             if self._prices.empty:
                 raise RuntimeError("the data layer returned no prices")
         return self._prices
+
+    def dev_periods(self) -> tuple[Period, ...]:
+        """The dev periods this session's prices are long enough for, in order.
+
+        The model of a period is fitted on the prices from the start of train
+        up to a purge gap before the period. A period is used when the panel
+        holds at least ``MIN_FIT_DAYS`` trading days of that window, and
+        every later period then is too, because the windows grow. Prices that
+        begin late (``--start``, or a cache with a short history) lose the
+        first periods, and dev begins with the first one that is left. Which
+        periods are used depends on the dates in the panel only, never on a
+        strategy, so every run of a session is scored on the same days.
+        """
+        if self._dev_periods is None:
+            days = self.prices().index.get_level_values("date").unique()
+            first = pd.Timestamp(self.splits.train_start)
+            usable = tuple(
+                period
+                for period in self.splits.dev_periods
+                if int(((days >= first) & (days <= pd.Timestamp(period.fit_end))).sum())
+                >= MIN_FIT_DAYS
+            )
+            if not usable:
+                last = self.splits.dev_periods[-1]
+                raise BackendError(
+                    f"the prices begin too late: fewer than {MIN_FIT_DAYS} trading days lie "
+                    f"between {self.splits.train_start} and {last.fit_end}, the window the "
+                    "model of the last dev period is fitted on. Use an earlier --start."
+                )
+            self._dev_periods = usable
+        return self._dev_periods
+
+    def fit_start(self) -> str:
+        """The first day any model of this session is fitted on.
+
+        The start of train, or the first day of the prices when they begin later.
+        """
+        first = self.prices().index.get_level_values("date").min().date().isoformat()
+        return max(self.splits.train_start, first)
+
+    def dev_start(self) -> str:
+        """The first day of dev for this session: the start of its first usable period."""
+        return self.dev_periods()[0].start
+
+    def validation_periods(self) -> tuple[Period, ...]:
+        """The validation periods. All of them, always: validation is scored whole."""
+        return self.splits.validation_periods
+
+    def periods_note(self) -> str:
+        """One sentence on dev periods left out for want of history, or ""."""
+        skipped = len(self.splits.dev_periods) - len(self.dev_periods())
+        if not skipped:
+            return ""
+        return (
+            f"The prices begin too late to fit a model for the first {skipped} dev period(s), "
+            f"so dev begins on {self.dev_start()} here"
+        )
 
     def data_tag(self) -> str:
         """Short identity of the dataset, so results on different data never mix.

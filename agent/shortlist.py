@@ -8,8 +8,9 @@ did best on dev, scores each of them on validation once, and writes the
 results into the report for the human. The researcher never reads them, in
 this session or a later one.
 
-Each configuration was already refitted on all of train (fit and dev
-together) during its training run, so nothing is trained here.
+The validation scores of each configuration were already made during its
+training run (the model fitted before each validation period, on everything
+before it), so nothing is trained here.
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ def pick_shortlist(session: Session) -> list[RunRecord]:
         if len(picked) >= cfg.shortlist:
             break
         if not (cfg.runs_dir / record.run_id / VALIDATION_PREDICTIONS).is_file():
-            continue  # its refit on train failed; the report says so
+            continue  # its fit for validation failed; the report says so
         alike = (prediction_similarity(session, record.run_id, p.run_id) for p in picked)
         if any(value is not None and value > SAME_BET for value in alike):
             continue

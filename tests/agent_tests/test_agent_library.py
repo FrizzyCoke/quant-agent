@@ -105,7 +105,11 @@ def validation_figures(config) -> set[str]:
     runs = ResearchLog(config.log_path).runs().values()
 
     def floats(metrics):
-        return {json.dumps(v) for v in (metrics or {}).values() if isinstance(v, float)}
+        """The numbers of a result, those of each of its periods included."""
+        found = {json.dumps(v) for v in (metrics or {}).values() if isinstance(v, float)}
+        for period in (metrics or {}).get("periods") or []:
+            found |= {json.dumps(v) for v in period.values() if isinstance(v, float)}
+        return found
 
     on_dev = set().union(*(floats(r.metrics) for r in runs))
     on_validation = set().union(*(floats(r.validation) for r in runs))
@@ -197,14 +201,18 @@ def test_a_log_from_before_the_library_is_placed_by_what_its_session_recorded(tm
     (dataset,) = snapshot["datasets"].values()
     assert dataset["universe"] == "stocks" and dataset["demo"] is True and not dataset["exact"]
     assert dataset["note"] == "40 of today's large stocks." and dataset["about_per_day"] == 40
-    # The period boundaries are taken to be the ones in force now.
-    assert dataset["splits"] == Session.create(config).splits.describe()
+    # The period boundaries are taken to be the ones in force when such logs
+    # were written: one fit and one dev window.
+    assert dataset["splits"] == library.SPLITS_BEFORE_PERIODS
+    assert library.how_scored(dataset["splits"], Session.create(config).splits) == "earlier way"
     assert [run["run_id"] for run in snapshot["runs"]] == ["r001", "r002"]
     assert snapshot["unplaced"] == 1 and snapshot["validation_looks"] == {"d1": 1}
     assert len(snapshot["notes"]) == 1
     line = library.dataset_line(dataset)
-    assert (
-        line == "simulated demo prices, stocks; about 40 tickers a day; 40 of today's large stocks"
+    assert line == (
+        "simulated demo prices, stocks; about 40 tickers a day; 40 of today's large stocks; "
+        "scored the earlier way: one model, fitted on 2010-01-01 to 2016-11-26 and scored on "
+        "2017-01-01 to 2019-11-26 only, never fitted again"
     )
 
     # Filed again without the note, what the person said about the data stays.
@@ -293,6 +301,142 @@ def test_only_comparable_research_bears_on_a_session(earlier, tmp_path):
     # A file that is not a workspace on file is skipped, not fatal.
     file.write_text("{ not json")
     assert read_memory(session).past == []
+
+
+def test_results_scored_before_dev_was_walked_in_periods_count_as_tries(earlier, tmp_path):
+    """Research filed when dev was one window (2017 to 2019) and the model was
+    fitted once. Those years are part of dev now, so each result was a look at
+    them: it is counted, marked wherever it is shown, and never ranked with
+    results scored the way they are now."""
+    session = elsewhere(tmp_path, earlier, recall=True)
+    files = session.config.memory_dir.glob("workspaces/*.json")
+    (file,) = (f for f in files if json.loads(f.read_text())["label"] == "real1")
+    original = file.read_text()
+
+    def with_splits(text):
+        snapshot = json.loads(original)
+        for dataset in snapshot["datasets"].values():
+            dataset["splits"] = text
+            dataset.pop("dev_periods", None)
+        file.write_text(json.dumps(snapshot))
+        return read_memory(session)
+
+    old = library.SPLITS_BEFORE_PERIODS
+    splits = session.splits
+    assert library.how_scored(splits.describe(), splits) == "same"
+    assert library.how_scored(old, splits) == "earlier way"
+    # Only when its dev window lies inside today's train period and validation
+    # and test are where they are now. Anything else could have looked at
+    # days this session keeps for validation.
+    for other in (
+        old.replace("dev 2017-01-01 to 2019-11-26", "dev 2017-01-01 to 2021-11-26"),
+        old.replace("validation 2020-01-01", "validation 2019-01-01"),
+        old.replace("test from 2024-01-01", "test from 2025-01-01"),
+        old.replace("fit 2010-01-01 to 2016-11-26, dev 2017-01-01", "fit x to y, dev 2007-01-01"),
+        "no description at all",
+        None,
+    ):
+        assert library.how_scored(other, splits) is None
+        memory = with_splits(other)
+        assert not memory.past and memory.withheld == 5
+
+    session.memory = with_splits(old)
+    memory = session.memory
+    assert len(memory.past) == 5 and all(p.earlier_way for p in memory.past)
+    assert [p.run_id for p in memory.scored_the_earlier_way()] == ["r002", "r003", "r004"]
+    # The validation looks made there are still looks at this validation period.
+    assert memory.looks == [("real1", False, 2)]
+    search = earlier_search(session)
+    assert (search.here, search.earlier, search.earlier_way, search.total) == (0, 3, 3, 3)
+
+    # The researcher who is shown them is told what the numbers are.
+    seen = shown_to_the_researcher(session)
+    how = (
+        "scored the earlier way: one model, fitted on 2010-01-01 to 2016-11-26 and scored on "
+        "2017-01-01 to 2019-11-26 only, never fitted again"
+    )
+    tried = (session.config.sandbox_dir / "memory" / "tried.md").read_text()
+    assert f"These runs were {how}." in tried and "cannot be set against yours" in tried
+    kickoff = kickoff_prompt(session)
+    assert "- real1 r002 (other data, scored the earlier way): signal" in kickoff
+    assert f"3 of these runs were {how}." in kickoff
+    assert "marked as scored the earlier way" in system_prompt(session)
+    # They are tries all the same, and its luck line counts them.
+    assert "and 3 more in the earlier research this work builds on" in seen
+
+    # The same code and settings again, scored the way it is now: one idea, counted once,
+    # and no longer one that was only ever scored the earlier way.
+    assert train_one(session, {"m24": 1.0}, "again").ok
+    search = earlier_search(session)
+    assert (search.here, search.earlier, search.earlier_way, search.total) == (2, 2, 2, 4)
+
+    report = build_report(session)
+    assert f"3 of the earlier runs were {how}." in report
+    assert "do not set them against a result here" in report
+    case = build_case(session, session.log.runs()["r003"]).text
+    assert "2 of the earlier ones were scored another way" in case
+    assert "are counted, but their dev results are not comparable" in case
+
+
+def test_validation_looks_from_before_the_periods_still_count_on_the_same_prices(earlier, tmp_path):
+    """The same price cache has another data tag since the boundaries changed. Looks at
+    validation made on it before are still looks at this session's validation."""
+    session = elsewhere(tmp_path, earlier, tickers=earlier.tickers, start=earlier.start)
+    files = session.config.memory_dir.glob("workspaces/*.json")
+    (file,) = (f for f in files if json.loads(f.read_text())["label"] == "real1")
+    snapshot = json.loads(file.read_text())
+    for dataset in snapshot["datasets"].values():
+        dataset["splits"] = library.SPLITS_BEFORE_PERIODS
+    # As a workspace filed before the change has it: under a tag of its own.
+    (old_tag,) = snapshot["datasets"]
+    snapshot["datasets"] = {"before": {**snapshot["datasets"][old_tag], "tag": "before"}}
+    snapshot["runs"] = [{**run, "data_tag": "before"} for run in snapshot["runs"]]
+    snapshot["validation_looks"] = {"before": 2}
+    file.write_text(json.dumps(snapshot))
+
+    session.memory = read_memory(session)
+    assert session.memory.looks == [("real1", True, 2)]
+    assert all(p.same_data and p.earlier_way for p in session.memory.past)
+    ensure_baseline(session)
+    assert train_one(session, {"m9": 1.0}, "nine months").ok
+    report = build_report(session)
+    assert "real1: 3 on this data" in report
+    assert "2 of those validation scores were made on this same data" in report
+
+    # Other prices (more tickers, another start) are other data, as before.
+    other = elsewhere(tmp_path, earlier, name="new2")
+    other.memory = read_memory(other)
+    assert other.memory.looks == [("real1", False, 2)]
+    assert not any(p.same_data for p in other.memory.past)
+    # And a dataset nobody described is never taken for this one.
+    described = dict(snapshot["datasets"]["before"])
+    assert library.same_prices(described, library.describe_dataset(session))
+    assert not library.same_prices({**described, "exact": False}, library.describe_dataset(session))
+    assert not library.same_prices(
+        {**described, "first": "2001-01-01"}, library.describe_dataset(session)
+    )
+
+
+def test_a_filed_dev_result_keeps_its_periods_and_only_the_fields_named(tmp_path):
+    session = started(make_config(tmp_path, start="2010-01-01"))
+    ensure_baseline(session)
+    assert train_one(session, {"m24": 1.0}, LONG).ok
+    assert score_shortlist(session)["shortlist"] == ["r002"]
+    record = session.log.runs()["r002"]
+    assert len(record.metrics["periods"]) == 3 and len(record.validation["periods"]) == 2
+
+    snapshot = file_workspace(session.config)
+    (dataset,) = snapshot["datasets"].values()
+    assert dataset["splits"] == session.splits.describe()
+    assert dataset["dev_periods"] == [[p.start, p.end] for p in session.dev_periods()]
+    kept = {run["run_id"]: run for run in snapshot["runs"]}["r002"]["dev"]["periods"]
+    assert [p["start"] for p in kept] == [p["start"] for p in record.metrics["periods"]]
+    assert all(set(p) <= set(library.PERIOD_FIELDS) for p in kept)
+    assert kept[0]["sharpe"] == record.metrics["periods"][0]["sharpe"]
+    # Not one number of validation, whole or by period.
+    filed = json.dumps(snapshot)
+    figures = validation_figures(session.config)
+    assert len(figures) > 15 and not [figure for figure in figures if figure in filed]
 
 
 def test_a_workspace_counts_its_own_runs_on_earlier_data(tmp_path):
@@ -466,13 +610,20 @@ def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
 
 
 def test_the_reading_list_keeps_hindsight_apart(session):
-    """What a researcher could have known before dev is in part 1; anything later is in part 2."""
+    """Part 1 was published before the last dev period began; anything later is in part 2.
+
+    Dev reaches back to 2011, so part 1 says that its papers from 2011 on are
+    tested fairly only by the dev periods after they were published.
+    """
     text = (REPO / "agent" / "references" / "ideas.md").read_text()
     before, after = text.split("## Part 2")
-    dev_start = int(session.splits.dev_start[:4])
-    years = [int(year) for year in re.findall(r"\b(?:19|20)\d\d\b", before)]
-    assert len(years) > 20 and max(years) < dev_start
-    assert min(int(year) for year in re.findall(r"\b(?:19|20)\d\d\b", after)) >= dev_start
+    intro, table = before.split("## Part 1")[1].split("| Idea |")
+    last_period = int(session.splits.dev_periods[-1].start[:4])
+    assert last_period == 2017 and "before 2017" in intro and "per-period results" in intro
+    assert str(int(session.splits.dev_start[:4])) in intro
+    years = [int(year) for year in re.findall(r"\b(?:19|20)\d\d\b", table)]
+    assert len(years) > 20 and max(years) < last_period
+    assert min(int(year) for year in re.findall(r"\b(?:19|20)\d\d\b", after)) >= last_period
     # It names mechanisms, never what happened in the periods the researcher is scored on.
     for word in ("crash of", "pandemic", "covid", "2020", "2021", "2022 bear"):
         assert word not in before.lower()

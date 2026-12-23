@@ -40,7 +40,7 @@ from referee.engine import (
     to_wide,
 )
 from referee.significance import sharpe_lead_test
-from referee.splits import WINDOWS, get_split_dates, split_bounds
+from referee.splits import REFIT_DATES, WINDOWS, get_split_dates, periods, split_bounds
 
 __all__ = [
     "SealedTestError",
@@ -63,6 +63,7 @@ def evaluate(
     mode: str = "long_short",
     cost_bps: float | None = None,
     returns_path: str | os.PathLike | None = None,
+    start=None,
 ) -> dict:
     """Score predictions on one of the locked splits and return a dict of metrics.
 
@@ -79,6 +80,8 @@ def evaluate(
         "fit" and "dev" are the two parts of "train" (see referee/splits.py):
         iterate on "dev" and keep "validation" for a shortlist.
         "test" is sealed and raises ``SealedTestError`` unless unsealed.
+        "dev" and "validation" are walked through in periods, with the model
+        fitted again at the start of each; the result has a breakdown.
     mode : "long_short" (default) or "weights"
         "long_short": values are scores, higher = more attractive; the referee
         builds a dollar-neutral rank-weighted portfolio from them.
@@ -90,6 +93,14 @@ def evaluate(
         read back with ``read_daily_returns``). They are what a paired test
         against another strategy needs. If the file cannot be written the
         result is still returned, with a warning in it.
+    start : date-like, optional
+        For "dev" only: score from this day on, leaving out the first periods
+        of dev. It must be the first day of one of the periods (see
+        ``referee.splits.walk_forward``). This is for data that begins too
+        late to fit a model for the first periods; without it those days
+        would count as days in cash. Validation and test are always scored
+        whole: choosing which part of them to score would be a way of
+        choosing the result.
 
     Returns
     -------
@@ -105,10 +116,17 @@ def evaluate(
     - ``sharpe_gross``, ``cagr_gross``: before costs.
     - ``coverage``: share of trading days in the window that had predictions.
     - ``split``, ``mode``, ``cost_bps``, ``start``, ``end``, ``n_days``.
+    - ``periods`` (list of dict): the same backtest period by period, each
+      with ``start``, ``end``, ``n_days``, ``sharpe``, ``sharpe_gross``,
+      ``ic``, ``cagr``, ``max_drawdown`` and ``turnover``. A result that holds
+      in one period only shows here. One entry for a split that is not
+      walked through in periods.
 
     Metrics that cannot be computed are NaN.
     """
-    result, daily = evaluate_with_returns(predictions, split, mode=mode, cost_bps=cost_bps)
+    result, daily = evaluate_with_returns(
+        predictions, split, mode=mode, cost_bps=cost_bps, start=start
+    )
     if returns_path is not None:
         try:
             _write_daily_returns(daily, Path(returns_path))
@@ -125,6 +143,7 @@ def evaluate_with_returns(
     *,
     mode: str = "long_short",
     cost_bps: float | None = None,
+    start=None,
 ) -> tuple[dict, pd.DataFrame]:
     """``evaluate``, and the daily returns the metrics were computed from.
 
@@ -136,13 +155,36 @@ def evaluate_with_returns(
 
     One call is one look at the split, logged like any other.
     """
-    result, daily, wide = _score(predictions, split, mode, cost_bps)
+    result, daily, wide = _score(predictions, split, mode, cost_bps, start)
     _log(result, wide)
     return result, daily
 
 
+def _window(split: str, start) -> tuple[pd.Timestamp, pd.Timestamp | None, list]:
+    """The days to score on ``split`` and its periods: (start, end, periods).
+
+    ``start`` may move the beginning of dev to one of its later periods, and
+    nothing else (see ``evaluate``).
+    """
+    first, end = split_bounds(split)
+    parts = periods(split)
+    if start is None or pd.Timestamp(start) == first:
+        return first, end, parts
+    if split != "dev":
+        raise ValueError(
+            f"only dev may be scored from a later start; {split} is always scored whole"
+        )
+    start = pd.Timestamp(start)
+    if start not in REFIT_DATES["dev"]:
+        allowed = ", ".join(day.date().isoformat() for day in REFIT_DATES["dev"])
+        raise ValueError(
+            f"start must be the first day of a dev period ({allowed}), got {start.date()}"
+        )
+    return start, end, [part for part in parts if part[0] >= start]
+
+
 def _score(
-    predictions: pd.DataFrame, split: str, mode: str, cost_bps: float | None
+    predictions: pd.DataFrame, split: str, mode: str, cost_bps: float | None, start=None
 ) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
     """Score predictions on a split without logging: (result, daily returns, wide predictions).
 
@@ -165,13 +207,20 @@ def _score(
     close = prices["close"].unstack("ticker")
 
     wide = to_wide(predictions)
-    start, end = split_bounds(split)
+    start, end, parts = _window(split, start)
     result = {"split": split}
     # With a stock list that changes over time, only the tickers on the list
     # on a prediction's date count. The rule is applied here, so it holds for
     # whoever calls the referee.
     scored, daily = score_with_daily_returns(
-        wide, close, start, end, mode=mode, cost_bps=cost_bps, tradable=tradable(prices)
+        wide,
+        close,
+        start,
+        end,
+        mode=mode,
+        cost_bps=cost_bps,
+        tradable=tradable(prices),
+        periods=parts,
     )
     result.update(scored)
     if mode == "long_short":
