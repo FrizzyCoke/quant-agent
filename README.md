@@ -556,6 +556,12 @@ Company financials have a guard of their own, because their look-ahead does not 
 shifted column: it comes from *when a number became public*. See
 [Company financials](#company-financials).
 
+To test all of it together, `python -m agent.sanity` runs the whole pipeline on a copy of the
+prices with each day's returns shuffled among the tickers, where every score has to be zero,
+and on a copy with planted signals, which have to be found. It uses dev only and writes
+nothing to the real research. See
+[The sanity check](agent/README.md#the-sanity-check-is-the-pipeline-itself-sound).
+
 ## Data
 
 `python -m data.download` fetches adjusted daily bars from 2010 for the 50 tickers in
