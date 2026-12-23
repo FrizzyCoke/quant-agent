@@ -36,7 +36,12 @@ What this builds
   the month begins. The referee's trading costs depend on it
   (referee/costs.py): a trade in a thinly traded stock costs more.
 * **Total-return prices.** Open, high, low and close are adjusted for splits,
-  cash dividends and spinoffs; volume for splits.
+  cash dividends and spinoffs. Volume is adjusted the opposite way by the same
+  factor, so that close x volume is the dollars that changed hands on the day.
+  (Adjusting volume for splits only, as earlier versions did, leaves close x
+  volume short by every dividend the stock paid afterwards. Set against a
+  number in true dollars, such as ``dollar_volume``, that would tell a
+  strategy on any day how much the stock was going to pay out.)
 * **A final loss for companies that failed.** A stock that stops trading is
   marked at its last price, which is right for a takeover. For a bankruptcy
   the last exchange price overstates what holders got, so one more bar is added
@@ -133,6 +138,11 @@ WATCHLIST_EXTRA = 500
 # Raw prices are read from this long before ``start``: a year to rank on, and
 # a year in which the watchlist fills up.
 LEAD_IN = pd.Timedelta(days=730)
+
+# How the cache's ``volume`` is adjusted, as meta.json records it. A cache
+# without the entry was written before it existed, on the split-only basis.
+VOLUME_BASIS = "close x volume is the dollars traded"
+SPLIT_VOLUME_BASIS = "adjusted for splits only"
 
 RANK_WINDOW = 252  # trading days of dollar volume behind each ranking
 RANK_MIN_DAYS = 126  # a stock needs this many of them to be ranked
@@ -623,6 +633,7 @@ def read_bars(
     *,
     split_close: bool = False,
     known_volume: pd.DataFrame | None = None,
+    dividend_adjusted_volume: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
     """Adjusted daily bars of every (day, ticker) that is in view, from ``start`` on.
 
@@ -631,20 +642,22 @@ def read_bars(
     With ``split_close`` the table has one more column, ``SPLIT_CLOSE``: the
     close adjusted for splits only, which the financials need and the cache
     does not store. With ``known_volume`` (the table of
-    ``ranked_dollar_volume``, on the same days and tickers as ``in_view``) it
-    has the column ``dollar_volume``.
+    ``ranked_dollar_volume``, on the days of ``in_view`` and with a column for
+    every ticker that is ever in view) it has the column ``dollar_volume``.
+
+    Volume is divided by the factor the prices are multiplied by, so that
+    close x volume is the dollars traded. ``dividend_adjusted_volume=False``
+    gives the volume of earlier versions, adjusted for splits only; it is
+    there to rebuild a cache those versions wrote.
     """
     calendar = in_view.index
-    in_any = in_view.to_numpy().any(axis=0)
-    kept = in_view.columns[in_any]
+    kept = in_view.columns[in_view.to_numpy().any(axis=0)]
     in_view_at = in_view[kept].to_numpy()
     member_at = member[kept].to_numpy()
     if known_volume is not None:
-        if not (
-            known_volume.index.equals(calendar) and known_volume.columns.equals(member.columns)
-        ):
-            raise ValueError("known_volume must be on the days and tickers of the stock list")
-        volume_at = known_volume.to_numpy()[:, in_any]
+        if not known_volume.index.equals(calendar) or kept.difference(known_volume.columns).size:
+            raise ValueError("known_volume must cover the days and tickers of the stock list")
+        volume_at = known_volume.reindex(columns=kept).to_numpy()
     start_day = np.datetime64(pd.Timestamp(start).date(), "D")
     notes = {"rows_without_price": 0, "rows_off_calendar": 0, "open_high_low_filled": 0}
     pieces = []
@@ -677,7 +690,13 @@ def read_bars(
             notes["open_high_low_filled"] += int(unusable.sum())
             bars[name] = np.where(unusable, adjusted, value)
         bars["close"] = adjusted
-        bars["volume"] = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
+        shares = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
+        if dividend_adjusted_volume:
+            # The inverse of the price factor: close x volume stays the day's
+            # true dollars, whatever the stock paid out later.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                shares = np.where(priced, shares / factor, 0.0)
+        bars["volume"] = shares
         bars[store.UNIVERSE_COLUMN] = member_at[position, code]
         if known_volume is not None:
             bars[store.DOLLAR_VOLUME_COLUMN] = volume_at[position, code].astype("float64")
@@ -727,8 +746,10 @@ def add_delisting_bars(
     ticker, last_bar, action, delisting_return, bar_date.
     """
     table_columns = ["ticker", "last_bar", "action", "delisting_return", "bar_date"]
+    has_volume = store.DOLLAR_VOLUME_COLUMN in prices.columns
+    carried = ["close", store.DOLLAR_VOLUME_COLUMN] if has_volume else ["close"]
     last = (
-        prices["close"]
+        prices[carried]
         .reset_index()
         .sort_values(["ticker", "date"])
         .groupby("ticker", sort=False)
@@ -754,15 +775,16 @@ def add_delisting_bars(
             "close": price.to_numpy(),
             "volume": 0.0,
             store.UNIVERSE_COLUMN: False,
-            # The stock is no longer traded on an exchange. With no volume
-            # known, selling what is left of a position pays the referee's
-            # highest rate (see referee/costs.py).
-            store.DOLLAR_VOLUME_COLUMN: np.nan,
         },
         index=pd.MultiIndex.from_arrays(
             [pd.DatetimeIndex(ended["bar_date"]), ended["ticker"]], names=store.INDEX_NAMES
         ),
     )
+    if has_volume:
+        # What was known of the stock on its last real bar. The loss is in
+        # the bar's price; closing the position pays the stock's usual rate
+        # (referee/costs.py), as it does for a stock that just stops trading.
+        bars[store.DOLLAR_VOLUME_COLUMN] = ended[store.DOLLAR_VOLUME_COLUMN].to_numpy()
     # A helper column the prices may carry (``SPLIT_CLOSE``) is missing on these
     # bars. Same types on both sides, so that the missing column decides none.
     bars = bars.reindex(columns=prices.columns).astype(prices.dtypes.to_dict())
@@ -778,13 +800,15 @@ def build(
     watchlist: int | None = None,
     categories: tuple[str, ...] = CATEGORIES,
     split_close: bool = False,
+    dividend_adjusted_volume: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
     """Build the price panel from the downloaded files in ``directory``.
 
     Returns the long (date, ticker) table, ready for ``store.save_prices``,
     and a summary of how it was made. With ``split_close`` the table carries
     the helper column ``SPLIT_CLOSE`` (see ``read_bars``), to be taken off
-    before it is saved.
+    before it is saved. ``dividend_adjusted_volume=False`` builds the volume
+    as earlier versions did (see ``read_bars``).
     """
     start_stamp = pd.Timestamp(start)
     watchlist = size + WATCHLIST_EXTRA if watchlist is None else watchlist
@@ -802,10 +826,19 @@ def build(
     del volume
     lists = _lists(ends, medians, len(calendar), size, watchlist)
     member, in_view = (pd.DataFrame(table, index=calendar, columns=names) for table in lists)
-    known_volume = _spread_over_days(ends, medians, calendar, names)
+    # Only for the tickers that are ever in view: a third of them, or fewer.
+    ever = lists[1].any(axis=0)
+    known_volume = _spread_over_days(ends, medians[:, ever], calendar, names[ever])
+    del medians, lists
     print("reading the prices of the stocks in view ...", flush=True)
     prices, notes = read_bars(
-        stocks, member, in_view, start_stamp, split_close=split_close, known_volume=known_volume
+        stocks,
+        member,
+        in_view,
+        start_stamp,
+        split_close=split_close,
+        known_volume=known_volume,
+        dividend_adjusted_volume=dividend_adjusted_volume,
     )
     del known_volume
     delistings = read_delistings(find_raw(directory, "actions"), prices.index.unique("ticker"))
@@ -833,6 +866,7 @@ def build(
         "tickers_before_test": int(prices[dates < TEST_START].index.unique("ticker").size),
         "tradable_per_day_median": float(tradable_per_day.median()),
         "tradable_per_day_min": int(tradable_per_day.min()),
+        "volume": VOLUME_BASIS if dividend_adjusted_volume else SPLIT_VOLUME_BASIS,
         "dollar_volume_least_traded": _dollars(per_day["min"]),
         "dollar_volume_middle": _dollars(per_day["median"]),
         "delisting_returns": dict(DELISTING_RETURNS),
@@ -1141,6 +1175,7 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
         watchlist=int(meta["watchlist_size"]),
         categories=tuple(meta.get("categories") or CATEGORIES),
         split_close=True,
+        dividend_adjusted_volume=meta.get("volume") == VOLUME_BASIS,
     )
     split_close = prices.pop(SPLIT_CLOSE)
     before_test = prices.index.get_level_values("date") < TEST_START
@@ -1160,9 +1195,10 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
             f"The price files in {raw} do not give the prices that are in the cache: they "
             "were downloaded again, or changed, since the cache was built. The financials "
             "must line up with the prices row for row, so nothing was written.\n"
-            "To build both from the files you have now: `python -m data.sharadar "
-            "--skip-download --fundamentals`. That gives a new dataset: results made on the "
-            "old cache are kept, and ranked apart from new ones.",
+            "To build both from the files you have now, with the list as it is in the cache: "
+            f"`python -m data.sharadar --skip-download --fundamentals --size "
+            f"{meta['universe_size']} --watchlist {meta['watchlist_size']}`. That gives a new "
+            "dataset: results made on the old cache are kept, and ranked apart from new ones.",
             file=sys.stderr,
         )
         return 2

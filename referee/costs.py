@@ -30,11 +30,11 @@ of stocks by size. Half of that spread, for stocks priced above $10:
 
     dollars traded a day     half the spread     this rule (spread part)
     about $15 million        2 to 3 bps          2.6 bps
-    about $5.5 million       4 to 5 bps          4.3 bps
+    about $5.5 million       3.5 to 5 bps        4.3 bps
     about $2 million         5 to 10 bps         7.1 bps
     about $650,000           9 to 18 bps         12 bps
     about $180,000           22 to 32 bps        24 bps
-    about $15,000            about 50 bps        50 bps (the cap)
+    about $15,000            50 to 60 bps        50 bps (the cap)
 
 So the spread falls with the square root of the dollar volume, which is also
 what market-microstructure theory expects, and 10 bps at $1 million a day
@@ -52,7 +52,8 @@ What the rule leaves out, so nobody reads more into it than is there:
   minimum can be the largest cost of all.
 
 A cache with a fixed stock list (Yahoo, the demo data) has no ``dollar_volume``
-column. ``cost_table`` returns None for it, and the referee charges the flat
+column, and neither has a Sharadar cache built before the column existed.
+``cost_table`` returns None for them, and the referee charges the flat
 ``BASE_BPS``, as it always has.
 """
 
@@ -69,8 +70,8 @@ BASE_BPS = DEFAULT_COST_BPS  # charged on every trade, whatever the stock
 REFERENCE_DOLLAR_VOLUME = 1_000_000.0  # dollars traded a day at which ...
 SPREAD_AT_REFERENCE_BPS = 10.0  # ... half the spread is this many bps
 SPREAD_CAP_BPS = 50.0  # half the spread is never taken to be more than this
-# A stock whose dollar volume is not known (too new to be ranked, or a zero)
-# pays the most a stock can pay.
+# A stock whose dollar volume is not known pays the most a stock can pay. That
+# is rare: a month after the stock was suspended or hardly traded, or a zero.
 MAX_BPS = BASE_BPS + SPREAD_CAP_BPS
 
 
@@ -113,7 +114,9 @@ def cost_table(prices: pd.DataFrame) -> pd.DataFrame | None:
     The entry for (t, ticker) is what a trade made for a prediction dated t
     pays. A ticker without a row on a day (it had not come into view yet, or
     it has stopped trading and a position in it is being closed) pays the
-    cost of its last row before, or ``MAX_BPS`` if it has none.
+    cost of its last row before, or ``MAX_BPS`` if it has none. Nothing here
+    looks forward: an entry depends on rows dated t or earlier, and those
+    hold a volume that was fixed at the month end before.
     """
     if store.DOLLAR_VOLUME_COLUMN not in prices.columns:
         return None

@@ -189,8 +189,10 @@ several times, and its smoother result is not evidence of an edge.
 PER_STOCK_COSTS = """\
 - prices also has a column dollar_volume: the median dollars of the stock traded per day over \
 the year before the last month end, fixed for the month and known before each day, in real \
-dollars (its level is safe to use, unlike that of close or volume). The referee's trading cost \
-depends on it: {note}.
+dollars (its level is safe to use, unlike that of close or volume). close * volume is the \
+dollars traded on the day, in real dollars as well: volume is adjusted by the inverse of the \
+price adjustment, so the product carries nothing of later splits or dividends. The referee's \
+trading cost depends on dollar_volume: {note}.
 """
 
 

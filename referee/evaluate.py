@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 LOG_FILE = store.EVALUATION_LOG
-_LOGGED_KEYS = ["split", "mode", "cost_bps", "start", "end", "n_days", "valid",
+_LOGGED_KEYS = ["split", "mode", "cost_bps", "cost_model", "start", "end", "n_days", "valid",
                 "ic", "sharpe", "cagr", "max_drawdown", "turnover"]  # fmt: skip
 
 

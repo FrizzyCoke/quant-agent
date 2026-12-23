@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from baselines.run import format_table, run_baselines
 from conftest import make_prices
 from data import store
 from data.seal import TEST_START, UNSEAL_ENV_VAR
@@ -283,6 +284,96 @@ def test_evaluate_uses_the_table_of_the_open_prices(with_volume):
         cost_bps=costs.cost_table(visible),
     )
     pd.testing.assert_frame_equal(daily, by_hand, check_freq=False)
+
+
+def rate_by_hand(prices: pd.DataFrame, ticker: str, day: pd.Timestamp) -> float:
+    """The rule, read off the long table without ``referee.costs``."""
+    rows = prices.xs(ticker, level="ticker")
+    rows = rows[rows.index <= day]
+    if rows.empty:
+        return 60.0
+    volume = rows[store.DOLLAR_VOLUME_COLUMN].iloc[-1]
+    if not volume > 0:  # unknown
+        return 60.0
+    return 10.0 + min(50.0, 10.0 * (1e6 / volume) ** 0.5)
+
+
+def test_evaluate_charges_the_rate_of_the_day_through_changes_gaps_and_a_delisting(
+    tmp_path, monkeypatch
+):
+    """One stock held at a time and swapped monthly, so every trade is known by hand.
+
+    The volumes change every month, BBB's is unknown for a year, and CCC
+    stops trading while it is held.
+    """
+    prices = make_prices()
+    dates = prices.index.get_level_values("date")
+    tickers = prices.index.get_level_values("ticker")
+    month = (dates.year - 2018) * 12 + dates.month
+    base = pd.Series({"AAA": 400e6, "BBB": 30e6, "CCC": 4e6, "DDD": 0.5e6})
+    volume = tickers.map(base).to_numpy(dtype="float64") * (1 + 0.6 * np.sin(month.to_numpy()))
+    volume[(tickers == "BBB") & (dates.year == 2021)] = np.nan
+    prices[store.UNIVERSE_COLUMN] = True
+    prices[store.DOLLAR_VOLUME_COLUMN] = volume
+    last_bar = pd.Timestamp("2022-06-15")
+    prices = prices[~((tickers == "CCC") & (dates > last_bar))]
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(tmp_path))
+    monkeypatch.delenv(UNSEAL_ENV_VAR, raising=False)
+    store.save_prices(prices, tmp_path)
+
+    days = pd.DatetimeIndex(sorted(set(dates[(dates >= "2019-12-01") & (dates < TEST_START)])))
+    cycle = ["AAA", "BBB", "CCC", "DDD"]
+    wanted = pd.Series([cycle[(day.year * 12 + day.month) % 4] for day in days], index=days)
+    assert wanted[last_bar] == "CCC"  # it dies while it is the one held
+    weights = pd.Series(
+        1.0, index=pd.MultiIndex.from_arrays([days, wanted], names=store.INDEX_NAMES)
+    )
+    result, daily = evaluate_with_returns(weights, mode="weights")
+    assert result["cost_model"] == "per_stock"
+
+    # A weight in a stock without a price that day is ignored, so CCC is sold
+    # the day after its last bar and nothing is held until the month is over.
+    held = wanted.where(~((wanted == "CCC") & (wanted.index > last_bar)))
+    expected, before = [], None
+    for day in daily.index:
+        now = held[day] if isinstance(held[day], str) else None
+        cost = 0.0
+        if now != before:
+            cost += rate_by_hand(prices, before, day) if before else 0.0
+            cost += rate_by_hand(prices, now, day) if now else 0.0
+        expected.append(cost / 1e4)
+        before = now
+    paid = daily["gross"] - daily["net"]
+    np.testing.assert_allclose(paid.to_numpy(), expected, atol=1e-12)
+
+    # The cases the fixture is there for were really met.
+    switch_days = paid[paid > 0]
+    assert len(switch_days) > 45
+    in_2021 = switch_days["2021-02-01":"2021-12-31"]
+    assert (in_2021 > 0.0060).any()  # a trade in BBB while its volume was unknown
+    sold_dead = paid[daily.index[daily.index > last_bar][0]]
+    assert sold_dead == pytest.approx(rate_by_hand(prices, "CCC", last_bar) / 1e4)
+    rates = {round(rate_by_hand(prices, "DDD", day), 6) for day in switch_days.index}
+    assert len(rates) > 10  # the rate moves from month to month
+
+
+def test_the_sealed_test_period_is_charged_per_stock_too(with_volume, unseal):
+    result = evaluate(momentum(with_volume), "test")
+    assert result["cost_model"] == "per_stock" and result["cost_bps"] > 11.25
+
+
+def test_the_log_says_which_costs_a_look_was_scored_with(with_volume):
+    scores = momentum(with_volume)
+    evaluate(scores)
+    evaluate(scores, cost_bps=10)
+    assert read_log()["cost_model"].tolist() == ["per_stock", "flat"]
+
+
+def test_the_baselines_table_says_costs_are_by_stock(with_volume):
+    table_text = format_table(run_baselines("dev"))
+    assert "costs by stock" in table_text.splitlines()[0]
+    flat = format_table(run_baselines("dev", cost_bps=7))
+    assert "costs 7 bps" in flat.splitlines()[0]
 
 
 def test_evaluate_is_flat_without_volumes(cache):
