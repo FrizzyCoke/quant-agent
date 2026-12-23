@@ -197,9 +197,10 @@ are always scored whole.
 | `ic`, `ic_tstat` | Mean daily rank IC and its t-statistic. |
 | `sharpe`, `cagr`, `max_drawdown`, `annual_vol` | After costs. Max drawdown is negative (-0.25 means -25%). |
 | `turnover` | Dollars traded per year per dollar of capital. Annual cost is roughly `turnover * cost_bps / 10000`. |
+| `cost_bps`, `cost_model` | What a dollar traded cost, in basis points (1 bp = 0.01%). `cost_model` is `"flat"` when every trade paid the same rate, and `"per_stock"` when each stock had its own (see [Costs](#the-rules-the-referee-applies)); `cost_bps` is then the average rate paid. |
 | `sharpe_gross`, `cagr_gross` | Before costs. |
 | `coverage` | Share of trading days in the window that had predictions. |
-| `split`, `mode`, `cost_bps`, `start`, `end`, `n_days` | What was scored. |
+| `split`, `mode`, `start`, `end`, `n_days` | What was scored. |
 | `periods` | The same backtest period by period (see [Splits](#splits-and-the-purge-gap)): a list of dicts with `start`, `end`, `n_days`, `sharpe`, `sharpe_gross`, `ic`, `cagr`, `max_drawdown`, `turnover`. One entry for a split that has no periods. |
 
 Metrics that cannot be computed are NaN (for example the IC of a one-ticker strategy).
@@ -293,8 +294,41 @@ while a position is open, the position is marked at the last known price, so the
 hole is booked on the day the price comes back. Zero or negative prices are treated as missing.
 Both cases are reported in `warnings`.
 
-**Costs.** `cost_bps` per dollar traded, default 10 (0.10%). The amount traded each day is the
-distance between the target weights and the weights that yesterday's portfolio drifted to.
+**Costs.** A cost per dollar traded. The amount traded each day is the distance between the
+target weights and the weights that yesterday's portfolio drifted to. What a dollar costs
+depends on the cache:
+
+- A cache with a fixed list (Yahoo, the demo data): 10 bps (0.10%) on every trade.
+- A cache built by `python -m data.sharadar`: a cost for each stock, because a list that reaches
+  down to smaller companies holds stocks that cost more to trade. Whoever trades at once pays
+  half the gap between the best buying and the best selling price (the bid-ask spread), and that
+  gap is wider the less a stock is traded. The rule, in `referee/costs.py`:
+
+      cost in bps = 10 + min(50, 10 * sqrt($1 million / dollar_volume))
+
+  `dollar_volume` is a column of the cache: the median dollars of the stock traded per day over
+  the year before the last month end, so the cost of a trade is known before the trade. The 10
+  bps are the flat rate as before. The second term is half the spread; its shape and size are
+  fitted to the spreads the SEC measured for US stocks by company size
+  ([small-cap liquidity study](https://www.sec.gov/marketstructure/research/small_cap_liquidity.pdf),
+  data of 2013), and `tests/test_costs.py` holds the rule to those numbers.
+
+  | dollars traded a day | cost of a trade |
+  | --- | --- |
+  | $1 billion | 10.3 bps |
+  | $100 million | 11 bps |
+  | $10 million | 13 bps |
+  | $1 million | 20 bps |
+  | $40,000 or less, or unknown | 60 bps |
+
+  In the SEC's data, companies worth $1 to 2 billion traded $5 to 10 million a day, which is
+  about where a list of 1,500 ends. So on this list the cost runs from about 10 to about 15 bps:
+  smaller companies cost more, but not much more, as long as orders are small. The build prints
+  what the least traded stock on your list really trades. The spread only becomes the main cost
+  far below the list, among companies that trade less than $1 million a day.
+
+`evaluate(..., cost_bps=10)` charges one rate on every trade, whatever the cache. The result says
+which was used (`cost_model`) and the average rate paid (`cost_bps`).
 
 **Metrics.** IC is the Spearman rank correlation, across tickers, between the day's scores and
 the returns those positions earn, averaged over days. Sharpe is mean over standard deviation of
@@ -471,15 +505,23 @@ the tables can also be fetched by hand from Sharadar's
 
 What it builds, and why:
 
-- **The 500 most traded US stocks, as of each day.** On the last trading day of each month,
+- **The 1,500 most traded US stocks, as of each day.** On the last trading day of each month,
   every US common stock is ranked by its median daily dollar volume over the year before. The top
-  500 (`--size`) are tradable for the next month. The list for a month uses nothing from that
-  month or later, and it includes companies that no longer exist.
+  1,500 (`--size`) are tradable for the next month. The list for a month uses nothing from that
+  month or later, and it includes companies that no longer exist. The first 500 or so are the
+  large companies everyone follows. The next thousand are smaller: fewer people study them, there
+  is three times the data to learn from, and they cost somewhat more to trade (see
+  [Costs](#the-rules-the-referee-applies)). `--size 500` builds the list of earlier versions.
 - **A watchlist for history.** A stock that joins the list needs earlier prices for its features.
   Showing all of them would leak: the row would be in the table because of what the stock did
-  later. So a ticker's rows begin the day after it first ranks in the top 1,000 (`--watchlist`),
-  and it is tradable only while it is in the top 500. The `in_universe` column says which days
-  those are. Everything in the table on a given day is there because of data from before that day.
+  later. So a ticker's rows begin the day after it first ranks in the top 2,000 (`--watchlist`,
+  by default 500 more than the size), and it is tradable only while it is in the top 1,500. The
+  `in_universe` column says which days those are. Everything in the table on a given day is there
+  because of data from before that day.
+- **How much each stock is traded.** The `dollar_volume` column holds the number each ranking
+  used: the median dollars traded per day over the year before the last month end. It is the same
+  all month and known before the month begins, and unlike `close` and `volume` it is in real
+  dollars of the time, so strategies may use its level. Trading costs are worked out from it.
 - **Prices from 2007** (`--start`), a year before the first split, so that lookbacks of up to a
   year have history when 2008 begins. They are adjusted for splits, dividends and spinoffs.
 - **A final loss for companies that failed.** A stock that stops trading is marked at its last
@@ -657,8 +699,13 @@ A research result is interesting only if it beats these on the same split.
   [Company financials](#company-financials): reports are used from the day after the formal
   filing, which is after the market's first reaction, and value, quality and growth are the
   best-known signals there are, so any edge left in them is small.
-- **Costs are simple.** A flat cost per dollar traded. No market impact, no borrow fees on shorts,
-  no interest on cash, zero risk-free rate.
+- **Costs are simple.** A cost per dollar traded: flat, or by stock from a rule fitted to
+  published spreads (see [Costs](#the-rules-the-referee-applies)). The rule is not a measurement
+  of each stock's spread. Spreads widen in a panic (2008, March 2020) and for stocks priced
+  under about $5, and neither is modelled. There is no market impact (orders are assumed small
+  next to a day's trading, as in a personal account), no minimum fee per order (which on very
+  small orders can be the largest cost of all), no borrow fees on shorts, no interest on cash,
+  and a zero risk-free rate.
 - **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.
 
 ## References

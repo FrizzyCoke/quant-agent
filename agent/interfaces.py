@@ -32,6 +32,10 @@ What it relies on:
   its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
   read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
   ``universe_note`` describes the list in a sentence.
+* A cache whose prices have a ``dollar_volume`` column
+  (``data.store.has_dollar_volume()``) is scored with a trading cost per
+  stock, and ``referee.costs.describe()`` gives the rule in one sentence.
+  Without the column every trade costs the same.
 * A cache may hold company financials. ``data.store.has_fundamentals()`` says
   whether it does, ``data.loader.load_fundamentals`` takes the arguments of
   ``load_prices`` and returns a float table on the same (date, ticker) rows,
@@ -116,6 +120,10 @@ class Backend:
     # is made. The prices then have an ``in_universe`` column. Empty for a
     # fixed list.
     changing_list: str = ""
+    # Set when the prices have a ``dollar_volume`` column and the referee
+    # therefore charges a trading cost per stock: the rule in one sentence.
+    # Empty when every trade costs the same.
+    cost_note: str = ""
     # Company financials, when the data has them: the loader (same arguments
     # and rows as ``load_fn``), where they come from, the columns with their
     # meaning, and the rule that keeps them free of look-ahead.
@@ -341,6 +349,7 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         import data.seal as seal
         import data.store as store
         import data.universe as universe
+        import referee.costs as referee_costs
         import referee.evaluate as referee_evaluate
         import referee.splits as referee_splits
     except ImportError as exc:
@@ -379,6 +388,8 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
+    cost_note = str(referee_costs.describe()) if store.has_dollar_volume() else ""
+
     # Company financials, when the cache has them. Read only by a session
     # that asks for them.
     with_financials: dict[str, Any] = {}
@@ -413,5 +424,6 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         protected_dirs=protected,
         in_group_fn=universe.in_group,
         changing_list=changing_list,
+        cost_note=cost_note,
         **with_financials,
     )

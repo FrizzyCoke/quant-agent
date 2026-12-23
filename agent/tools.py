@@ -40,6 +40,7 @@ from .training import (
 MAX_NOTE_CHARS = 2000
 VERDICTS = ("supported", "refuted", "inconclusive")
 MAX_PREVIEW_ROWS = 20
+DOLLAR_VOLUME_COLUMN = "dollar_volume"  # as in data/store.py
 
 LOAD_DATA_SCHEMA = {
     "type": "object",
@@ -330,6 +331,18 @@ class ResearchTools:
                 "other rows are there for its history only: the harness fits models on, and "
                 "scores, tradable rows only, and a ticker has no rows before it first came "
                 "into view or after it stopped trading."
+            )
+        if DOLLAR_VOLUME_COLUMN in view.columns:
+            traded = view[DOLLAR_VOLUME_COLUMN]
+            if UNIVERSE_COLUMN in view.columns:
+                traded = traded[view[UNIVERSE_COLUMN].astype(bool)]
+            low, middle = traded.quantile(0.05), traded.median()
+            costs = backend.cost_note or "the referee charges more for thinly traded stocks"
+            lines.append(
+                "dollar_volume: the median dollars of the stock traded per day over the year "
+                "before the last month end; the same all month, known before each day. Among "
+                f"tradable rows the middle one is ${middle:,.0f} and one in twenty is below "
+                f"${low:,.0f}. Trading costs depend on it: {costs}."
             )
         if financials:
             tradable = view

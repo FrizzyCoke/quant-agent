@@ -387,6 +387,29 @@ def test_adding_financials_leaves_the_prices_untouched(prices_only, cache_dir, t
         load_fundamentals(include_test=True)
 
 
+def test_financials_can_be_added_to_a_cache_built_before_dollar_volume_was_stored(
+    prices_only, raw, cache_dir, tmp_path, monkeypatch
+):
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    # The cache as an earlier version of the build wrote it: the same rows and
+    # prices, without the column.
+    for name in (store.PRICES_FILE, store.TEST_PRICES_FILE):
+        old = pd.read_parquet(cache_dir / name).drop(columns=store.DOLLAR_VOLUME_COLUMN)
+        old.to_parquet(cache_dir / name)
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    assert add(folder) == 0
+    assert price_files(cache_dir) == before
+    assert store.DOLLAR_VOLUME_COLUMN not in load_prices().columns
+    added = load_fundamentals()
+
+    other = tmp_path / "other_cache"
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(other))
+    assert run(raw, "--fundamentals") == 0
+    pd.testing.assert_frame_equal(load_fundamentals(), added)
+
+
 def test_adding_and_building_together_give_the_same_tables(
     prices_only, raw, cache_dir, tmp_path, monkeypatch
 ):

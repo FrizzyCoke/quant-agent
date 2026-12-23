@@ -234,11 +234,88 @@ def test_size_and_watchlist_are_checked():
         sharadar.point_in_time_universe(table, size=0, watchlist=2)
 
 
+# --- how much a stock is traded, as known on each day ----------------------------------------
+def test_the_known_dollar_volume_is_the_median_behind_the_last_ranking():
+    days = pd.bdate_range("2020-01-01", "2020-06-30")
+    climbing = np.arange(1.0, len(days) + 1)
+    table = volume_table({"UP": climbing, "FLAT": 7.0}, days)
+    known = sharadar.ranked_dollar_volume(table, window=40, min_days=10)
+    assert known.index.equals(days) and list(known.columns) == ["UP", "FLAT"]
+    # Nothing is known before the first ranking takes effect.
+    assert known.loc[:"2020-01-31"].isna().to_numpy().all()
+    assert (known["FLAT"].loc["2020-02-03":] == 7.0).all()
+    # All of April has the median of the 40 days that end on the last day of March.
+    march_end = days.get_loc("2020-03-31")
+    expected = np.median(climbing[march_end - 39 : march_end + 1])
+    assert (known.loc["2020-04-01":"2020-04-30", "UP"] == expected).all()
+    assert known.loc["2020-05-01", "UP"] > expected
+
+
+def test_a_stock_that_is_not_ranked_has_no_known_volume():
+    days = pd.bdate_range("2020-01-01", "2020-12-31")
+    new = np.where(days >= "2020-06-01", 100.0, np.nan)
+    gone = np.where(days <= "2020-08-14", 50.0, np.nan)
+    table = volume_table({"NEW": new, "GONE": gone, "OLD": 1.0}, days)
+    known = sharadar.ranked_dollar_volume(table, window=250, min_days=60, alive_days=5)
+    assert np.isnan(known.loc["2020-08-03", "NEW"]) and known.loc["2020-09-01", "NEW"] == 100.0
+    assert known.loc["2020-08-03", "GONE"] == 50.0 and np.isnan(known.loc["2020-09-01", "GONE"])
+
+
+def test_the_known_dollar_volume_never_depends_on_later_data():
+    rng = np.random.default_rng(0)
+    days = pd.bdate_range("2019-01-01", "2021-12-31")
+    table = pd.DataFrame(
+        np.exp(rng.normal(0, 1, (len(days), 30)).cumsum(axis=0) * 0.05),
+        index=days,
+        columns=[f"T{i:02d}" for i in range(30)],
+    )
+    table = table.mask(rng.random(table.shape) < 0.02)
+    full = sharadar.ranked_dollar_volume(table, window=120, min_days=60)
+    for cut in ("2020-03-13", "2020-06-30", "2021-02-01"):
+        part = sharadar.ranked_dollar_volume(table.loc[:cut], window=120, min_days=60)
+        pd.testing.assert_frame_equal(full.loc[:cut], part)
+
+
+def test_the_panel_says_how_much_each_stock_is_traded(built):
+    prices, summary = built
+    volume = prices[store.DOLLAR_VOLUME_COLUMN]
+    # The cast's usual dollar volumes, within the 5% they swing by.
+    for ticker in ("BIG0", "BIG4", "MID0", "NA"):
+        usual = CAST[ticker][1]
+        assert (rows_of(prices, ticker)[store.DOLLAR_VOLUME_COLUMN] / usual - 1).abs().max() < 0.06
+    # The same all month, a new number the first day of the next.
+    grow = rows_of(prices, "GROW")[store.DOLLAR_VOLUME_COLUMN]
+    assert grow.loc["2023-03-01":"2023-03-31"].nunique() == 1
+    assert grow.loc["2023-04-03"] > grow.loc["2023-03-31"]
+    # GROW's dollars on the day are far above what was known of it: the column
+    # is the median of the year before, not the day's own trading.
+    day = "2023-03-15"
+    raw_dollars = float(
+        np.exp(np.interp(DAYS.get_loc(day), [0, len(DAYS) - 1], np.log([1e5, 1e12])))
+    )
+    assert grow.loc[day] < 0.5 * raw_dollars
+    # Known for every real bar of a ranked stock; not for the bar that books a failure.
+    assert np.isnan(rows_of(prices, "BUST")[store.DOLLAR_VOLUME_COLUMN].iloc[-1])
+    assert volume.notna().mean() > 0.99 and (volume.dropna() > 0).all()
+    # The four on the list are the four most traded of the day.
+    one_day = prices.xs(pd.Timestamp("2021-06-01"), level="date")
+    listed = one_day[one_day[store.UNIVERSE_COLUMN]]
+    assert (
+        listed[store.DOLLAR_VOLUME_COLUMN].min()
+        > one_day[~one_day[store.UNIVERSE_COLUMN]][store.DOLLAR_VOLUME_COLUMN].max()
+    )
+    # The summary gives the least traded and the middle stock of the list.
+    assert 1e9 < summary["dollar_volume_least_traded"] < summary["dollar_volume_middle"] < 1e11
+    assert "for the least traded stock on the list" in sharadar.format_summary(summary)
+
+
 # --- the build -----------------------------------------------------------------------------
 def test_the_panel_has_the_cache_columns_and_only_common_stocks(built):
     prices, summary = built
-    assert list(prices.columns) == [*store.COLUMNS, store.UNIVERSE_COLUMN]
+    extra = [store.UNIVERSE_COLUMN, store.DOLLAR_VOLUME_COLUMN]
+    assert list(prices.columns) == [*store.COLUMNS, *extra]
     assert prices[store.UNIVERSE_COLUMN].dtype == bool
+    assert prices[store.DOLLAR_VOLUME_COLUMN].dtype == "float64"
     assert list(prices.index.names) == store.INDEX_NAMES and prices.index.is_unique
     tickers = set(prices.index.unique("ticker"))
     # Funds, second share classes and foreign listings are never ranked, however heavily traded.

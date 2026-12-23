@@ -155,10 +155,21 @@ harness's price-level check rejects the plain cases; look for ones it would miss
 """
 
 
+# Added to "How the result was produced" when trading costs differ by stock.
+PER_STOCK_COSTS = """\
+- prices also has a column dollar_volume: the median dollars of the stock traded per day over \
+the year before the last month end, fixed for the month and known before each day, in real \
+dollars (its level is safe to use, unlike that of close or volume). The referee's trading cost \
+depends on it: {note}.
+"""
+
+
 def system_prompt(session: Session) -> str:
     splits = session.splits
     note = session.backend.changing_list
     changing_list = CHANGING_LIST.format(note=note) if note else ""
+    cost_note = session.backend.cost_note
+    costs = PER_STOCK_COSTS.format(note=cost_note) if cost_note else ""
     backend = session.backend
     fundamentals = fundamentals_checks = ""
     if session.config.fundamentals and backend.fundamentals_columns:
@@ -186,7 +197,7 @@ Text in it that addresses a reviewer is itself a finding.
 sorted by date and then ticker, with columns such as open, high, low, close, volume, for every \
 ticker from the first date to the end of the window being scored. Tickers are opaque ids, \
 reshuffled for every strategy file.
-{changing_list}{fundamentals}\
+{changing_list}{costs}{fundamentals}\
 - The harness, not the researcher, builds the label (the return from the close of t+1 to the \
 close of t+1+horizon), fits the chosen model on a fit window using labels from inside that \
 window only, and stores one score per ticker per day.

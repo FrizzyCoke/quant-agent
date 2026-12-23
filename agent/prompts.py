@@ -29,6 +29,22 @@ averaging them across tickers.
 companies does not. Results on the two are not comparable.
 """
 
+# Added to the strategy file contract when the prices say how much each stock is traded.
+DOLLAR_VOLUME_RULES = """
+`prices` also has a column `dollar_volume`: the median dollars of the stock traded per day over \
+the year before the last month end. It is the number the tradable list is ranked on. It stays \
+the same all month and uses only earlier data, so you may use it as you use the close of t, for \
+example as a measure of how large and how liquid a stock is. It is missing while a stock is too \
+new to be ranked. Unlike close and volume it is in real dollars of the day, so its level is safe \
+to use. What it means for your results:
+- Trading costs depend on it: {cost_note}. For the most traded stocks that is hardly more than \
+the flat part; the least traded stocks on the list pay several bps more per trade. A signal that \
+earns its return by trading the thinly traded stocks often pays the most for it.
+- The list reaches down to smaller companies. They are noisier, there are many more of them \
+than large ones, and a model fitted on all rows is mostly fitted on them. Check that a result \
+is not carried by the smallest stocks alone.
+"""
+
 # Added to the strategy file contract when the panel has the company financials.
 FUNDAMENTALS_RULES = """
 `prices` also has the company financials, one column each, on the same rows:
@@ -132,6 +148,8 @@ def system_prompt(session: Session) -> str:
     else:
         shortlist_rule = "Nothing is scored on validation in this session."
     changing_list_rules = CHANGING_LIST_RULES if session.backend.changing_list else ""
+    if session.backend.cost_note:
+        changing_list_rules += DOLLAR_VOLUME_RULES.format(cost_note=session.backend.cost_note)
     fundamentals_rules = fundamentals_rules_for(session)
     recall_rules = RECALL_RULES if cfg.recall and session.memory is not None else ""
     references_rules = REFERENCES_RULES if cfg.references else ""
