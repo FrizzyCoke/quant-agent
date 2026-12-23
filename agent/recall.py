@@ -33,6 +33,8 @@ from .library import (
     MAX_ERROR_CHARS,
     Memory,
     Past,
+    book_of_dataset,
+    book_words,
     dataset_line,
     earlier_way_note,
     finite,
@@ -82,6 +84,23 @@ def _groups(memory: Memory) -> list[tuple[str, dict[str, Any], bool, list[Past]]
     ]
 
 
+# What to make of results from the other kind of book, by the book they were made with.
+OTHER_BOOK = {
+    "long_short": (
+        "These runs were traded as a long-short book: the upper half of the ranking bought, "
+        "the lower half sold short, the market's own move cancelled out. Yours is a buy-only "
+        "book, which carries the market's rise, so a Sharpe ratio there and one here are on "
+        "different scales. Read each lead over its own baseline as evidence about the idea."
+    ),
+    "long_only": (
+        "These runs were traded as a buy-only book, which carries the market's own rise. "
+        "Yours is a long-short book, where that is cancelled out, so a Sharpe ratio there "
+        "and one here are on different scales. Read each lead over its own baseline (there: "
+        "the market) as evidence about the idea."
+    ),
+}
+
+
 def _where(same_data: bool) -> str:
     return "the same data as this session's" if same_data else "other data than this session's"
 
@@ -108,6 +127,8 @@ def render_tried(memory: Memory) -> str:
         lines += ["Nothing is on file yet.", ""]
     for label, dataset, same_data, group in _groups(memory):
         lines += [f"## {label}: {_where(same_data)}", "", f"Data: {dataset_line(dataset)}.", ""]
+        if group[0].other_book:
+            lines += [OTHER_BOOK[book_of_dataset(dataset)], ""]
         if group[0].earlier_way:
             lines += [
                 "These runs were " + earlier_way_note(dataset) + ". That window is the last "
@@ -201,18 +222,27 @@ def digest(session: Session) -> str:
         f"({sources(memory) or 'none'}). Best there by dev {metric}, with the lead over the "
         "baseline of its own data:"
     ]
-    best = sorted(scored, key=lambda p: p.metric(metric), reverse=True)
+    # Runs of this session's kind of book first: the others' numbers are on another scale.
+    best = sorted(scored, key=lambda p: (not p.other_book, p.metric(metric)), reverse=True)
     for past in best[:MAX_DIGEST_ROWS]:
         baseline = memory.baseline_of(past)
         base = baseline.metric(metric) if baseline is not None else None
         lead = f", lead {fmt(past.metric(metric) - base, 2, True)}" if base is not None else ""
         test = finite((past.run.get("dev_test") or {}).get("tstat"))
         how = ", scored the earlier way" if past.earlier_way else ""
+        if past.other_book:
+            how += f", {book_words(book_of_dataset(past.dataset))}"
         lines.append(
             f"- {past.label} {past.run_id} ({'this' if past.same_data else 'other'} data{how}): "
             f"{flat(settings_line(past.run), 80)}, {metric} {fmt(past.metric(metric))}{lead}"
             + (f", paired t {test:.2f}" if test is not None else "")
             + f" | {flat(past.run.get('hypothesis'), 160)}"
+        )
+    others = [p for p in scored if p.other_book]
+    if others:
+        lines.append(
+            f"{len(others)} of these runs were made with the other kind of book. "
+            + OTHER_BOOK[book_of_dataset(others[0].dataset)]
         )
     older = memory.scored_the_earlier_way()
     if older:

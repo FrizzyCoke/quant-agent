@@ -624,8 +624,9 @@ def _earlier_research(session: Session, search: EarlierSearch | None) -> str | N
     same = sum(count for _, same_data, count in memory.looks if same_data)
     if same:
         text += (
-            f" {same} of those validation scores were made on this same data, in another "
-            "workspace: add them to the validation count above."
+            f" {same} of those validation scores were made on these same prices (in another "
+            "workspace, or with another kind of book or cost rule): add them to the validation "
+            "count above."
         )
     return text
 

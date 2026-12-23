@@ -134,11 +134,6 @@ class Backend:
     fundamentals_source: str = ""
     fundamentals_columns: dict[str, str] = field(default_factory=dict)
     fundamentals_rule: str = ""
-    # The trade rules a run is scored with when it names none of its own: the
-    # standard book of the session (``agent.book.standard_rules``). None is
-    # the referee's own long-short book. Set by the session that uses this
-    # backend.
-    default_rules: dict[str, Any] | None = None
 
     @property
     def has_fundamentals(self) -> bool:
@@ -279,8 +274,9 @@ class Backend:
         (``Session.dev_periods``). Validation is always scored whole.
 
         ``rules`` are the trade rules that turn the scores into positions
-        (``referee/portfolio.py``). Without them the session's standard book
-        is used (``default_rules``).
+        (``referee/portfolio.py``). Without them the referee builds its own
+        long-short book. A backend has no book of its own: the session that
+        asks says which rules a run is scored with (``Session.rules_for``).
         """
         first, end = self.window(split)
         later = start is not None and pd.Timestamp(start) != first
@@ -301,7 +297,6 @@ class Backend:
         extra: dict[str, Any] = {} if returns_path is None else {"returns_path": returns_path}
         if later:
             extra["start"] = first
-        rules = self.default_rules if rules is None else rules
         if rules is not None:
             extra["rules"] = rules
         raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)

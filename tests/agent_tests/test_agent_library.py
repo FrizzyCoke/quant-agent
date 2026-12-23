@@ -473,8 +473,9 @@ def test_validation_looks_on_the_same_data_elsewhere_are_reported(earlier, tmp_p
     report = build_report(session)
     assert "real1: 3 on this data" in report and "2 of them scored on validation too" in report
     assert (
-        "2 of those validation scores were made on this same data, in another workspace: add "
-        "them to the validation count above." in report
+        "2 of those validation scores were made on these same prices (in another workspace, "
+        "or with another kind of book or cost rule): add them to the validation count above."
+        in report
     )
 
 

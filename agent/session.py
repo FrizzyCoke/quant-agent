@@ -36,13 +36,14 @@ class Session:
     _data_tag: str | None = field(default=None, repr=False)
     _dev_periods: tuple[Period, ...] | None = field(default=None, repr=False)
 
-    def __post_init__(self) -> None:
-        # Every scoring of this session goes through its backend, so this is
-        # the one place that says which book a run without rules of its own
-        # is scored with.
-        # (A session that only reads a workspace's files has no backend.)
-        if self.backend is not None:
-            self.backend.default_rules = standard_rules(self.config.book)
+    def rules_for(self, trade_rules: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The trade rules a run is scored with: its own, or this session's standard book.
+
+        None is the referee's own long-short book. Every scoring of this
+        session passes what this returns to the backend, which has no book of
+        its own (two sessions with different books can share one).
+        """
+        return dict(trade_rules) if trade_rules else standard_rules(self.config.book)
 
     @classmethod
     def create(cls, config: AgentConfig, backend: Backend | None = None) -> Session:

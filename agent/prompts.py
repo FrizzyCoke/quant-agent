@@ -138,8 +138,9 @@ fair test.
 # How a run is scored, for each kind of book. {standard} is the standard book in words.
 LONG_ONLY_SCORING = """evaluate runs the referee's backtest on dev. This is a buy-only session: \
 your scores are a ranking, and unless a run has trade rules of its own the book is this: \
-{standard}. Nothing is ever sold short and all of the capital is invested, so the book rises and \
-falls with the market whatever you do. A score dated t trades at the close of t+1, and every \
+{standard}. Nothing is ever sold short and the capital is fully invested (only a max_weight too \
+tight for the number of names held leaves part of it in cash), so the book rises and falls with \
+the market whatever you do. A score dated t trades at the close of t+1, and every \
 trade pays a cost per dollar traded, so turnover is expensive: slower signals, or the \
 smooth_halflife option, reduce it.
 
@@ -177,14 +178,18 @@ How scores become positions is a second decision, apart from the model. trade_ru
 run you have trained and makes a new run that trades the same stored scores by other rules; \
 nothing is trained again. The settings, each with its standard value in the tool's description:
 - hold: the share of the ranking that is {held}. Smaller is a more concentrated book: more of \
-the best scores, fewer names to spread the noise over.
+the best scores, fewer names to spread the noise over. Stocks with exactly the same score are \
+held together, so scores with few distinct values hold more names than hold says.
 - keep: a name that is already held stays until it has left this wider share. It stops the \
 book from selling a stock that slipped a few places and buying it back a week later.
 - weighting: equal amounts, more in the higher ranked (rank), or more where the score stands \
 out further (score). risk=inverse_vol gives calmer stocks more. max_weight caps one name.
-- rebalance_every: look at the ranking only every so many days. In between nothing is traded.
+- rebalance_every: look at the ranking only every so many days. In between nothing is bought: \
+positions drift with their prices, and a stock that loses its score (it left the stock list) is \
+sold, the money waiting in cash until the next look.
 - band: leave a position alone while it is close to its target, instead of trading every \
-small difference.
+small difference. The stocks that are traded take up what the others leave, so the book stays \
+invested.
 How to use it:
 - Find scores worth trading first. Rules cannot make money from a ranking that says nothing; \
 they decide how much of an edge survives costs and how concentrated the bet is.

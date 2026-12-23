@@ -43,6 +43,7 @@ counted as a try, and validation is scored once.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -61,7 +62,7 @@ from .blendmath import (
     compositions,
     equal_weights,
 )
-from .book import MARKET_FILE
+from .book import is_market
 from .config import BLEND_MODEL
 from .paired import fresh_returns_path, returns_path, stored_returns
 from .periods import breakdown
@@ -157,7 +158,7 @@ def _members(session: Session, recipe: Recipe) -> dict[str, RunRecord]:
             )
         if record.status != "trained":
             raise RequestError(f"{name} failed in training, so it cannot be a member")
-        if record.strategy_file == MARKET_FILE:
+        if is_market(record):
             raise RequestError(
                 f"{name} is the market baseline: it gives every stock the same score, so it "
                 "has no ranking to add to a blend"
@@ -211,7 +212,7 @@ def _member_returns(session: Session, members: dict[str, RunRecord]) -> pd.DataF
 def _market_returns(session: Session) -> pd.Series | None:
     """Daily dev returns of the market baseline of a buy-only session, else None."""
     baseline = latest_baseline(on_data(session.log.runs(), session.data_tag()))
-    if baseline is None or baseline.strategy_file != MARKET_FILE:
+    if baseline is None or not is_market(baseline):
         return None
     returns = stored_returns(session, baseline, "dev")
     if returns is None:
@@ -270,6 +271,83 @@ def _best_member(
     return best
 
 
+def _early_mean(metrics: dict[str, Any] | None, last: Period, metric: str) -> float | None:
+    """Mean of a result's figure over the dev periods before the last one."""
+    if not metrics or metrics.get("valid") is False:
+        return None
+    early = [
+        part.get(metric)
+        for part in metrics.get("periods") or []
+        if isinstance(part, dict)
+        and part.get("start")
+        and pd.Timestamp(part["start"]) < last[0]
+        and isinstance(part.get(metric), (int, float))
+        and not isinstance(part.get(metric), bool)
+        and math.isfinite(part[metric])
+    ]
+    return float(sum(early) / len(early)) if early else None
+
+
+def check_under_rules(session: Session, blend: RunRecord, rules: dict[str, Any]) -> dict[str, Any]:
+    """A blend's record for a run that trades its scores by other trade rules.
+
+    Whether a blend may take a place on the shortlist rests on a comparison
+    of two books: the blend's and its best member's, on the last dev period.
+    Other rules make other books, so the comparison is made again, with every
+    member's stored scores traded by the same ``rules``: the member that did
+    best under them before the last period, against the blend's scores under
+    them on the last period. Never raises: a comparison that cannot be made
+    is a blend that is not confirmed.
+
+    What the recipe chose, and how it stood against the plain mean, belongs
+    to the scores and is kept as it was recorded.
+
+    Scoring the members under the rules is a look at dev that makes no run:
+    the researcher is shown the outcome of this check and none of the
+    members' figures beyond the best one's.
+    """
+    info = copy.deepcopy(blend_info(blend))
+    metric = session.config.rank_by
+    best: tuple[str, float, float | None] | None = None
+    problem = None
+    run_last = None
+    try:
+        last = _periods(session)[-1]
+
+        def under_rules(run_id: str) -> dict[str, Any]:
+            scores = load_predictions(session, run_id, "dev")
+            return session.backend.evaluate(scores, "dev", start=session.dev_start(), rules=rules)
+
+        run_last = _last_value(under_rules(blend.run_id), last, metric)
+        for name in info.get("members") or []:
+            result = under_rules(str(name))
+            mean = _early_mean(result, last, metric)
+            if mean is not None and (best is None or mean > best[1]):
+                best = (str(name), mean, _last_value(result, last, metric))
+    except Exception as exc:
+        # A member that cannot be scored could have been the best one.
+        problem = f"{type(exc).__name__}: {exc}"[:300]
+        best = None
+    info.update(
+        {
+            "metric": metric,
+            "checked_under": dict(rules),
+            "check_problem": problem,
+            "blend_last": run_last,
+            "best_member": None if best is None else best[0],
+            "best_member_early": None if best is None else round(best[1], 4),
+            "best_member_last": None if best is None else best[2],
+            "confirmed": bool(
+                best is not None
+                and best[2] is not None
+                and run_last is not None
+                and run_last > best[2]
+            ),
+        }
+    )
+    return info
+
+
 @dataclass
 class _Scored:
     scores: pd.Series
@@ -280,8 +358,13 @@ class _Scored:
 def _score(session: Session, scores: pd.Series, returns_file: Path) -> _Scored:
     returns_file.parent.mkdir(parents=True, exist_ok=True)
     returns_file.unlink(missing_ok=True)
+    # A blend has no trade rules of its own: the session's standard book.
     metrics = session.backend.evaluate(
-        scores, "dev", returns_path=returns_file, start=session.dev_start()
+        scores,
+        "dev",
+        returns_path=returns_file,
+        start=session.dev_start(),
+        rules=session.rules_for(None),
     )
     return _Scored(scores, metrics, returns_file)
 
@@ -600,6 +683,14 @@ def check_lines(record: RunRecord) -> list[str]:
     last = info.get("last_period") or {}
     where = f"the last dev period ({last.get('start')} to {last.get('end')})"
     lines = []
+    other_rules = isinstance(info.get("checked_under"), dict)
+    if other_rules:
+        lines.append(
+            f"This run trades the scores of the blend {record.based_on} by other trade rules. "
+            "The comparison with the plain mean below is the one made when the blend was made, "
+            "under the standard rules. The comparison with the best member was made again "
+            "with every member's scores traded by this run's rules."
+        )
     if info.get("fell_back"):
         lines.append(
             f"Against the plain mean: on {where} the recipe's own choices gave {metric} "
@@ -611,7 +702,7 @@ def check_lines(record: RunRecord) -> list[str]:
         lines.append(
             "Against the plain mean: nothing to compare. On these members' earlier results "
             "the recipe came out as the plain mean in every period (weights are only fitted "
-            "away from equal when members made money before)."
+            "away from equal when members did well before)."
         )
     elif info.get("plain") and (info.get("asked_for") or {}).get("top_k"):
         lines.append(
@@ -625,7 +716,12 @@ def check_lines(record: RunRecord) -> list[str]:
             f"{_fmt(info.get('plain_last'))}. They were made without that period, and are kept."
         )
     best = info.get("best_member")
-    if best is None:
+    if info.get("check_problem"):
+        lines.append(
+            f"Against its best member: NOT CONFIRMED, the comparison could not be made "
+            f"({info['check_problem']}), so the run takes no place on the shortlist."
+        )
+    elif best is None:
         lines.append("Against its best member: no member has a result on the earlier periods.")
     elif info.get("confirmed"):
         lines.append(

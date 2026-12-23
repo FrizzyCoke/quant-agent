@@ -361,8 +361,9 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
         kept = set_aside_report(session)
         console.say(
             f"[harness] the {stranded} earlier run(s) in this workspace were made on other data "
-            "(a new download of the prices, an earlier version of the code, or other data "
-            "settings). They stay in the log but are not ranked or reused."
+            "(a new download of the prices, an earlier version of the code, other data "
+            "settings, or the other kind of book: buy-only against long-short). They stay in "
+            "the log but are not ranked or reused."
             + (f" Their report is kept as {kept.name}." if kept else "")
         )
     _attach_library(session, console)
@@ -558,15 +559,23 @@ def recorded_book(log: ResearchLog, run_id: str | None = None) -> str | None:
     """The book a workspace's runs were scored with, or None when nothing tells.
 
     With ``run_id``, the book of that run: a workspace can hold sessions of
-    both kinds, and the baseline a run was compared with says which it was
-    (the market for a buy-only session, 12-1 momentum for a long-short one).
-    Without it, the book of the last session. A session from before there was
-    a choice recorded none, and built the long-short book.
+    both kinds. The session that made the run recorded its book when it
+    started (one from before there was a choice recorded none, and built the
+    long-short book). Failing that, the baseline the run was compared with
+    says which it was: the market for a buy-only session, 12-1 momentum for a
+    long-short one. Without ``run_id``, the book of the last session.
     """
     runs = log.runs()
     baselines = [record for record in runs.values() if record.baseline]
     if run_id is not None and run_id in runs:
-        beside = [r for r in baselines if r.data_tag == runs[run_id].data_tag]
+        record = runs[run_id]
+        for event in log.events():
+            started = event["kind"] == "session" and event.get("event") == "start"
+            if started and record.session and event.get("session") == record.session:
+                data = event.get("data")
+                book = data.get("book") if isinstance(data, dict) else None
+                return book if book in BOOK_CHOICES else "long_short"
+        beside = [r for r in baselines if r.data_tag == record.data_tag]
         if beside:
             return book_of_baseline(beside[-1])
     book = recorded_data_settings(log).get("book")
@@ -911,8 +920,8 @@ def main(argv: list[str] | None = None) -> int:
                     "this command selects, so there is nothing to report or score and the "
                     "existing report was left as it is. Either the prices were downloaded "
                     "again since, or the runs were made by an earlier version of the code, or "
-                    "the session used another --universe, --tickers, --start, --fundamentals "
-                    "or --demo: in "
+                    "the session used another --universe, --tickers, --start, --fundamentals, "
+                    "--book or --demo: in "
                     "that last case, give the same flags. Results on other data cannot be "
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."

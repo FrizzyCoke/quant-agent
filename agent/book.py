@@ -102,6 +102,35 @@ def rules_text(book: str, trade_rules: dict[str, Any] | None) -> str:
     return text if trade_rules else f"{text} (the standard book)"
 
 
+def is_market(record: Any) -> bool:
+    """Whether a run is the market baseline of a buy-only session.
+
+    Told by its file and by its being a baseline: a researcher's own file of
+    that name is a strategy like any other. Takes a run record, or a run as
+    the library keeps it (a dict).
+    """
+    if record is None:
+        return False
+    get = record.get if isinstance(record, dict) else lambda key: getattr(record, key, None)
+    return bool(get("baseline")) and get("strategy_file") == MARKET_FILE
+
+
+def bar(record: Any, metric: str, split: str = "dev") -> float | None:
+    """The figure a run has to beat on ``metric``: the baseline's own.
+
+    The market gives every stock the same score, so it has no information
+    coefficient. Ranked by IC, the bar in a buy-only session is 0: a ranking
+    that says nothing.
+    """
+    if record is None:
+        return None
+    value = record.metric(metric, split)
+    if value is None and metric == "ic" and is_market(record):
+        scored = record.valid if split == "dev" else record.validation_valid
+        return 0.0 if scored else None
+    return value
+
+
 def baseline_label(record: Any = None, book: str | None = None) -> str:
     """What the baseline is, in a few words: the market, or 12-1 momentum.
 
@@ -109,19 +138,25 @@ def baseline_label(record: Any = None, book: str | None = None) -> str:
     both kinds, from sessions with different books), else from the book.
     """
     if record is not None:
-        # A run record, or a run as the library keeps it (a dict).
-        file = (
-            record.get("strategy_file")
-            if isinstance(record, dict)
-            else getattr(record, "strategy_file", None)
-        )
-        return MARKET_LABEL if file == MARKET_FILE else MOMENTUM_LABEL
+        return MARKET_LABEL if is_market(record) else MOMENTUM_LABEL
     return MARKET_LABEL if book is not None and is_long_only(book) else MOMENTUM_LABEL
 
 
 def book_of_baseline(record: Any) -> str:
     """The book of the session that trained this baseline run."""
     return "long_only" if baseline_label(record) == MARKET_LABEL else "long_short"
+
+
+def run_fingerprint(book: str, scores_fingerprint: str, trade_rules: dict[str, Any] | None) -> str:
+    """Identity of a run: of its scores, and of its trade rules where they are its own.
+
+    Rules that are the standard book's, written out, are no rules of its own:
+    the run is the same configuration as one that names none, and has the
+    same fingerprint.
+    """
+    if not trade_rules or check_rules(trade_rules) == starting_rules(book):
+        return scores_fingerprint
+    return fingerprint_with_rules(scores_fingerprint, trade_rules)
 
 
 def fingerprint_with_rules(scores_fingerprint: str, trade_rules: dict[str, Any]) -> str:

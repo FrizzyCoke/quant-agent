@@ -87,6 +87,9 @@ class RunRecord:
     # For a run made by the trade_rules tool: the run whose stored scores it
     # uses. Its own scores are a copy of that run's; only the rules differ.
     based_on: str | None = None
+    # For a run with trade rules of its own: the fingerprint of the
+    # configuration that made its scores, rules apart.
+    scores_fingerprint: str | None = None
 
     @property
     def blend(self) -> dict[str, Any] | None:
@@ -267,19 +270,22 @@ def own_rules_note(record: RunRecord) -> str:
     rules = record.trade_rules
     if not isinstance(rules, dict):
         return ""
-    bits = [
-        f"hold {rules.get('hold'):g}",
-        f"keep {rules.get('keep'):g}",
-        str(rules.get("weighting")),
-    ]
+
+    def number(key: str) -> str:
+        value = rules.get(key)
+        plain = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return f"{value:g}" if plain else str(value)
+
+    # A log can come from another version of the code: nothing here may fail on it.
+    bits = [f"hold {number('hold')}", f"keep {number('keep')}", str(rules.get("weighting"))]
     if rules.get("risk") not in (None, "none"):
         bits.append(str(rules["risk"]))
     if rules.get("max_weight") is not None:
-        bits.append(f"max_weight {rules['max_weight']:g}")
+        bits.append(f"max_weight {number('max_weight')}")
     if rules.get("rebalance_every") not in (None, 1):
-        bits.append(f"every {rules['rebalance_every']} days")
+        bits.append(f"every {number('rebalance_every')} days")
     if rules.get("band"):
-        bits.append(f"band {rules['band']:g}")
+        bits.append(f"band {number('band')}")
     origin = f" (scores of {record.based_on})" if record.based_on else ""
     return f", trade rules: {', '.join(bits)}{origin}"
 

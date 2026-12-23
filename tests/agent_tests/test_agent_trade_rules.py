@@ -27,32 +27,36 @@ from agent.book import (
     MARKET_LABEL,
     MARKET_RULES,
     MOMENTUM_LABEL,
+    bar,
     baseline_label,
     book_of_baseline,
     fingerprint_with_rules,
     rules_text,
+    run_fingerprint,
     standard_rules,
     starting_rules,
 )
 from agent.budget import BudgetTracker
 from agent.config import BOOK_CHOICES, DEFAULT_BOOK, RESEARCH_TOOLS, AgentConfig, mcp_tool_name
 from agent.hooks import GuardPolicy
-from agent.library import build_snapshot, dataset_line, settings_line
+from agent.library import attach, build_snapshot, dataset_line, file_workspace, settings_line
 from agent.noise import expected_best_of, luck_allowance
-from agent.paired import lead_test, stored_returns
+from agent.paired import lead_test, stored_returns, typical_lead_error
 from agent.prompts import kickoff_prompt, system_prompt
+from agent.recall import OTHER_BOOK, digest, render_tried
 from agent.report import build_report
 from agent.rerun import RerunError, read_source
-from agent.research_log import ResearchLog, on_data, summarize
+from agent.research_log import ResearchLog, on_data, ranked, summarize
 from agent.run import config_from, main, parse_args, recorded_book
 from agent.runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
 from agent.session import Session
-from agent.shortlist import pick_shortlist, score_shortlist
+from agent.shortlist import contenders, pick_shortlist, score_shortlist
 from agent.tools import ResearchTools
 from agent.traderules import (
     SETTINGS as RULE_SETTINGS,
 )
 from agent.traderules import (
+    _names,
     against_market,
     apply_rules,
     book_lines,
@@ -78,6 +82,7 @@ from referee.portfolio import check_rules
 
 # Prices from 2010 give three dev periods, which a blend needs.
 SETTINGS = dict(start="2010-01-01", max_runs=30, book="long_only")
+LONG_SHORT = dict(start="2010-01-01", max_runs=30, book="long_short")
 STANDARD = check_rules(LONG_ONLY_STANDARD)
 # On the demo prices: slower and wider than the standard book, and ahead of the market on dev.
 WIDER = {"hold": 0.4, "rebalance_every": 5}
@@ -202,9 +207,12 @@ def test_a_run_is_scored_with_the_standard_buy_only_book(session):
     assert book["largest_position"] <= 1.0
     assert rules_text("long_only", None).startswith("buy-only: holds the top 20% of the ranking;")
     assert rules_text("long_only", None).endswith("(the standard book)")
-    # The backend scores with the session's book unless a run names rules of its own.
+    # The session says which book a run without rules of its own is scored with.
+    assert session.rules_for(None) == STANDARD and session.rules_for(WIDER) == WIDER
     scores = load_predictions(session, "r002")
-    again = session.backend.evaluate(scores, "dev", start=session.dev_start())
+    again = session.backend.evaluate(
+        scores, "dev", start=session.dev_start(), rules=session.rules_for(None)
+    )
     assert again["sharpe"] == pytest.approx(record.metric("sharpe"))
     everything = session.backend.evaluate(
         scores, "dev", start=session.dev_start(), rules=MARKET_RULES
@@ -219,20 +227,44 @@ def test_the_backend_hands_the_referee_rules_only_when_there_are_some(session):
         seen.append(kwargs)
         return {"sharpe": 0.0, "valid": True}
 
-    backend = dataclasses.replace(session.backend, evaluate_fn=referee, default_rules=None)
+    backend = dataclasses.replace(session.backend, evaluate_fn=referee)
     scores = load_predictions(session, "r002")
-    backend.evaluate(scores, "dev")
-    backend.default_rules = dict(LONG_ONLY_STANDARD)
     backend.evaluate(scores, "dev")
     backend.evaluate(scores, "dev", rules=MARKET_RULES)
     assert "rules" not in seen[0]  # the referee's own long-short book
-    assert seen[1]["rules"] == LONG_ONLY_STANDARD and seen[2]["rules"] == MARKET_RULES
+    assert seen[1]["rules"] == MARKET_RULES
+
+
+def test_two_sessions_with_different_books_can_share_a_backend(session, tmp_path):
+    # A backend has no book of its own: each session says how its runs are scored.
+    config = make_config(tmp_path / "ls", **{**SETTINGS, "book": "long_short"})
+    other = Session.create(config, backend=session.backend)
+    assert other.rules_for(None) is None and session.rules_for(None) == STANDARD
+    momentum = ensure_baseline(other)
+    assert "rules" not in momentum.metrics and "book" not in momentum.metrics
+    # The buy-only session, used after the other was made, still builds its own book.
+    made = signal(session, "m12")
+    assert made.metrics["rules"] == STANDARD and made.metrics["book"]["short_names"] == 0
+    blend = make_blend(
+        session, parse_recipe({"members": ["r002", "r003"]}, MAX_SMOOTH_HALFLIFE), "two"
+    ).record
+    assert blend.metrics["rules"] == STANDARD
+    record, _ = validate_run(session, "r002")
+    assert record.validation["rules"] == STANDARD
+
+
+def test_a_buy_only_session_cannot_go_without_its_baseline(tmp_path):
+    with pytest.raises(ValueError, match="cannot go without one"):
+        make_config(tmp_path, **SETTINGS, baseline=False)
+    with pytest.raises(ValueError, match="--book long_short"):
+        config_from(parse_args(["--goal", "g", "--no-baseline"]))
+    assert not config_from(
+        parse_args(["--goal", "g", "--no-baseline", "--book", "long_short"])
+    ).baseline
 
 
 def test_a_buy_only_result_is_never_ranked_with_a_long_short_one(session, tmp_path):
     other = Session.create(make_config(tmp_path, **{**SETTINGS, "book": "long_short"}))
-    assert other.backend.default_rules is None
-    assert session.backend.default_rules == LONG_ONLY_STANDARD
     assert other.data_tag() != session.data_tag()
     runs = other.log.runs()
     assert len(runs) == 3 and on_data(runs, other.data_tag()) == {}
@@ -260,6 +292,14 @@ def test_what_a_call_asks_for_is_the_standard_book_with_its_changes():
     assert rules_asked_for("long_only", {"hold": 0.5})["keep"] == 0.5
     assert rules_asked_for("long_only", {"hold": 0.1, "keep": 0.1})["keep"] == 0.1
     assert rules_asked_for("long_only", {"rebalance_every": 5.0})["rebalance_every"] == 5
+    # The long-short book has no buffer, and a change of hold gives it none.
+    assert rules_asked_for("long_short", {"hold": 0.1})["keep"] == 0.1
+    assert rules_asked_for("long_short", {"band": 0.5})["keep"] == 0.5
+    assert rules_asked_for("long_short", {"hold": 0.1, "keep": 0.3})["keep"] == 0.3
+    assert "whichever is larger" in schema("long_only")["properties"]["keep"]["description"]
+    assert "no buffer" in schema("long_short")["properties"]["keep"]["description"]
+    # A cap that cannot bind is no cap: the same rules, however they are spelled.
+    assert rules_asked_for("long_only", {"band": 0.5, "max_weight": 1.0})["max_weight"] is None
     # The side of the book is the session's, whatever a call says.
     assert rules_asked_for("long_only", {"band": 0.5, "side": "long_short"})["side"] == "long_only"
     assert rules_asked_for("long_short", {"band": 0.5})["side"] == "long_short"
@@ -365,6 +405,87 @@ def test_what_cannot_be_traded_by_other_rules_is_refused_before_it_costs_a_run(s
             apply_rules(session, run_id, args, "h")
     assert session.budget.runs_used == used and len(session.log.runs()) == runs
     assert sorted(p.name for p in session.config.runs_dir.iterdir()) == ["r001", "r002", "r003"]
+
+
+def test_trade_rules_work_in_a_long_short_session(tmp_path):
+    other = Session.create(make_config(tmp_path, start="2010-01-01", max_runs=30))
+    baseline = ensure_baseline(other)
+    record = signal(other, "m3")
+    assert "rules" not in record.metrics  # the referee's own book
+    plain = starting_rules("long_short")
+    for args, says in (
+        ({"hold": 0.5}, "these are the standard rules"),  # the plain book, spelled out
+        ({"hold": 0.7}, "hold"),  # more than half cannot be held on each side
+    ):
+        with pytest.raises(RequestError, match=says):
+            apply_rules(other, record.run_id, args, "h")
+    made = apply_rules(other, record.run_id, {"hold": 0.2, "weighting": "equal"}, "the ends").record
+    assert made.trade_rules == {**plain, "hold": 0.2, "keep": 0.2, "weighting": "equal"}
+    assert made.metrics["rules"] == made.trade_rules and made.based_on == record.run_id
+    book = book_summary(made)
+    assert book["long_names"] == pytest.approx(2) and book["short_names"] == pytest.approx(2)
+    assert book["gross"] == pytest.approx(1.0) and book["net"] == pytest.approx(0.0, abs=1e-9)
+    assert book["largest_tilt"] == pytest.approx(0.0, abs=1e-9)
+    # No market to be read against here: the baseline is 12-1 momentum.
+    assert against_market(other, made, baseline) is None
+    (line,) = book_lines(other, made, baseline)
+    assert "2 names long and 2 short on an average day" in line
+    body = text(call(ResearchTools(other).evaluate({"run_id": made.run_id})))
+    assert "Against the market" not in body and "Same scores under" in body
+    again, _ = validate_run(other, made.run_id)
+    assert again.validation["rules"] == made.trade_rules
+
+
+def test_a_cap_too_tight_for_the_names_held_leaves_cash_and_says_so(session):
+    made = apply_rules(session, "r002", {"max_weight": 0.2}, "a fifth in one name at most").record
+    book = book_summary(made)
+    # Two names are held, and each may have a fifth: the rest is not invested.
+    assert book["long_names"] == pytest.approx(2) and book["largest_position"] <= 0.2 + 1e-9
+    assert book["gross"] == pytest.approx(0.4) and book["lowest_gross"] == pytest.approx(0.4)
+    line = book_lines(session, made, session.log.runs()["r001"])[0]
+    assert "2 names held on an average day, 40.0% of the capital invested on average" in line
+    assert _names(1.2) == "1 name" and _names(0.4) == "0 names" and _names(23.5) == "24 names"
+
+
+def test_a_run_trained_with_rules_of_its_own_knows_the_fingerprint_of_its_scores(session):
+    plain = session.log.runs()["r003"]
+    full = check_rules({**STANDARD, **WIDER, "keep": 0.4})
+
+    def trained_with(rules):
+        return train(
+            session,
+            TrainRequest(
+                strategy_file=write_strategy(session, "look.py", LOOKBACKS),
+                model="signal",
+                params={"weights": {"m3": 1.0}},
+                hypothesis="as a rerun would",
+                trade_rules=rules,
+            ),
+        )
+
+    # What a rerun of a run with rules does: train the scores again, with those rules.
+    owner = trained_with(full).record
+    assert owner.run_id == "r004" and owner.trade_rules == full and owner.based_on is None
+    assert owner.scores_fingerprint == plain.fingerprint
+    assert owner.fingerprint == fingerprint_with_rules(plain.fingerprint, full)
+    assert plain.scores_fingerprint is None
+    # Other rules on it are identified by its scores and the rules, as if asked of the plain run.
+    made = apply_rules(session, owner.run_id, {"band": 0.5}, "h").record
+    assert made.based_on == owner.run_id and made.scores_fingerprint == plain.fingerprint
+    assert made.fingerprint == fingerprint_with_rules(plain.fingerprint, made.trade_rules)
+    for run_id in (made.run_id, owner.run_id):
+        assert read_source(session.config.workdir, run_id).matches_log
+    # The standard rules asked of it are the plain configuration: no second copy, no budget.
+    used = session.budget.runs_used
+    standard = apply_rules(session, owner.run_id, {"hold": 0.2}, "back to the standard book")
+    assert standard.reused and standard.record.run_id == "r003"
+    again = trained_with(dict(STANDARD))
+    assert again.reused and again.record.run_id == "r003"
+    assert session.budget.runs_used == used
+    assert run_fingerprint("long_only", "abc", None) == "abc"
+    assert run_fingerprint("long_only", "abc", STANDARD) == "abc"
+    assert run_fingerprint("long_short", "abc", starting_rules("long_short")) == "abc"
+    assert run_fingerprint("long_short", "abc", STANDARD) == fingerprint_with_rules("abc", STANDARD)
 
 
 def test_stored_scores_that_are_gone_cannot_be_traded(session):
@@ -499,14 +620,39 @@ def test_a_buy_only_run_next_to_the_market(session):
 
 def test_the_bar_luck_sets_is_measured_on_leads_in_a_buy_only_session(session):
     runs = session.log.runs()
-    test = lead_test(session, runs["r002"], runs["r001"], "dev")
+    baseline = runs["r001"]
+    errors = [lead_test(session, runs[name], baseline, "dev")["se"] for name in ("r002", "r003")]
+    # One figure for the search: the middle one of the tries' errors, whichever run is asked about.
+    typical = typical_lead_error(session, list(runs.values()), baseline)
+    assert typical == pytest.approx(sum(errors) / 2)
+    assert typical_lead_error(session, [runs["r002"]], baseline) == pytest.approx(errors[0])
+    assert typical_lead_error(session, [baseline], baseline) is None
+    assert typical_lead_error(session, list(runs.values()), None) is None
     days = int(runs["r002"].metric("n_days"))
     plain = luck_allowance(3, days)
-    paired = luck_allowance(3, days, test["se"])
-    assert paired == pytest.approx(expected_best_of(3) * test["se"])
-    assert plain == pytest.approx(luck_allowance(3, days, None)) and plain != pytest.approx(paired)
-    body = text(call(ResearchTools(session).evaluate({"run_id": "r002"})))
-    assert f"{paired:.2f}" in body
+    paired = luck_allowance(3, days, typical)
+    assert paired == pytest.approx(expected_best_of(3) * typical)
+    assert plain == pytest.approx(luck_allowance(3, days, None)) and paired < 0.8 * plain
+    tools = ResearchTools(session)
+    for name in ("r002", "r003"):
+        body = text(call(tools.evaluate({"run_id": name})))
+        assert f"a Sharpe lead of about {paired:.2f} over the market is what luck alone" in body
+    # The auditor's case file and the count of earlier research give the same figure.
+    assert build_case(session, runs["r002"]).search.dev_allowance == pytest.approx(
+        luck_allowance(2, days, typical)
+    )
+    assert build_case(session, runs["r003"]).search.dev_allowance == pytest.approx(
+        luck_allowance(2, days, typical)
+    )
+
+
+def test_a_long_short_session_keeps_the_plain_yardstick(tmp_path):
+    other = Session.create(make_config(tmp_path, start="2010-01-01"))
+    baseline = ensure_baseline(other)
+    record = signal(other, "m3")
+    assert typical_lead_error(other, [record], baseline) is None
+    body = text(call(ResearchTools(other).evaluate({"run_id": record.run_id})))
+    assert "over the baseline or over your other runs is what luck alone produces" in body
 
 
 # --- the shortlist, the auditor, the report, the library --------------------------------
@@ -543,10 +689,40 @@ def test_one_set_of_rules_per_set_of_scores_reaches_validation_with_its_rules(se
     assert f"| {wider.run_id} | validation | 5 |" in report
     assert f"- {wider.run_id}: buy-only: holds the top 40% of the ranking" in report
     assert "It trades the stored scores of r002." in report
-    assert f"3 sets of rules were tried on those scores (r002, {wider.run_id}, {ranked.run_id})"
+    tried = f"3 sets of rules were tried on those scores (r002, {wider.run_id}, {ranked.run_id})"
+    assert tried in report
     assert "2 of the configurations in this report are scores of another run" in report
     assert f"the baseline ({MARKET_LABEL}" in report
     assert "(12-1 momentum" not in report
+
+
+@pytest.mark.parametrize("metric", ["ic", "cagr"])
+def test_the_shortlist_has_a_bar_whatever_the_session_ranks_by(trained_config, tmp_path, metric):
+    shutil.copytree(trained_config.workdir, tmp_path / "ws")
+    session = Session.create(make_config(tmp_path, **SETTINGS, rank_by=metric))
+    apply_rules(session, "r002", WIDER, "weekly")
+    runs = session.log.runs()
+    baseline = runs["r001"]
+    if metric == "ic":
+        # Every stock has the same score in the market: there is no ranking to
+        # measure, and the bar is a ranking that says nothing.
+        assert baseline.metric("ic") is None and bar(baseline, "ic") == 0.0
+        assert bar(baseline, "ic", "validation") is None  # not scored there yet
+    else:
+        assert bar(baseline, metric) == baseline.metric(metric)
+    assert bar(None, metric) is None and bar(runs["r002"], metric) == runs["r002"].metric(metric)
+    ahead = [
+        r.run_id
+        for r in ranked(runs, metric)
+        if not r.baseline and r.metric(metric) > bar(baseline, metric)
+    ]
+    qualified, reason = contenders(session)
+    assert [r.run_id for r in qualified] == ahead
+    assert reason in (None, "no configuration beat the baseline on dev")
+    done = score_shortlist(session)
+    assert done["errors"] == {} and set(done["shortlist"]) <= set(ahead)
+    assert bool(done["shortlist"]) == bool(ahead)
+    build_report(session, done)  # and the report can be written
 
 
 def test_the_auditor_is_told_how_the_scores_were_traded(session, tmp_path):
@@ -597,6 +773,40 @@ def test_the_library_keeps_the_book_and_the_rules(session):
     assert "validation" not in json.dumps(entries["r004"])
 
 
+def test_the_library_tells_the_two_kinds_of_book_apart(session, tmp_path):
+    made = apply_rules(session, "r002", WIDER, "weekly").record
+    assert score_shortlist(session)["shortlist"] == [made.run_id]  # one look at validation
+    file_workspace(session.config, session)
+
+    # A long-short session on the same prices, in another workspace with the same library.
+    config = make_config(tmp_path / "ls", memory_dir=session.config.memory_dir, **LONG_SHORT)
+    other = Session.create(config)
+    assert other.data_tag() != session.data_tag()
+    memory = attach(other)
+    assert {p.run_id for p in memory.past} == {"r001", "r002", "r003", made.run_id}
+    # Tries that count, on another scale: not "the same data", and marked as the other book.
+    assert all(p.other_book and not p.same_data for p in memory.past)
+    assert len(memory.scored()) == 3
+    # A look at validation with another book is a look at the same years of the same stocks.
+    assert [(same, count) for _, same, count in memory.looks] == [(True, 1)]
+    tried = render_tried(memory)
+    assert "buy-only book" in tried and OTHER_BOOK["long_only"] in tried
+    assert OTHER_BOOK["long_short"] not in tried
+    said = digest(other)
+    assert "other data, buy-only book" in said
+    assert "3 of these runs were made with the other kind of book." in said
+    ensure_baseline(other)
+    signal(other, "m3")
+    report = build_report(other)
+    assert "1 of those validation scores were made on these same prices" in report
+
+    # Read from a buy-only session elsewhere, the same runs are its own kind of book.
+    alike = make_config(tmp_path / "lo", memory_dir=session.config.memory_dir, **SETTINGS)
+    memory = attach(Session.create(alike))
+    assert memory.past and not any(p.other_book for p in memory.past)
+    assert all(p.same_data for p in memory.past)
+
+
 # --- blends in a buy-only session -------------------------------------------------------
 
 
@@ -627,14 +837,65 @@ def test_a_blend_in_a_buy_only_session_is_chosen_on_returns_over_the_market(sess
         with pytest.raises(RequestError, match=says):
             make_blend(session, parse_recipe({"members": pool}, MAX_SMOOTH_HALFLIFE), "h")
 
-    # A blend's scores can be traded by other rules. What comes out is still a blend.
+    # A blend's scores can be traded by other rules. What comes out is still a blend,
+    # and whether it may be shortlisted is found again under its own rules.
     made = apply_rules(session, blend.run_id, {"hold": 0.3}, "a wider blend").record
-    assert made.based_on == blend.run_id and is_blend(made) and made.blend == blend.blend
-    assert confirmed(made) == confirmed(blend)
-    assert (session.config.runs_dir / made.run_id / "blend.json").is_file()
+    assert made.based_on == blend.run_id and is_blend(made)
+    info, before = made.blend, blend.blend
+    rules = made.trade_rules
+    assert info["checked_under"] == rules and info["check_problem"] is None
+    for kept in ("members", "asked_for", "plain", "fell_back", "periods", "validation_weights"):
+        assert info[kept] == before[kept]
+    last = session.dev_periods()[-1]
+
+    def under_rules(run_id):
+        result = session.backend.evaluate(
+            load_predictions(session, run_id), "dev", start=session.dev_start(), rules=rules
+        )
+        parts = result["periods"]
+        early = [part["sharpe"] for part in parts if part["start"] < last.start]
+        return sum(early) / len(early), parts[-1]["sharpe"]
+
+    members = {name: under_rules(name) for name in ("r002", "r003")}
+    best = max(members, key=lambda name: members[name][0])
+    assert info["best_member"] == best
+    assert info["best_member_early"] == pytest.approx(members[best][0], abs=1e-4)
+    assert info["best_member_last"] == pytest.approx(members[best][1])
+    assert info["blend_last"] == pytest.approx(made.metrics["periods"][-1]["sharpe"])
+    assert info["confirmed"] == (info["blend_last"] > info["best_member_last"])
+    assert confirmed(made) == info["confirmed"]
+    # Not the blend's own figures, which were found under the standard rules.
+    assert info["blend_last"] != pytest.approx(before["blend_last"])
+    on_file = json.loads(
+        (session.config.runs_dir / made.run_id / "blend.json").read_text(encoding="utf-8")
+    )
+    assert on_file["checked_under"] == rules and on_file["confirmed"] == info["confirmed"]
+    said = "\n".join(blend_module.check_lines(made))
+    assert f"This run trades the scores of the blend {blend.run_id} by other trade rules" in said
+    assert "made again with every member's scores traded by this run's rules" in said
+    assert f"{info['best_member_last']:.2f} and the blend {info['blend_last']:.2f}" in said
+    assert "other trade rules" not in "\n".join(blend_module.check_lines(blend))
     with pytest.raises(RerunError, match="is a blend of other runs"):
         read_source(session.config.workdir, made.run_id)
     assert "it trades the stored scores of" in build_case(session, made).text
+    # Every result of this buy-only session was made with a buy-only book.
+    for record in session.log.runs().values():
+        assert record.metrics["rules"]["side"] == "long_only", record.run_id
+
+
+def test_a_blend_under_other_rules_that_cannot_be_checked_is_not_confirmed(session):
+    recipe = parse_recipe({"members": ["r002", "r003"]}, MAX_SMOOTH_HALFLIFE)
+    blend = make_blend(session, recipe, "two lookbacks").record
+    (session.config.runs_dir / "r003" / DEV_PREDICTIONS).unlink()
+    made = apply_rules(session, blend.run_id, {"hold": 0.3}, "a wider blend")
+    assert made.ok and made.record.evaluated  # the try is made and counted
+    info = made.record.blend
+    assert info["confirmed"] is False and "FileNotFoundError" in info["check_problem"]
+    assert not confirmed(made.record)
+    assert "NOT CONFIRMED, the comparison could not be made" in "\n".join(
+        blend_module.check_lines(made.record)
+    )
+    assert made.record.run_id not in [r.run_id for r in pick_shortlist(session)]
 
 
 # --- commands that read a workspace -----------------------------------------------------
@@ -646,21 +907,39 @@ def test_the_book_of_a_workspace_is_read_from_its_log(session, tmp_path):
     assert recorded_book(log) == "long_only" and recorded_book(log, "r002") == "long_only"
     assert recorded_book(ResearchLog(tmp_path / "none.jsonl")) is None
 
-    old = ResearchLog(tmp_path / "old.jsonl", session="s1")
+    path = tmp_path / "old.jsonl"
+    old = ResearchLog(path, session="s1")
     add_run(old, "r001", 0.1, baseline=True)
     add_run(old, "r002", 0.4)
     assert recorded_book(old) == "long_short"  # from before there was a choice
-    old.append("session", event="start", goal="g", data={"universe": "stocks"})
-    assert recorded_book(old) == "long_short"
-    old.append("session", event="start", goal="g", data={"universe": "stocks", "book": "long_only"})
-    assert recorded_book(old) == "long_only"
+    second = ResearchLog(path, session="s2")
+    second.append("session", event="start", goal="g", data={"universe": "stocks"})
+    assert recorded_book(second) == "long_short"
+    third = ResearchLog(path, session="s3")
+    third.append(
+        "session", event="start", goal="g", data={"universe": "stocks", "book": "long_only"}
+    )
+    assert recorded_book(third) == "long_only"
     # A run is of the book of the baseline it was compared with, whatever came later.
-    assert recorded_book(old, "r002") == "long_short"
-    add_run(old, "r003", 0.1, baseline=True, data_tag="d2")
-    market = next(e for e in reversed(old.events()) if e["kind"] == "run")
-    old.append("run", **{**{k: v for k, v in market.items() if k in RUN_FIELDS}, **MARKET_RUN})
-    add_run(old, "r004", 0.4, data_tag="d2")
-    assert recorded_book(old, "r004") == "long_only" and recorded_book(old, "r002") == "long_short"
+    assert recorded_book(third, "r002") == "long_short"
+    add_run(third, "r003", 0.1, baseline=True, data_tag="d2")
+    market = next(e for e in reversed(third.events()) if e["kind"] == "run")
+    third.append("run", **{**{k: v for k, v in market.items() if k in RUN_FIELDS}, **MARKET_RUN})
+    add_run(third, "r004", 0.4, data_tag="d2")
+    assert recorded_book(third, "r004") == "long_only"
+    assert recorded_book(third, "r002") == "long_short"
+    # The session that made a run recorded its book, and that is what counts:
+    # a long-short session without a baseline, on data that has a market baseline beside it.
+    fourth = ResearchLog(path, session="s4")
+    fourth.append("session", event="start", goal="g", data={"book": "long_short"})
+    add_run(fourth, "r005", 0.3, data_tag="d2")
+    assert recorded_book(fourth, "r005") == "long_short"
+    # And one from before sessions recorded a book, likewise.
+    fifth = ResearchLog(path, session="s5")
+    fifth.append("session", event="start", goal="g", data={"universe": "stocks"})
+    add_run(fifth, "r006", 0.3, data_tag="d2")
+    assert recorded_book(fifth, "r006") == "long_short"
+    assert recorded_book(fifth, "r004") == "long_only"
 
 
 def test_a_report_command_uses_the_book_the_workspace_was_made_with(

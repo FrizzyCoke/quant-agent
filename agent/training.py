@@ -24,8 +24,8 @@ from .book import (
     MARKET_PARAMS,
     MARKET_RULES,
     MARKET_SOURCE,
-    fingerprint_with_rules,
     is_long_only,
+    run_fingerprint,
 )
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
@@ -359,8 +359,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         smooth,
         data_tag,
     )
-    if request.trade_rules is not None:
-        mark = fingerprint_with_rules(mark, request.trade_rules)
+    scores_mark = mark
+    mark = run_fingerprint(cfg.book, scores_mark, request.trade_rules)
     previous = session.log.find_fingerprint(mark)
     if previous is not None:
         same_labels = (previous.target, previous.horizon) == (request.target, request.horizon)
@@ -463,6 +463,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         error=error,
         train=train_info,
         trade_rules=request.trade_rules,
+        scores_fingerprint=scores_mark if request.trade_rules is not None else None,
     )
     record = session.log.runs()[run_id]
     if ok:
@@ -514,7 +515,7 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         "dev",
         returns_path=fresh_returns_path(session.config, run_id, "dev"),
         start=session.dev_start(),
-        rules=record.trade_rules,
+        rules=session.rules_for(record.trade_rules),
     )
     session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -537,7 +538,7 @@ def _restore_dev_returns(session: Session, record: RunRecord) -> None:
             "dev",
             returns_path=fresh_returns_path(session.config, record.run_id, "dev"),
             start=session.dev_start(),
-            rules=record.trade_rules,
+            rules=session.rules_for(record.trade_rules),
         )
     except (BackendError, ValueError, KeyError, OSError, RuntimeError):
         pass  # the result on record stands; only the paired test goes without
@@ -558,7 +559,7 @@ def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         predictions,
         "validation",
         returns_path=fresh_returns_path(session.config, run_id, "validation"),
-        rules=record.trade_rules,
+        rules=session.rules_for(record.trade_rules),
     )
     session.log.append("eval", run_id=run_id, split="validation", metrics=metrics)
     return session.log.runs()[run_id], False

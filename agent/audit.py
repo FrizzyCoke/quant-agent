@@ -33,10 +33,10 @@ from typing import Any
 
 from . import periods
 from .blend import asked_for_text, check_lines, composition_lines
-from .book import baseline_label, is_long_only, rules_text
+from .book import baseline_label, rules_text
 from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
-from .paired import best_of, lead_needed, lead_test, tries_tested
+from .paired import best_of, lead_needed, lead_test, tries_tested, typical_lead_error
 from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
 from .traderules import book_lines, variants
@@ -400,9 +400,7 @@ def search_record(session: Session, record: RunRecord) -> SearchRecord:
         found.dev_best = best_of(session, tries, baseline, "dev")
     # Buy-only books all move with the market: the error of a lead over it is
     # the paired test's, far below that of a Sharpe ratio on its own.
-    lead_error = (
-        found.dev_test["se"] if found.dev_test is not None and is_long_only(cfg.book) else None
-    )
+    lead_error = typical_lead_error(session, tries, baseline)
     found.dev_allowance = luck_allowance(len(tries), int(record.metric("n_days") or 0), lead_error)
     own_code = _code_id(session, record.run_id)
     for other in runs.values():

@@ -33,13 +33,13 @@ from .blendmath import (
     WEIGHT_CHOICES,
     parse_recipe,
 )
-from .book import baseline_label, is_long_only, rules_text
+from .book import baseline_label, rules_text
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .library import earlier_search
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
-from .paired import lead_test
+from .paired import lead_test, typical_lead_error
 from .periods import summary_lines
 from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
 from .runner import UNIVERSE_COLUMN, hide_tickers
@@ -612,12 +612,18 @@ class ResearchTools:
         search = earlier_search(session, metrics.get("n_days"))
         before = search.earlier if search is not None and search.shown else 0
         # Buy-only books all move with the market, so their leads over it are
-        # measured far more sharply than a Sharpe ratio on its own.
-        lead_error = test["se"] if test is not None and is_long_only(session.config.book) else None
+        # measured far more sharply than a Sharpe ratio on its own. One figure
+        # for the search, the same in the auditor's brief and the report.
+        lead_error = typical_lead_error(session, order, baseline)
         allowance = luck_allowance(len(order) + before, metrics.get("n_days"), lead_error)
+        over = (
+            "over the market"
+            if lead_error is not None
+            else "over the baseline or over your other runs"
+        )
         luck = (
             f" With this many tries on this much data, a Sharpe lead of about {allowance:.2f} "
-            "over the baseline or over your other runs is what luck alone produces."
+            f"{over} is what luck alone produces."
             if allowance
             else ""
         )

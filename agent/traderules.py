@@ -29,6 +29,7 @@ against the market, for the researcher (dev only) and for the human's report.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import shutil
 from typing import Any
@@ -47,13 +48,14 @@ from referee.portfolio import (
     describe_rules,
 )
 
+from .blend import BLEND_FILE, check_under_rules, is_blend
 from .book import (
-    MARKET_FILE,
     baseline_label,
-    fingerprint_with_rules,
     is_long_only,
+    is_market,
     rules_of,
     rules_text,
+    run_fingerprint,
     starting_rules,
 )
 from .paired import stored_returns
@@ -99,7 +101,11 @@ def schema(book: str) -> dict[str, Any]:
                 "exclusiveMinimum": 0,
                 "maximum": most,
                 "description": text("keep")
-                + " Left out, it is the standard or hold, whichever is larger.",
+                + (
+                    " Left out, it is the standard or hold, whichever is larger."
+                    if standard["keep"] > standard["hold"]
+                    else " Left out, it is the same as hold: no buffer."
+                ),
             },
             "weighting": {
                 "type": "string",
@@ -152,11 +158,15 @@ def rules_asked_for(book: str, args: dict[str, Any]) -> dict[str, Any]:
             "name at least one setting to change: " + ", ".join(SETTINGS) + ". Settings you "
             "leave out keep their standard value."
         )
+    buffered = rules["keep"] > rules["hold"]  # the standard book keeps names past its edge
     rules.update(given)
     if "keep" not in given:
-        # The standard buffer, unless more than that is held in the first place.
+        # The standard buffer, unless more than that is held in the first
+        # place. A standard book without a buffer gets none from a change of
+        # hold either: keep follows hold.
         try:
-            rules["keep"] = max(float(rules["keep"]), float(rules["hold"]))
+            hold = float(rules["hold"])
+            rules["keep"] = max(float(rules["keep"]), hold) if buffered else hold
         except (TypeError, ValueError):
             pass  # hold is not a number; check_rules says so below
     try:
@@ -198,7 +208,7 @@ def apply_rules(
             f"{run_id} was made on other data than this session's, so its scores cannot be "
             "traded here. Train it again first."
         )
-    if parent.strategy_file == MARKET_FILE:
+    if is_market(parent):
         raise RequestError(
             f"{run_id} is the market baseline: every stock has the same score there, so there "
             "is no ranking to trade by other rules. Use a run you trained."
@@ -212,10 +222,15 @@ def apply_rules(
             f"these are {standard} {owner.run_id} is already scored with "
             f"({describe_rules(rules)}). Change at least one setting."
         )
-    # The scores are the owner's. Only a run without rules of its own has a
-    # fingerprint that stands for its scores alone.
-    scores_mark = owner.fingerprint if owner.trade_rules is None else f"of:{owner.fingerprint}"
-    mark = fingerprint_with_rules(scores_mark, rules)
+    # The scores are the owner's. A run without rules of its own has a
+    # fingerprint that stands for its scores alone; one with rules (a rerun of
+    # a run that had some) recorded the fingerprint of its scores beside it.
+    scores_mark = (
+        owner.fingerprint
+        if owner.trade_rules is None
+        else owner.scores_fingerprint or f"of:{owner.fingerprint}"
+    )
+    mark = run_fingerprint(book, scores_mark, rules)
     previous = session.log.find_fingerprint(mark)
     if previous is not None:
         if not previous.evaluated:
@@ -250,6 +265,20 @@ def apply_rules(
         # here, and the run cannot be shortlisted, like the run it comes from.
         if path.is_file() and not path.is_symlink():
             shutil.copyfile(path, out_dir / name)
+    # What the harness recorded when the scores were made still describes them.
+    train = copy.deepcopy(owner.train)
+    if is_blend(owner):
+        # All but one thing: a blend may take a place on the shortlist when it
+        # was ahead of its best member on the last dev period. That was found
+        # with both traded by the standard rules, and is found again here
+        # with both traded by the new ones.
+        train["blend"] = check_under_rules(session, owner, rules)
+        try:
+            (out_dir / BLEND_FILE).write_text(
+                json.dumps(train["blend"], indent=2, default=str), encoding="utf-8"
+            )
+        except OSError:
+            pass  # the log has it; the file is a copy for the human
     session.log.append(
         "run",
         run_id=new_id,
@@ -265,10 +294,10 @@ def apply_rules(
         hypothesis=hypothesis[:1000],
         baseline=False,
         error=None,
-        # What the harness recorded when the scores were made still describes them.
-        train=copy.deepcopy(owner.train),
+        train=train,
         trade_rules=rules,
         based_on=owner.run_id,
+        scores_fingerprint=scores_mark,
     )
     record, _ = evaluate_run(session, new_id)
     return TrainOutcome(
@@ -320,7 +349,7 @@ def against_market(
     difference between the two. None when the baseline is not the market, or
     when the daily returns of either are not stored.
     """
-    if baseline is None or record.baseline or baseline.strategy_file != MARKET_FILE:
+    if baseline is None or record.baseline or not is_market(baseline):
         return None
     ours = stored_returns(session, record, split)
     market = stored_returns(session, baseline, split)
@@ -361,18 +390,27 @@ def book_lines(
     book = session.config.book
     summary = book_summary(record, split)
     if summary is not None:
-        held = f"{summary['long_names']:.0f} names held on an average day"
+        held = f"{_names(summary['long_names'])} held on an average day"
         if summary.get("short_names"):
             held = (
-                f"{summary['long_names']:.0f} names long and {summary['short_names']:.0f} short "
+                f"{_names(summary['long_names'])} long and {summary['short_names']:.0f} short "
                 "on an average day"
             )
         cost = cost_per_year(record, split)
         costs = "" if cost is None else f"; trading cost about {_pct(cost)} a year"
+        invested = f"{_pct(summary.get('gross'))} of the capital invested on average"
+        lowest = summary.get("lowest_gross")
+        if lowest is not None and lowest < 0.95 * (summary.get("gross") or 0):
+            invested += f" ({_pct(lowest)} on the day with the least)"
+        tilt = summary.get("largest_tilt")
+        if summary.get("short_names") and tilt is not None and tilt > 0.02:
+            invested += (
+                f", at the most {_pct(tilt)} more on one side than on the other (a bet on the "
+                "market's direction, from prices drifting between two looks at the ranking)"
+            )
         lines.append(
-            f"Trade rules: {rules_text(book, record.trade_rules)}. {held}, "
-            f"{_pct(summary.get('gross'))} of the capital invested, largest single position "
-            f"{_pct(summary.get('largest_position'))}{costs}."
+            f"Trade rules: {rules_text(book, record.trade_rules)}. {held}, {invested}, largest "
+            f"single position {_pct(summary.get('largest_position'))}{costs}."
         )
     relation = against_market(session, record, baseline, split)
     if relation is not None and baseline is not None:
@@ -417,6 +455,12 @@ def same_scores_lines(session: Session, record: RunRecord) -> list[str]:
     return lines
 
 
+def _names(count: float | None) -> str:
+    """ "1 name", "23 names": an average number of names, rounded."""
+    whole = round(count or 0)
+    return f"{whole} name{'' if whole == 1 else 's'}"
+
+
 def _fmt(value: float | None, digits: int = 2) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
@@ -457,7 +501,7 @@ def report_section(
     ][:3]
     with_summary = [r for r in shown if book_summary(r, "dev") is not None]
     if with_summary:
-        market = baseline is not None and baseline.strategy_file == MARKET_FILE
+        market = is_market(baseline)
         head = "| Run | Window | Names held | Invested | Turnover a year | Trading cost a year |"
         rule = "|---|---|---|---|---|---|"
         if market:
