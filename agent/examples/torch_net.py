@@ -13,9 +13,9 @@ What to keep when you write your own:
 - gap_days rows of days are left out between the days trained on and the days
   held out, so that no training label reaches into the held-out days. Keep it at
   least as long as the label horizon.
-- predict(X) must score every row from that row alone (or, if it takes days,
-  from the rows of the same day). A statistic over the whole block would use
-  later days and is rejected as look-ahead.
+- predict(X) is called once for each day, with the rows of that day only, so
+  nothing in it can reach a later day. Anything the scores should be scaled by
+  has to be measured in fit and stored.
 - The harness seeds torch before each fit, and fits the model again before
   every period, so keep it small enough to train several times.
 """

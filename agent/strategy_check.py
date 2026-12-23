@@ -92,7 +92,16 @@ BANNED_MODULE_PARTS = frozenset(
         "ops",
         "fx",
         "profiler",
-        "_C",
+        "overrides",
+        "storage",
+        # Modules that the allowed standard modules import and so expose as an
+        # attribute (typing.operator, dataclasses.inspect): each is a way to
+        # fetch an attribute by its name as text, or to build code.
+        "operator",
+        "inspect",
+        "types",
+        "copyreg",
+        "weakref",
     }
 )
 
@@ -159,6 +168,11 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
         "from_file",
         "load_library",
         "compile",
+        "attrgetter",
+        "methodcaller",
+        "untyped_storage",
+        "get_context",
+        "set_start_method",
         "HDFStore",
         "ExcelWriter",
         "ExcelFile",
@@ -167,6 +181,14 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
 
 # The only dunder attribute strategy code needs (for ``super().__init__()``).
 ALLOWED_DUNDER_ATTRIBUTES = frozenset({"__init__"})
+# Keyword arguments that start a process the sandbox does not hold: a PyTorch
+# data loader told to spawn its workers instead of forking them.
+BANNED_KEYWORDS = frozenset({"multiprocessing_context"})
+# Whose private attributes (``self._net``) strategy code may use: its own
+# objects'. On anything else a leading underscore is the inside of a library,
+# and that is where the modules a library imported for itself are kept
+# (``collections._sys``, ``random._os``, ``torch._C``).
+OWN_OBJECTS = frozenset({"self", "cls"})
 
 # --- fixed calendar dates ------------------------------------------------------
 # Text that names a point in history: a year standing on its own ("2020",
@@ -229,6 +251,15 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
+def _is_private(name: str) -> bool:
+    return name.startswith("_") and not _is_dunder(name)
+
+
+def _refused_name(name: str) -> bool:
+    """A name that may not be taken from a library, as an attribute or in a from-import."""
+    return name in BANNED_ATTRIBUTES or name.startswith("read_")
+
+
 def _check_module_path(dotted: str, lineno: int, problems: list[str]) -> None:
     parts = dotted.split(".")
     if parts[0] not in ALLOWED_IMPORTS:
@@ -237,7 +268,7 @@ def _check_module_path(dotted: str, lineno: int, problems: list[str]) -> None:
             f"(allowed: {', '.join(sorted(ALLOWED_IMPORTS - {'__future__'}))})"
         )
         return
-    banned = [part for part in parts[1:] if part in BANNED_MODULE_PARTS]
+    banned = [part for part in parts[1:] if part in BANNED_MODULE_PARTS or _is_private(part)]
     if banned:
         problems.append(f"line {lineno}: import of '{dotted}' is not allowed ('{banned[0]}')")
 
@@ -383,7 +414,7 @@ def find_problems(source: str) -> list[str]:
             for alias in node.names:
                 if alias.name == "*":
                     problems.append(f"line {lineno}: 'from {module} import *' is not allowed")
-                elif alias.name in BANNED_ATTRIBUTES or _is_dunder(alias.name):
+                elif _refused_name(alias.name) or _is_dunder(alias.name) or _is_private(alias.name):
                     problems.append(
                         f"line {lineno}: importing '{alias.name}' from '{module}' is not allowed"
                     )
@@ -394,12 +425,25 @@ def find_problems(source: str) -> list[str]:
             attr = node.attr
             if id(node) in bare_eval:
                 continue
-            if attr in BANNED_ATTRIBUTES or attr.startswith("read_"):
+            if _refused_name(attr):
                 problems.append(
                     f"line {lineno}: use of '.{attr}' is not allowed (file or system access)"
                 )
             elif _is_dunder(attr) and attr not in ALLOWED_DUNDER_ATTRIBUTES:
                 problems.append(f"line {lineno}: use of '.{attr}' is not allowed")
+            elif _is_private(attr) and not (
+                isinstance(node.value, ast.Name) and node.value.id in OWN_OBJECTS
+            ):
+                problems.append(
+                    f"line {lineno}: use of '.{attr}' is not allowed (a name that begins with "
+                    "an underscore may only be used on self)"
+                )
+        elif isinstance(node, ast.keyword):
+            if node.arg in BANNED_KEYWORDS:
+                problems.append(
+                    f"line {getattr(node.value, 'lineno', 0)}: the argument '{node.arg}' is "
+                    "not allowed (worker processes cannot be started from strategy code)"
+                )
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             problems.append(f"line {lineno}: global and nonlocal statements are not allowed")
 

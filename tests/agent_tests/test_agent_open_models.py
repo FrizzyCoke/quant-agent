@@ -66,13 +66,9 @@ class Model:
         return self
 
     def predict(self, X, days):
-        assert len(days) == len(X) and days.min() == 0 and np.all(np.diff(days) >= 0)
-        # Centred within the day: allowed, since it uses the rows of that day only.
-        score = X[:, 0].copy()
-        for day in np.unique(days):
-            rows = days == day
-            score[rows] -= score[rows].mean()
-        return score
+        # Called once per day: every row it is handed belongs to one day, numbered 0.
+        assert len(days) == len(X) and not days.any() and len(X) <= 12
+        return X[:, 0] - X[:, 0].mean()
 
 def build_model(params):
     return Model()
@@ -162,6 +158,27 @@ BODY = "def build_features(prices):\n    return prices\n"
         "from torch import _C",
         "import torch\nnet = torch.hub.load('someone/models', 'net')",
         "from torch.autograd import profiler",
+        # Ways to the same routines that do not name them (found in review).
+        "import torch.overrides",
+        "import torch\nfound = torch.overrides.get_ignored_functions()",
+        "import torch\ntorch.storage._load_from_bytes(b'')",
+        "import torch\nx = torch.zeros(2).untyped_storage()",
+        "import typing, torch\nreader = typing.operator.attrgetter('from_file')(torch)",
+        "import dataclasses\nsource = dataclasses.inspect.getsource",
+        "import dataclasses\nmake = dataclasses.types.FunctionType",
+        "import collections\nmodules = collections._sys.modules",
+        "import random\nnames = random._os.listdir('.')",
+        "from collections import _sys",
+        "import torch._dynamo",
+        "import torch\nprivate = torch._C",
+        "from pandas import read_parquet",
+        "from pandas import read_csv as harmless",
+        (
+            "import torch.utils.data\n"
+            "loader = torch.utils.data.DataLoader([1], num_workers=1, "
+            "multiprocessing_context='spawn')"
+        ),
+        "import torch\nctx = torch.multiprocessing.get_context('spawn')",
         "import torch\nnet = torch.nn.Linear(2, 1)\nnet.eval('1')",
         "import pandas as pd\ndef f(df):\n    return df.eval('a + b')",
     ],
@@ -177,10 +194,33 @@ def test_ways_from_pytorch_to_files_and_compilers_are_refused(snippet):
         "import torch\nnet = torch.nn.Linear(2, 1)\nnet.load_state_dict(net.state_dict())",
         "import torch\nimport torch.nn.functional as F\nfrom torch.utils.data import DataLoader",
         "import copy\nimport random\nstate = copy.deepcopy({'a': random.random()})",
+        # A model's own private attributes, and the modules of a net.
+        (
+            "import torch\n"
+            "class Net(torch.nn.Module):\n"
+            "    def __init__(self):\n"
+            "        super().__init__()\n"
+            "        self._layer = torch.nn.Linear(2, 1)\n"
+            "    def forward(self, x):\n"
+            "        for module in self.modules():\n"
+            "            pass\n"
+            "        return self._layer(x)\n"
+            "    @classmethod\n"
+            "    def make(cls):\n"
+            "        return cls._default()\n"
+        ),
     ],
 )
 def test_ordinary_pytorch_code_passes(snippet):
     assert find_problems(snippet + "\n" + BODY) == [], snippet
+
+
+def test_a_private_name_is_allowed_on_self_only():
+    ok = "class M:\n    def fit(self, X, y):\n        self._w = X.mean()\n        return self\n"
+    assert find_problems(ok + BODY) == []
+    other = "class M:\n    def fit(self, other):\n        return other._w\n"
+    problems = find_problems(other + BODY)
+    assert problems and "may only be used on self" in problems[0]
 
 
 def test_the_packages_a_strategy_imports_are_found():

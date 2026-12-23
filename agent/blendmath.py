@@ -51,6 +51,12 @@ ZSCORE_CLIP = 4.0
 FIT_SHRINK = 0.5
 # Fewer days than this with a return for every kept member: no fit, equal weights.
 MIN_FIT_DAYS = 60
+# Weights are told apart to this many decimals as shares of the total, when
+# the researcher states them and when the harness compares what it chose
+# with the plain mean. A member's stated share may not be below this part of
+# an equal one.
+WEIGHT_DECIMALS = 4
+MIN_SHARE_OF_EQUAL = 0.5
 # A row of the referee's daily returns is dated by its prediction and earned
 # two trading days later. The last rows before a period are therefore not
 # known yet when the period's first scores are made, and are left out.
@@ -113,7 +119,12 @@ class Recipe:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:  # a whole number too large for a float
+        return False
 
 
 def parse_recipe(args: dict[str, Any], max_smooth_halflife: float) -> Recipe:
@@ -152,17 +163,32 @@ def parse_recipe(args: dict[str, Any], max_smooth_halflife: float) -> Recipe:
             )
         if set(weights) != set(members):
             raise RecipeError("weights must give one number for each member, and for no other run")
-        if not all(_is_number(value) and value >= 0 for value in weights.values()):
-            raise RecipeError("every weight must be a number that is not negative")
-        if sum(1 for value in weights.values() if value > 0) < MIN_MEMBERS:
-            raise RecipeError(f"at least {MIN_MEMBERS} members need a weight above zero")
-        total = float(sum(weights.values()))
-        shares = {member: float(weights[member]) / total for member in members}
-        if len({round(share, 9) for share in shares.values()}) == 1:
+        if not all(_is_number(value) and value > 0 for value in weights.values()):
+            raise RecipeError(
+                "every weight must be a number above zero. A run you do not want in the "
+                "blend is left out of members"
+            )
+        total = float(sum(float(value) for value in weights.values()))
+        if not math.isfinite(total):
+            raise RecipeError("the weights are too large to add up")
+        # Stored as shares that sum to one, so 1:3 and 2:6 are one recipe.
+        shares = {
+            member: round(float(weights[member]) / total, WEIGHT_DECIMALS) for member in members
+        }
+        floor = MIN_SHARE_OF_EQUAL / len(members)
+        if min(shares.values()) < floor:
+            # A member with next to no weight would still stand in the pool
+            # that the blend is measured against (the plain mean, the best
+            # member) without being in the blend.
+            raise RecipeError(
+                f"every member needs at least half of an equal share, here {floor:.1%} of the "
+                "total. A run with less than that is not part of the blend: leave it out of "
+                "members"
+            )
+        if len(set(shares.values())) == 1:
             weights = "equal"
         else:
-            # Stored as shares that sum to one, so 1:3 and 2:6 are one recipe.
-            weights = tuple((member, round(shares[member], 6)) for member in members)
+            weights = tuple((member, shares[member]) for member in members)
     elif weights not in WEIGHT_CHOICES:
         raise RecipeError(
             f"weights must be one of {', '.join(WEIGHT_CHOICES)}, or an object giving a number "
@@ -207,19 +233,23 @@ def normalise_scores(scores: pd.Series, how: str) -> pd.Series:
 
 
 def combine(members: dict[str, pd.Series], weights: dict[str, float]) -> pd.Series:
-    """Weighted average of normalised scores, over the members that have one.
+    """Weighted average of normalised scores.
 
-    A ticker that one member has no score for on a day is averaged over the
-    others; with none at all it gets no score.
+    A member that has no score for a ticker on a day has no view on it, and
+    counts as the middle of that day's scale (0 for ranks and for z-scores).
+    Averaging over only the members that do have a score would leave such a
+    ticker with one member's view at full strength while every other ticker's
+    is averaged down, and push it to the ends of the ranking. A ticker that no
+    member scores gets no score.
     """
     used = [name for name, weight in weights.items() if weight > 0 and name in members]
     if not used:
         raise ValueError("no member with a weight above zero")
     table = pd.concat({name: members[name] for name in used}, axis=1)
     share = pd.Series({name: float(weights[name]) for name in used})
-    total = (table * share).sum(axis=1, min_count=1)
-    present = (table.notna() * share).sum(axis=1)
-    return (total / present.where(present > 0)).rename("score").sort_index()
+    share = share / share.sum()
+    total = (table.fillna(0.0) * share).sum(axis=1)
+    return total.where(table.notna().any(axis=1)).rename("score").sort_index()
 
 
 # --- choosing from the past -------------------------------------------------------

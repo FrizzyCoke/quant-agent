@@ -9,10 +9,10 @@ It shows the two things a custom model has to get right here:
   gap_days left out in between, and never on random rows: neighbouring rows
   share days and overlapping labels, so a random holdout tells the model its
   own answers.
-- Putting two models on one scale without looking ahead. Each model's
-  predictions are divided by a spread measured in fit and stored. Dividing by
-  the spread of the rows handed to predict would use later days, and the run
-  would be rejected as look-ahead.
+- Putting two models on one scale. Each model's predictions are divided by a
+  spread measured in fit and stored. predict is called once for each day, with
+  the rows of that day only, so a spread measured there would be that one
+  day's, a different scale every day.
 """
 
 import lightgbm

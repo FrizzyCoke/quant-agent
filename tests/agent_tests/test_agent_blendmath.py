@@ -82,9 +82,16 @@ def test_defaults_are_the_plain_mean():
         ({"weights": "learned"}, "weights must be one of"),
         ({"weights": {"a": 1, "b": 1}}, "one number for each member"),
         ({"weights": {"a": 1, "b": 1, "c": 1, "d": 1}}, "one number for each member"),
-        ({"weights": {"a": 1, "b": -1, "c": 1}}, "not negative"),
+        ({"weights": {"a": 1, "b": -1, "c": 1}}, "above zero"),
         ({"weights": {"a": 1, "b": 0, "c": 0}}, "above zero"),
-        ({"weights": {"a": 1, "b": float("nan"), "c": 1}}, "not negative"),
+        ({"weights": {"a": 1, "b": 1, "c": 0}}, "above zero"),
+        ({"weights": {"a": 1, "b": float("nan"), "c": 1}}, "above zero"),
+        ({"weights": {"a": 1, "b": float("inf"), "c": 1}}, "above zero"),
+        ({"weights": {"a": 10**400, "b": 1, "c": 1}}, "above zero"),
+        ({"weights": {"a": 1, "b": 1, "c": True}}, "above zero"),
+        ({"weights": {"a": 1e308, "b": 1e308, "c": 1e308}}, "too large"),
+        ({"weights": {"a": 10, "b": 10, "c": 1}}, "at least half of an equal share"),
+        ({"weights": {"a": 1e9, "b": 1, "c": 1}}, "at least half of an equal share"),
         ({"weights": {"a": 2, "b": 1, "c": 1}, "top_k": 2}, "do not go together"),
         ({"normalise": "minmax"}, "normalise"),
         ({"smooth_halflife": -1}, "smooth_halflife"),
@@ -97,16 +104,32 @@ def test_a_malformed_recipe_is_refused_with_a_reason(args, message):
 
 
 def test_weights_are_kept_as_shares_so_the_same_mix_is_one_recipe():
-    assert recipe(weights={"a": 1, "b": 3, "c": 0}) == recipe(weights={"a": 2, "b": 6, "c": 0})
-    assert recipe(weights={"a": 1, "b": 3, "c": 0}).explicit_weights == {
+    assert recipe(weights={"a": 1, "b": 2, "c": 1}) == recipe(weights={"a": 3, "b": 6, "c": 3})
+    assert recipe(weights={"a": 1, "b": 2, "c": 1}).explicit_weights == {
         "a": 0.25,
-        "b": 0.75,
-        "c": 0.0,
+        "b": 0.5,
+        "c": 0.25,
     }
 
 
 def test_the_same_weight_for_everyone_is_the_plain_mean():
     assert recipe(weights={"a": 2, "b": 2, "c": 2}) == recipe()
+    # A tilt too small to be told apart from equal is equal, and is scored as equal.
+    assert recipe(weights={"a": 1, "b": 1.00001, "c": 1}) == recipe()
+
+
+def test_a_stated_weight_cannot_be_a_token_one():
+    """A member with next to no weight would stand in the pool without being in the blend.
+
+    The pool is what a blend is measured against (its plain mean, its best
+    member), so a run that is only there to lower those bars has to be kept out.
+    """
+    two = ["a", "b"]
+    assert recipe(members=two, weights={"a": 3, "b": 1}).explicit_weights == {"a": 0.75, "b": 0.25}
+    with pytest.raises(RecipeError, match=r"here 25\.0% of the total"):
+        recipe(members=two, weights={"a": 4, "b": 1})
+    with pytest.raises(RecipeError, match=r"here 16\.7% of the total"):
+        recipe(weights={"a": 1, "b": 1, "c": 0.3})
 
 
 def test_keeping_every_member_is_not_a_selection():
@@ -165,13 +188,32 @@ def test_combine_is_the_weighted_average():
     assert mixed.xs("B", level="ticker").iloc[0] == pytest.approx(-0.25)
 
 
-def test_combine_averages_over_the_members_that_have_a_score():
+def test_a_member_without_a_score_for_a_ticker_has_no_view_on_it():
     a = scores({"A": [0.4], "B": [np.nan], "C": [np.nan]})
     b = scores({"A": [0.0], "B": [0.2], "C": [np.nan]})
     mixed = combine({"a": a, "b": b}, {"a": 0.5, "b": 0.5})
     assert mixed.xs("A", level="ticker").iloc[0] == pytest.approx(0.2)
-    assert mixed.xs("B", level="ticker").iloc[0] == pytest.approx(0.2)  # only b has one
+    # Only b scores B. a counts as the middle of the scale, so B is not left
+    # with b's view at full strength next to tickers whose views were averaged.
+    assert mixed.xs("B", level="ticker").iloc[0] == pytest.approx(0.1)
     assert np.isnan(mixed.xs("C", level="ticker").iloc[0])  # nobody has one
+
+
+def test_tickers_that_few_members_score_are_not_pushed_to_the_ends():
+    rng = np.random.default_rng(3)
+    names = [f"T{i:03d}" for i in range(200)]
+    day = pd.Timestamp("2015-01-05")
+    index = pd.MultiIndex.from_product([[day], names], names=["date", "ticker"])
+    members = {}
+    for m in range(4):
+        values = pd.Series(rng.normal(size=len(names)), index=index)
+        if m > 0:
+            values.iloc[:20] = np.nan  # the first twenty tickers: only member 0 scores them
+        members[f"m{m}"] = normalise_scores(values, "rank")
+    mixed = combine(members, dict.fromkeys(members, 0.25))
+    order = mixed.abs().sort_values(ascending=False)
+    extreme = [ticker for _, ticker in order.index[:20]]
+    assert not set(extreme) & set(names[:20])
 
 
 def test_a_member_with_no_weight_is_left_out_of_the_average():
