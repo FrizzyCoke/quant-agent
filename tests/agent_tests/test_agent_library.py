@@ -402,7 +402,7 @@ def test_validation_looks_from_before_the_periods_still_count_on_the_same_prices
     assert train_one(session, {"m9": 1.0}, "nine months").ok
     report = build_report(session)
     assert "real1: 3 on this data" in report
-    assert "2 of those validation scores were made on this same data" in report
+    assert "2 of those validation scores were made on these same prices" in report
 
     # Other prices (more tickers, another start) are other data, as before.
     other = elsewhere(tmp_path, earlier, name="new2")

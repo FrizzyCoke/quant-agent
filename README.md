@@ -155,7 +155,8 @@ What the agent can and cannot do:
   read and write the research log) and file tools limited to its sandbox folder. No shell, no
   web, no sub-agents.
 - It never sells short unless the session is started with `--book long_short`, and it is always
-  fully invested: there is no rule that moves money to cash when the market looks bad.
+  fully invested: there is no rule that moves money to cash when the market looks bad. (The one
+  thing that leaves cash is a cap on single positions too tight for the number of names held.)
 - It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
   or gold fund ranked among stocks turns the book into a bet between asset classes.
   `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.
@@ -226,7 +227,7 @@ are always scored whole.
 | `sharpe_gross`, `cagr_gross` | Before costs. |
 | `coverage` | Share of trading days in the window that had predictions. |
 | `split`, `mode`, `start`, `end`, `n_days` | What was scored. |
-| `rules`, `book` | Only with `rules=...` (see [Trade rules](#trade-rules)): the rules in full, and what the book looked like: `long_names` and `short_names` (names held on an average day), `gross` (share of the capital invested), `net` (long less short) and `largest_position` (the largest single weight on any day). |
+| `rules`, `book` | Only with `rules=...` (see [Trade rules](#trade-rules)): the rules in full, and what the book looked like: `long_names` and `short_names` (names held on an average day), `gross` (share of the capital invested on average), `lowest_gross` (on the day with the least), `net` (long less short), `largest_tilt` (long-short only: the largest gap between the two sides) and `largest_position` (the largest single weight on any day). |
 | `periods` | The same backtest period by period (see [Splits](#splits-and-the-purge-gap)): a list of dicts with `start`, `end`, `n_days`, `sharpe`, `sharpe_gross`, `ic`, `cagr`, `max_drawdown`, `turnover`. One entry for a split that has no periods. |
 
 Metrics that cannot be computed are NaN (for example the IC of a one-ticker strategy).
@@ -388,23 +389,35 @@ result["book"]  # {'long_names': 100.0, 'short_names': 0.0, 'gross': 1.0, 'net':
 | Rule | Values | What it decides |
 | --- | --- | --- |
 | `side` | `long_only`, `long_short` | Buy only, with all of the capital. Or half of the capital bought and half sold short. |
-| `hold` | share of the ranking, up to 1 (0.5 per side when long-short) | Which stocks: the top `hold` of the day's ranking is bought (and the bottom `hold` sold short). `0.2` of 500 stocks is 100 names. |
+| `hold` | share of the ranking, up to 1 (0.5 per side when long-short) | Which stocks: the top `hold` of the day's ranking is bought (and the bottom `hold` sold short). `0.2` of 500 stocks is 100 names. The number of names is `hold` times the stocks scored that day, to the nearer whole number and never less than one. Stocks with exactly the same score are held together, so a score with few distinct values holds more names than that. |
 | `keep` | share, at least `hold` | A stock that is already held stays until it has left the top `keep`. With `hold=0.2, keep=0.4` a stock is bought in the top fifth and sold only when it has fallen out of the top two fifths, so a stock that slips a few places is not sold and bought back a week later. |
-| `weighting` | `equal`, `rank`, `score` | How much in each: the same amount, more in the higher ranked, or more where the score stands out further (z-scores within the held names, cut off at 3). |
+| `weighting` | `equal`, `rank`, `score` | How much in each: the same amount, more in the higher ranked, or more where the score stands out further. `rank` and `score` weigh a name by how far it stands above the edge of `keep`: by its place in the ranking, or by its score (a score counts up to three standard deviations from the day's mean, so one wild value cannot take the whole book). |
 | `risk` | `none`, `inverse_vol` | `inverse_vol` gives calmer stocks more: the weight is divided by the stock's volatility over the last 63 days, held between half and twice the typical one. |
-| `max_weight` | share of the capital, or none | The most one name may take. What is cut off is spread over the others. |
-| `rebalance_every` | 1 to 63 trading days | How often the ranking is looked at. In between nothing is traded and the positions drift with prices. |
-| `band` | 0 to 2, in average positions | When a change is worth its cost: a position is left alone while it is within `band` average positions of its target. `0.5` with 100 names (1% each) leaves a holding alone until it is half a percent of the capital away from where it should be. A new name is always bought and a name that leaves is always sold. |
+| `max_weight` | share of the capital, or none | The most one name may take when the book is traded. What is cut off is spread over the others; if every name is at the cap, the rest stays in cash. Between two looks at the ranking a position that rises can stand above the cap until the next look. |
+| `rebalance_every` | 1 to 63 trading days | How often the ranking is looked at. In between nothing is bought and the positions drift with prices. Two things are still done on the days between: a stock that loses its score (it left the stock list) is sold, with the money waiting in cash until the next look, and a book that has come to nothing is built again at once. |
+| `band` | 0 to 1, in average positions | When a change is worth its cost: a position is left alone while it is within `band` average positions of its target. `0.5` with 100 names (1% each) leaves a holding alone until it is half a percent of the capital away from where it should be. A new name is always bought, a name that leaves is always sold, and a position above `max_weight` is always cut. The names that are traded take up what the others leave, so the book stays invested: at most about one `band` of an average position sits in cash. |
 
 A rule left out takes the plainest value (long-short, half the ranking on each side, `keep`
 equal to `hold`, rank weights, a trade every day, no band), and with all of them left out the
-book is exactly the one `mode="long_short"` builds.
+book is the one `mode="long_short"` builds, scores that tie included (a test compares the two
+on scores with two, three and ten distinct values).
+
+`result["book"]` says what the book looked like: `long_names` and `short_names` (names held on
+an average day), `gross` (the share of the capital invested on average) and `lowest_gross` (on
+the day with the least), `net` (long less short), `largest_tilt` (the furthest a long-short
+book stood from having as much short as long) and `largest_position`.
 
 What the rules can never do, whatever is asked: hold a stock that has no score that day, hold a
-stock that is off the tradable list, or invest more than the capital (a side that has drifted
-above its share is cut back). The timing is the referee's as always: scores dated `t` trade at
-the close of `t+1`. A position is decided from scores and from prices up to the day of the
-score, never later, and a test replays every kind of rule on cut-off history to make sure.
+stock that is off the tradable list, or invest more than the capital (a book that has drifted
+above it is cut back in proportion). A long-short book has both sides or nothing, and is given
+as much short as long at every look at the ranking; between two looks the sides drift apart
+with prices, and `largest_tilt` says how far.
+
+The timing is the referee's as always: scores dated `t` trade at the close of `t+1`. Which
+names are held and how much of each is decided from the scores, from prices up to day `t` (for
+`inverse_vol`), and from the book as it stands when it is traded, which has moved with prices
+up to the close of `t+1` like any real holding. Nothing later is used: a test replays every
+kind of rule on cut-off history, and another checks the volatilities handed over day by day.
 
 What they are not: a way to make money from scores that say nothing. Rules decide how
 concentrated the bet is and how much of an edge trading costs eat. And the backtest charges a

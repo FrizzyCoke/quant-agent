@@ -89,6 +89,9 @@ max_runs = 8
 shortlist = 2
 baseline = false
 
+[trading]
+book = "long_short"
+
 [data]
 universe = "etfs"
 tickers = ["SPY", "TLT"]
