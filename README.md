@@ -179,7 +179,9 @@ What the agent can and cannot do:
   shuffled ids (`id017`), not names, and code that names a calendar date or reads the year is
   rejected. See "LLM hindsight" under the limits below for what this does not cover.
 - Every run is replayed on truncated history, with the agent's own check and with
-  `referee.lookahead.check_no_lookahead`, before it can be scored.
+  `referee.lookahead.check_no_lookahead`, before it can be scored. The days at which history is
+  cut are drawn from a secret, and every computation of a strategy's features runs in a process
+  of its own, so code can neither know where to behave nor remember what it answered before.
 - Numbers in the report come from the harness's log, never from what the LLM writes.
 - Its shortlist is reviewed by an auditor: a separate session on another model that is shown the
   code (comments removed), the settings and the referee's results, and none of the researcher's
@@ -551,6 +553,10 @@ backtest lies. There are two guards.
    ```
 
    The function must be deterministic (fix random seeds).
+
+   By default the cuts are spread evenly over the window, which whoever wrote the function can
+   work out. Pass `seed=...` to have them drawn at random, or `cuts=[...]` to name the dates. The
+   research agent's harness names them, from a secret, with one inside every period it scores.
 
 Company financials have a guard of their own, because their look-ahead does not come from a
 shifted column: it comes from *when a number became public*. See

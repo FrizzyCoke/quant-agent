@@ -31,6 +31,7 @@ from .book import (
 )
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
+from .isolated import is_off
 from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
@@ -203,6 +204,26 @@ def ticker_seed(session: Session, source: str) -> int:
     salt = path.read_text(encoding="utf-8").strip()
     digest = hashlib.sha256(f"{salt}\n{source}".encode()).hexdigest()
     return int(digest[:15], 16)
+
+
+_WARNED_NOT_ISOLATED = False
+
+
+def _warn_if_not_isolated(note: Any) -> None:
+    """Tell the person, once, that a guard is not in force on this machine."""
+    global _WARNED_NOT_ISOLATED
+    if _WARNED_NOT_ISOLATED or not is_off(note):
+        return
+    _WARNED_NOT_ISOLATED = True
+    print(
+        "WARNING: the features of a strategy are being computed in one process instead of a "
+        f"process of its own for every computation ({note}). The look-ahead checks still run, "
+        "but code that keeps a result from one call to the next can get past them. Runs "
+        "trained this way are marked in the report and for the auditor. See 'A process for "
+        "every computation' in agent/README.md.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 # Training processes in flight, and which of them a stop has ended. A stop
@@ -564,6 +585,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
     }
     train_info["duration_s"] = duration
+    _warn_if_not_isolated(train_info.get("isolation"))
     if ok:
         # Phase two: the same on validation, period by period, in a process
         # and a folder of its own. Whatever happens there is kept for

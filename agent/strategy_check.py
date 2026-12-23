@@ -179,6 +179,50 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
     }
 )
 
+# Attributes that lead from an object the code made itself (a generator, a
+# coroutine, a caught exception) to the frames of whoever called it, and so to
+# the harness's own variables: the real ticker names, the secret behind the
+# relabelling and the replay dates, the sandbox itself.
+STACK_ATTRIBUTES = frozenset(
+    {
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "cr_frame",
+        "cr_code",
+        "cr_await",
+        "cr_origin",
+        "ag_frame",
+        "ag_code",
+        "ag_await",
+        "tb_frame",
+        "tb_next",
+        "f_back",
+        "f_locals",
+        "f_globals",
+        "f_builtins",
+        "f_code",
+        "f_trace",
+    }
+)
+# Methods that read a template: text in which "{0.name}" fetches an attribute
+# by its name, dunders and all. This check reads names, not text, so a
+# template could spell anything it refuses. f-strings do the same job and are
+# code this check can read.
+TEMPLATE_ATTRIBUTES = frozenset({"format", "format_map", "vformat"})
+# Functions that evaluate text as code: annotations written as strings are
+# evaluated by these (functools.singledispatch does it when a function is
+# registered by its annotation).
+EVALUATING_ATTRIBUTES = frozenset(
+    {
+        "get_type_hints",
+        "get_annotations",
+        "evaluate_forward_ref",
+        "ForwardRef",
+        "singledispatch",
+        "singledispatchmethod",
+    }
+)
 # The only dunder attribute strategy code needs (for ``super().__init__()``).
 ALLOWED_DUNDER_ATTRIBUTES = frozenset({"__init__"})
 # Keyword arguments that start a process the sandbox does not hold: a PyTorch
@@ -258,6 +302,20 @@ def _is_private(name: str) -> bool:
 def _refused_name(name: str) -> bool:
     """A name that may not be taken from a library, as an attribute or in a from-import."""
     return name in BANNED_ATTRIBUTES or name.startswith("read_")
+
+
+def _other_refusal(name: str) -> str | None:
+    """Why an attribute or imported name is refused for what it can reach, or None."""
+    if name in STACK_ATTRIBUTES:
+        return "it leads to the code that called yours"
+    if name in TEMPLATE_ATTRIBUTES:
+        return (
+            "a template fetches attributes by name from text, which this check cannot "
+            'read: write an f-string, f"{a}_{b}", or format(value, ".2f")'
+        )
+    if name in EVALUATING_ATTRIBUTES:
+        return "it evaluates text as code"
+    return None
 
 
 def _check_module_path(dotted: str, lineno: int, problems: list[str]) -> None:
@@ -414,7 +472,12 @@ def find_problems(source: str) -> list[str]:
             for alias in node.names:
                 if alias.name == "*":
                     problems.append(f"line {lineno}: 'from {module} import *' is not allowed")
-                elif _refused_name(alias.name) or _is_dunder(alias.name) or _is_private(alias.name):
+                elif (
+                    _refused_name(alias.name)
+                    or _is_dunder(alias.name)
+                    or _is_private(alias.name)
+                    or _other_refusal(alias.name)
+                ):
                     problems.append(
                         f"line {lineno}: importing '{alias.name}' from '{module}' is not allowed"
                     )
@@ -431,6 +494,10 @@ def find_problems(source: str) -> list[str]:
                 )
             elif _is_dunder(attr) and attr not in ALLOWED_DUNDER_ATTRIBUTES:
                 problems.append(f"line {lineno}: use of '.{attr}' is not allowed")
+            elif _other_refusal(attr):
+                problems.append(
+                    f"line {lineno}: use of '.{attr}' is not allowed ({_other_refusal(attr)})"
+                )
             elif _is_private(attr) and not (
                 isinstance(node.value, ast.Name) and node.value.id in OWN_OBJECTS
             ):

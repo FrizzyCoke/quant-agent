@@ -196,7 +196,8 @@ trading cost depends on dollar_volume: {note}.
 - Because of that adjustment, the digits of a price or of volume give the adjustment away: a \
 volume that is not a whole number, or a price off the cent grid, belongs to a stock that paid a \
 dividend later. Code that takes a remainder of a price or of volume, rounds one and compares, \
-or counts decimals is look-ahead, and the harness's price-level check does not see it.
+or counts decimals is look-ahead. The harness's price-level check refuses a feature when more \
+than a hundredth of its values depend on such digits; a use on fewer rows than that gets by it.
 """
 
 
@@ -373,10 +374,13 @@ breakdown by period included, and chose what to try next from them.
 had stopped. The researcher never saw a validation result.
 
 Already checked by machine, and passed, for the run in front of you: the features were \
-recomputed on history cut at four dates and compared, the finished scores were replayed on \
-prices cut at two dates inside the scored window, the features were recomputed on prices \
-restated as if every ticker's shares had been split later (prices times a constant, volume \
-divided by it) and had to come out unchanged, and a static check rejected literal dates and \
+recomputed on history cut at two early dates, at the end of the first window a model was fitted \
+on, and at a day inside every scored period that was drawn from a secret the code could not \
+know (two days when there is one period), and compared; at those secret days the finished \
+scores were replayed too; the features were recomputed on prices restated as if every ticker's \
+shares had been split later (prices times a constant, volume divided by it), once with powers \
+of two, where no value may move, and once with any constant, where no more than a hundredth of \
+a feature's values may move; and a static check rejected literal dates and \
 years, file and network access, and imports beyond numpy, pandas, scipy, sklearn, lightgbm, \
 torch and a few standard modules. Do not spend your review repeating those. Look where they \
 cannot see:
@@ -387,7 +391,18 @@ volume levels that only make sense for one known period.
 - Code that could recognise particular stocks from their data (a price level, a volume scale, a \
 pattern) and treat them differently.
 {fundamentals_checks}\
-- Look-ahead that sits between the cut dates, or in a branch the replays did not exercise.
+- Look-ahead that the cuts could miss: code that looks ahead on some days only, or in a branch \
+the replays did not exercise. The days of the last period after its secret cut are compared \
+with nothing. Editing a file draws new cut days, so a run that passed after near-identical \
+files were refused for look-ahead deserves a close reading.
+- Anything kept from one call to the next outside the code's own objects: an attribute set on a \
+class or module of a library (pd.DataFrame.x = ..., np.x = ...), a library's own settings or \
+registries, anything a call could find that an earlier call left. Every computation of the \
+features ran in a process of its own, so such a thing could not be handed from one to the next, \
+unless the facts below say that this was off for the run. A model the researcher wrote runs in \
+one process for all its periods; each period was scored before the next model was fitted, so \
+what a later fit left behind could not reach an earlier period's scores. Code that tries either \
+has no honest reason to.
 - A model the researcher wrote itself (model custom: build_model in the strategy file, with fit \
 and predict of its own, perhaps a neural net). fit is handed the rows of its fit window in date \
 order, their labels, and on request days, the number of each row's day counted from the start of \

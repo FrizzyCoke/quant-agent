@@ -530,7 +530,7 @@ class InProcess:
     remember its first answer.
     """
 
-    isolation = "off: the features are computed in the process that asks for them"
+    isolation = "off"
     sealed: ClassVar[list[Path]] = []
 
     def __init__(self, build: Any, prices: pd.DataFrame) -> None:
@@ -1242,7 +1242,7 @@ def start_builds(
         # a cached table back. It does not stop code that means to.
         return exec_strategy(code)["build_features"](frame)
 
-    why = "it was switched off"
+    why = "switched off"
     if mode != "off":
         try:
             return isolated.Isolated(
@@ -1259,10 +1259,7 @@ def start_builds(
         except isolated.Unavailable as exc:
             why = f"separate processes could not be started here: {exc}"
     in_process = InProcess(build, prices)
-    in_process.isolation = (
-        f"off ({why}). Every computation of the features ran in the process that fits and "
-        "scores, where code can keep its first answer and hand it back to the replays"
-    )
+    in_process.isolation = f"{isolated.OFF} ({why})"
     return in_process
 
 

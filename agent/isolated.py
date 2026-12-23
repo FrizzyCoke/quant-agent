@@ -35,7 +35,8 @@ computation closes it whatever the code does, so that is what happens here:
 How a worker is started depends on the system, and nothing else does:
 
 * ``fork`` (Linux): the runner forks. The worker has the price panel in its
-  memory already and costs next to nothing.
+  memory already and costs next to nothing. It has the rest of the runner's
+  memory too, which a spawned worker has not.
 * ``spawn`` (Windows, macOS): the runner starts ``python -m agent.isolated``,
   which reads the panel from a file the runner wrote for the purpose. That
   costs a few seconds per computation. The file is closed to strategy code
@@ -78,6 +79,17 @@ PROBE = bytes(range(256))
 HELLO_TIMEOUT_S = 120.0
 EXIT_TIMEOUT_S = 10.0
 PANEL_FILE = "panel.parquet"
+# What a run's result says under ``isolation``. The text is kept to what
+# happened. What it means for the checks is said to the auditor and in the
+# report, and not to the researcher, who has no use for knowing how a guard
+# that is off could be got round.
+ON = "each computation of the features in a process of its own ({mode})"
+OFF = "off"
+
+
+def is_off(note: Any) -> bool:
+    """Whether a run's ``isolation`` note says its features were computed in one process."""
+    return isinstance(note, str) and note.startswith(OFF)
 
 
 class Unavailable(Exception):
@@ -191,7 +203,7 @@ class Isolated:
         self._runner = runner if runner is not None else _runner_module()
         self.prices = prices
         self.mode = mode
-        self.isolation = f"each computation of the features in a process of its own ({mode})"
+        self.isolation = ON.format(mode=mode)
         self.sealed: list[Path] = []
         self._panel_dir: Path | None = None
         self._workers: dict[str, _Worker] = {}
@@ -256,7 +268,9 @@ class Isolated:
                     except OSError:
                         pass
                 requests, out = os.fdopen(request_read, "rb"), os.fdopen(answer_write, "wb")
-                code = serve(requests, out, lambda: self.prices, self._setup, self._runner)
+                code = _on_a_stack_of_its_own(
+                    serve, requests, out, lambda: self.prices, self._setup, self._runner
+                )
             except BaseException:
                 traceback.print_exc()
             finally:
@@ -423,6 +437,24 @@ def _end_with_parent(requests: Any) -> None:
     except (OSError, ValueError):
         pass
     os._exit(1)
+
+
+def _on_a_stack_of_its_own(work: Any, *args: Any) -> int:
+    """Run ``work`` in a new thread and return what it returned.
+
+    A forked worker is a copy of the runner in the middle of a call, so the
+    frames below it are the runner's: they hold the secret behind the
+    relabelled tickers, the real names and the dates of the replays. From a
+    new thread no chain of callers leads there. (The static check refuses the
+    attributes one would walk such a chain with. This is for the day one of
+    them is missed. The copy of the runner's memory is still in the process;
+    a spawned worker has none of it.)
+    """
+    result: list[int] = []
+    thread = threading.Thread(target=lambda: result.append(work(*args)))
+    thread.start()
+    thread.join()
+    return result[0] if result else 1
 
 
 def _runner_module() -> Any:

@@ -34,6 +34,7 @@ from typing import Any
 from . import periods
 from .blend import asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
+from .isolated import is_off
 from .library import EarlierSearch, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested, typical_lead_error
@@ -697,7 +698,29 @@ def _what_was_run(session: Session, record: RunRecord, runs: dict[str, RunRecord
             "- The harness's look-ahead replay, fits for validation: "
             f"{refit.get('lookahead_check')}"
         )
+    lines.append(isolation_line(info, refit if refit.get("ok") else {}))
     return lines
+
+
+def isolation_line(info: dict[str, Any], refit: dict[str, Any]) -> str:
+    """What the auditor is told about where a run's features were computed."""
+    notes = {"dev fits": info.get("isolation"), "fits for validation": refit.get("isolation")}
+    off = {name: note for name, note in notes.items() if is_off(note)}
+    if off:
+        which = "; ".join(f"{name}: {note}" for name, note in off.items())
+        return (
+            "- NOT in force for this run: a process of its own for every computation of the "
+            f"features ({which}). The computations that the replay and price-level checks "
+            "compared were made one after another in a single process, where code can keep a "
+            "result from one call and return it in the next. For this run those checks prove "
+            "less than usual: read build_features for anything it keeps between calls."
+        )
+    if info.get("isolation") is None:
+        return (
+            "- Every computation of the features in a process of its own: not recorded for "
+            "this run (it was trained before that was done)."
+        )
+    return f"- Where the features were computed: {info.get('isolation')}"
 
 
 def _code_block(code: str) -> list[str]:

@@ -5,21 +5,25 @@ a person actually starts once they are all there: a buy-only book measured
 against the market, a search that keeps going over two rounds, company
 financials, events and announcement scores read by one strategy file, a model
 the researcher wrote itself, a blend, other trade rules for a model it already
-has, then the one look at validation and the audit. The researcher is a script
+has, then the one look at validation and the audit, with the guards against
+look-ahead in force for every run. The researcher is a script
 (together_driver.py). No API key and no network. Set AGENT_SKIP_E2E=1 to skip.
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from agent import isolated
 from agent_tests.test_agent_e2e import _bundled_cli
 from agent_tests.test_agent_keepgoing_e2e import clean_env, summary_of
 
 HERE = Path(__file__).resolve().parent
+CUTS = re.compile(r"passed \(features at (\d+) cut dates; (\d+) of them are days inside .*")
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("AGENT_SKIP_E2E") == "1" or _bundled_cli() is None,
@@ -170,6 +174,44 @@ def test_the_auditor_was_briefed_on_the_book_and_on_the_announcement_scores(summ
         assert audited["checks"]["leakage"]["result"] == "concern"  # and its concern was kept
         assert f"### Audit of {run_id}: " in summary["report"]
         assert f"### Audit of {run_id}: pass" not in summary["report"]
+
+
+def test_the_guards_against_look_ahead_held_for_every_run_that_was_trained(summary):
+    # Three dev periods (prices from 2010) and one validation period. Every
+    # run whose features were built has them compared at a secret day inside
+    # each period it scored, with the finished scores replayed there too, and
+    # every computation of the features ran in a process of its own.
+    own_process = isolated.ON.split("{")[0]
+    built = {
+        run_id: run for run_id, run in summary["runs"].items() if run["lookahead_check"] is not None
+    }
+    # r006 trades the stored scores of r002 by other rules and carries its record.
+    assert set(built) == {"r001", "r002", "r003", "r004", "r006", "r007", "r008"}
+    assert built["r006"]["lookahead_check"] == built["r002"]["lookahead_check"]
+    for run_id, run in built.items():
+        cuts, secret = map(int, CUTS.fullmatch(run["lookahead_check"]).groups())
+        assert secret == 3 and cuts >= secret + 1, (run_id, run["lookahead_check"])
+        assert run["isolation"].startswith(own_process), (run_id, run["isolation"])
+        again = run["validation_fit"]
+        if again["ok"]:
+            cuts, secret = map(int, CUTS.fullmatch(again["lookahead_check"]).groups())
+            assert secret == 2 and again["isolation"].startswith(own_process), (run_id, again)
+    assert any(run["validation_fit"]["ok"] for run in built.values())
+    # A blend builds no features: its members' were checked when they were trained.
+    assert summary["runs"]["r005"]["isolation"] is None
+    # The researcher was told what is checked, and no run needed a warning in the report.
+    prompt = summary["first_system"]
+    assert "drawn at random inside every period that is scored" in prompt
+    assert "Every such call is made in a process of its own" in prompt
+    assert "The digits of a price are part of its level" in prompt
+    assert "A guard was not in force" not in summary["report"]
+    if summary["outcome"]["audit"]["targets"]:
+        assert (
+            "at a day inside every scored period that was drawn from a secret"
+            in (summary["audit_system"])
+        )
+        assert f"- Where the features were computed: {own_process}" in summary["audit_seen"]
+        assert "NOT in force for this run" not in summary["audit_seen"]
 
 
 def test_the_report_holds_all_of_it_together(summary):

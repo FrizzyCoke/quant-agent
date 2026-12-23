@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from agent import isolated, runner
+from agent import audit, isolated, report, runner, training
 from agent.demo_data import make_demo_prices
 from agent.strategy_check import StrategyError
 from agent.training import ISOLATION_ENV_VAR, TrainRequest, load_predictions, train
@@ -763,7 +763,7 @@ def test_when_workers_cannot_be_started_the_features_are_computed_here_and_that_
     fallback = started(isolation="spawn")
     assert isinstance(fallback, runner.InProcess) and fallback.sealed == []
     assert fallback.isolation.startswith("off (separate processes could not be started here")
-    assert "hand it back to the replays" in fallback.isolation
+    assert isolated.is_off(fallback.isolation)
     pd.testing.assert_frame_equal(fallback.full(), expected)
     assert not list(tmp_path.glob("panel-*"))
 
@@ -787,7 +787,7 @@ def test_when_workers_cannot_be_started_the_features_are_computed_here_and_that_
 
     # Asked for.
     off = started(isolation="off")
-    assert isinstance(off, runner.InProcess) and off.isolation.startswith("off (it was switched")
+    assert isinstance(off, runner.InProcess) and off.isolation == "off (switched off)"
     with pytest.raises(ValueError, match="isolation must be one of"):
         started(isolation="sometimes")
 
@@ -813,6 +813,94 @@ def test_the_worker_module_loads_nothing_heavy_until_it_is_asked_to_work():
     assert done.stdout.strip() == "[]", done.stdout + done.stderr
 
 
+# --- the way up the call stack ----------------------------------------------------------
+# From a generator of its own the code reaches the frame that called it, then
+# that one's caller, and so on, and reports which of the harness's variables
+# it found on the way.
+WALKS_THE_STACK = """
+    def walk():
+        yield me.gi_frame.f_back
+    me = walk()
+    frame = next(me)
+    found = set()
+    while frame is not None:
+        found.update(frame.f_locals)
+        frame = frame.f_back
+    wanted = ["ticker_seed", "real_ticker", "secret_cuts"]
+    return pd.DataFrame(
+        {name: prices["close"] * 0 + (name in found) for name in wanted}, index=prices.index
+    )
+"""
+
+
+def test_strategy_code_that_walks_up_the_call_stack_is_turned_away(session):
+    with pytest.raises(StrategyError) as refused:
+        train(session, request(session, source_of(WALKS_THE_STACK), "walk.py"))
+    assert "use of '.gi_frame' is not allowed" in str(refused.value)
+    assert "use of '.f_locals' is not allowed" in str(refused.value)
+    assert session.log.runs() == {}  # refused before it cost a run
+
+
+def unchecked(source, filename="strategy.py"):
+    return compile(source, filename, "exec")
+
+
+def test_past_the_static_check_a_forked_worker_has_no_caller_to_walk_up_to(
+    prices, tmp_path, monkeypatch
+):
+    if "fork" not in STARTS:
+        pytest.skip("no fork on this system")
+    # As if the check by name had missed these attributes.
+    monkeypatch.setattr(runner, "compile_strategy", unchecked)
+
+    def as_the_runner_does():
+        ticker_seed, real_ticker, secret_cuts = 7, {"T0001": "AAPL"}, ["a day"]
+        there = isolated.Isolated(
+            prices,
+            source_of(WALKS_THE_STACK),
+            [{"kind": "full"}],
+            mode="fork",
+            out_dir=tmp_path,
+            protected=[],
+            private=[],
+            runner=runner,
+        )
+        try:
+            return there.full(), (ticker_seed, real_ticker, secret_cuts)
+        finally:
+            there.close()
+
+    seen, _ = as_the_runner_does()
+    assert (seen == 0).all().all()
+
+    # The same code run in the process that called it finds all three.
+    def here():
+        ticker_seed, real_ticker, secret_cuts = 7, {"T0001": "AAPL"}, ["a day"]
+        build = runner.exec_strategy(unchecked(source_of(WALKS_THE_STACK)))["build_features"]
+        return build(prices), (ticker_seed, real_ticker, secret_cuts)
+
+    seen, _ = here()
+    assert (seen == 1).all().all()
+
+
+def test_a_spawned_worker_holds_none_of_the_runners_secrets(prices, tmp_path):
+    # What a spawned worker is sent: the code, some folders, where the panel
+    # is. No seed, no real names, no dates of the replays it was not asked for.
+    there = workers(prices, PLAIN, all_specs(prices), "spawn", tmp_path)
+    try:
+        assert set(there._setup) == {
+            "source",
+            "out_dir",
+            "protected",
+            "private",
+            "sealed",
+            "n_jobs",
+            "panel",
+        }
+    finally:
+        there.close()
+
+
 # --- through a real training run ------------------------------------------------------
 def request(session, source=MOMENTUM, name="mom.py", **kwargs):
     kwargs.setdefault("model", "ridge")
@@ -836,7 +924,7 @@ def test_with_the_processes_switched_off_the_same_run_gets_through_and_the_recor
 ):
     monkeypatch.setenv(ISOLATION_ENV_VAR, "off")
     outcome = train(session, request(session, KEEPER, "keeper.py"))
-    assert outcome.ok and outcome.record.train["isolation"].startswith("off (it was switched off)")
+    assert outcome.ok and outcome.record.train["isolation"] == "off (switched off)"
     assert outcome.record.train["validation_fit"]["isolation"].startswith("off")
 
 
@@ -853,6 +941,73 @@ def test_a_run_says_how_it_was_checked(session):
     assert refit["ok"] and "process of its own" in refit["isolation"]
     # Two validation periods, a secret day in each.
     assert refit["lookahead_check"].startswith("passed (features at 5 cut dates; 2 of them")
+
+
+# --- a run whose features were not computed in processes of their own is marked as such ----
+def test_the_auditor_is_told_where_the_features_of_a_run_were_computed():
+    on = isolated.ON.format(mode="spawn")
+    off = f"{isolated.OFF} (separate processes could not be started here: no answer)"
+    line = audit.isolation_line({"isolation": on}, {"isolation": on})
+    assert line == f"- Where the features were computed: {on}"
+    for info, refit, named in [
+        ({"isolation": off}, {"isolation": off}, ["dev fits", "fits for validation"]),
+        ({"isolation": off}, {}, ["dev fits"]),
+        ({"isolation": on}, {"isolation": off}, ["fits for validation"]),
+    ]:
+        line = audit.isolation_line(info, refit)
+        assert line.startswith("- NOT in force for this run") and "no answer" in line
+        assert [name for name in ("dev fits", "fits for validation") if name in line] == named
+    # A run trained before the processes existed says nothing either way.
+    assert "not recorded for this run" in audit.isolation_line({}, {})
+    assert not isolated.is_off(None) and not isolated.is_off(on) and isolated.is_off("off")
+
+
+class Trained:
+    def __init__(self, run_id, dev=None, validation=None):
+        self.run_id = run_id
+        self.train = {"isolation": dev, "validation_fit": {"isolation": validation}}
+
+
+def test_the_report_names_the_runs_that_were_checked_in_one_process():
+    on = isolated.ON.format(mode="fork")
+    off = f"{isolated.OFF} (switched off)"
+    fine = [Trained("r001", on, on), Trained("r002"), Trained("r003", on)]
+    assert report._not_isolated_line(fine) is None and report._not_isolated_line([]) is None
+    line = report._not_isolated_line([*fine, Trained("r004", off, off), Trained("r005", on, off)])
+    assert "not in force for 2 of the runs above (r004, r005)" in line and "switched off" in line
+    many = [Trained(f"r{n:03d}", off) for n in range(1, 31)]
+    line = report._not_isolated_line(many)
+    assert "30 of the runs" in line and "r012 and 18 more" in line and "r013" not in line
+
+
+def test_a_run_made_in_one_process_is_marked_for_the_person_the_auditor_and_the_report(
+    session, monkeypatch, capsys
+):
+    monkeypatch.setattr(training, "_WARNED_NOT_ISOLATED", False)
+    usual = train(session, request(session))
+    assert usual.ok and "WARNING" not in capsys.readouterr().err
+    training.evaluate_run(session, usual.record.run_id)
+    case = audit.build_case(session, session.log.runs()[usual.record.run_id])
+    assert "- Where the features were computed: each computation of the features" in case.text
+    assert "A guard was not in force" not in report.build_report(session, {})
+
+    monkeypatch.setenv(ISOLATION_ENV_VAR, "off")
+    first = train(session, request(session, source_of(PLAIN), "plain.py"))
+    said = capsys.readouterr().err
+    assert first.ok and said.count("WARNING: the features of a strategy") == 1
+    assert "off (switched off)" in said and "agent/README.md" in said
+    second = train(session, request(session, source_of(PLAIN), "plain.py", model="lightgbm"))
+    assert second.ok and "WARNING" not in capsys.readouterr().err  # said once, not per run
+    for outcome in (first, second):
+        training.evaluate_run(session, outcome.record.run_id)
+    case = audit.build_case(session, session.log.runs()[first.record.run_id])
+    assert "- NOT in force for this run" in case.text
+    assert "dev fits: off (switched off); fits for validation: off (switched off)" in case.text
+    text = report.build_report(session, {})
+    marked = f"({first.record.run_id}, {second.record.run_id})"
+    assert f"A guard was not in force for 2 of the runs above {marked}" in text
+    # Nothing of it is in what the researcher is shown about the run.
+    assert "process" not in first.message and "isolation" not in first.message
 
 
 def same_salt(tmp_path, name, **overrides):
