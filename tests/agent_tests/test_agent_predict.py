@@ -1063,12 +1063,18 @@ def test_the_description_of_the_model_is_part_of_the_record(three_days, capsys):
     assert not (folder / "picks" / f"{DAY4}.csv").exists()
 
 
-def test_the_weights_of_a_blend_keep_their_order(workdir):
-    assert run(workdir, "--run", BLEND, "--as-of", DAY1, "--no-check") == 0
-    text = (workdir / "predictions" / "following.json").read_text()
-    assert text.index(f'"{SLOW}": 0.5') < text.index(f'"{FAST}": 0.5')
-    following = predict.read_following(workdir / "predictions")
-    assert list(following["recipe"]["blend"]["weights"]) == [SLOW, FAST]
+def test_the_weights_of_a_blend_keep_their_order(workdir, tmp_path):
+    """Members are combined in the order of the weights, and the last digit of
+    a sum depends on it: the description must give them back as they were."""
+    config = make_config(tmp_path, **SETTINGS)
+    following, sources = predict.prepare_following(config, BLEND, 1)
+    weights = following["recipe"]["blend"]["weights"]
+    assert list(weights) == [SLOW, FAST] == sorted(weights)
+    following["recipe"]["blend"]["weights"] = {FAST: weights[FAST], SLOW: weights[SLOW]}
+    folder = tmp_path / "elsewhere"
+    predict.commit_following(folder, following, sources, datetime.now(timezone.utc))
+    assert list(predict.read_following(folder)["recipe"]["blend"]["weights"]) == [FAST, SLOW]
+    assert predict.verify_record(folder) == ([], [])
 
 
 def test_the_end_of_the_record_taken_off_cleanly_is_what_the_fingerprint_is_for(three_days, capsys):
@@ -1256,3 +1262,286 @@ def test_a_research_session_has_no_way_to_the_latest_prices(workdir, tmp_path):
         session.backend.load_recent_prices(tickers=config.tickers, start=config.start)
     last = session.prices().index.get_level_values("date").max()
     assert last < pd.Timestamp(session.splits.test_start)
+
+
+# --- found by the second independent review ------------------------------------------
+def test_a_run_trained_with_the_earlier_ids_is_fitted_in_the_order_it_was_trained_in(
+    workdir, tmp_path, monkeypatch, capsys
+):
+    """Before the ids were dealt out by keyed hash they were one shuffle of
+    the whole list. Trees fitted in that order are fitted in it again."""
+    from agent import training
+
+    session, prices_path, days = open_session(workdir, tmp_path)
+    prices = session.prices()
+    old, _ = runner.hide_tickers(prices, 7, "whole_list")
+    names = sorted(prices.index.get_level_values("ticker").unique())
+    shuffle = np.random.default_rng(7).permutation(len(names))
+    by_hand = prices.rename(
+        index={name: f"id{place:03d}" for name, place in zip(names, shuffle, strict=True)},
+        level="ticker",
+    ).sort_index()
+    pd.testing.assert_frame_equal(old, by_hand)
+    new, _ = runner.hide_tickers(prices, 7)
+    assert not new["close"].equals(old["close"])  # the same ids, on other stocks
+    with pytest.raises(ValueError, match="id_order"):
+        runner.hide_tickers(prices, 7, "alphabetical")
+
+    assert session.log.runs()[TREES].train["id_order"] == "keyed"
+    monkeypatch.setattr(training, "ID_ORDER", "whole_list")
+    outcome = train(
+        session,
+        TrainRequest(
+            strategy_file=write_strategy(session, "mom.py", MOMENTUM),
+            model="lightgbm",
+            params={"n_estimators": 31, "num_leaves": 7},
+            hypothesis="h",
+        ),
+    )
+    assert outcome.ok, outcome.message
+    earlier = outcome.record.run_id
+    following, sources = predict.prepare_following(session.config, earlier, 1)
+    (part,) = following["recipe"]["components"]
+    assert part["id_order"] == "whole_list"
+    check = predict.self_check(session, following, sources, prices_path, days)
+    assert check["status"] == "passed" and check["rank_correlation"] == 1.0
+    # In the other order the same rows give other trees: this is what the note is for.
+    part["id_order"] = "keyed"
+    check = predict.self_check(session, following, sources, prices_path, days)
+    assert check["rank_correlation"] < 1.0
+    # A record that does not say (a run from before) means the earlier order.
+    record = session.log.runs()[TREES]
+    monkeypatch.setattr(record, "train", {})
+    monkeypatch.setattr(predict.ResearchLog, "runs", lambda self: {TREES: record})
+    unsaid, _ = predict.prepare_following(session.config, TREES, 1)
+    assert unsaid["recipe"]["components"][0]["id_order"] == "whole_list"
+    monkeypatch.undo()
+
+    assert run(workdir, "--run", earlier, "--as-of", DAY1) == 0
+    out = capsys.readouterr().out
+    assert "Check passed: rank correlation 1.0" in out
+    assert f"Mind: {earlier} was trained before the hidden ticker ids" in out
+    assert run(workdir, "--run", TREES, "--switch", "--as-of", DAY2) == 0
+    assert "was trained before the hidden ticker ids" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stops", ["before the record", "after the record"])
+def test_a_choice_of_model_cut_off_by_a_crash_is_put_right(three_days, stops, monkeypatch, capsys):
+    folder = three_days / "predictions"
+    before = (folder / "following.json").read_bytes()
+    real = predict.append_entry if stops == "before the record" else predict.settle_pending
+
+    def power_cut(*args, **kwargs):
+        pending = folder / predict.PENDING_DIR
+        if stops == "after the record":
+            if not pending.is_dir():
+                return real(*args, **kwargs)  # the look at the start of the command
+            # The line is in the record; the files are on their way.
+            shutil.rmtree(folder / "model")
+            (pending / "model").rename(folder / "model")
+        elif args[1]["kind"] != "follow":
+            return real(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    name = "append_entry" if stops == "before the record" else "settle_pending"
+    monkeypatch.setattr(predict, name, power_cut)
+    with pytest.raises(KeyboardInterrupt):
+        run(three_days, "--run", SLOW, "--switch", "--as-of", DAY4, "--no-check")
+    monkeypatch.setattr(predict, name, real)
+    assert (folder / predict.PENDING_DIR).is_dir()
+    assert (folder / "following.json").read_bytes() == before
+    capsys.readouterr()
+    run(three_days, "--verify")
+    assert "a change of model was interrupted" in capsys.readouterr().out
+
+    if stops == "before the record":
+        # The choice never reached the record: it is dropped, and FITTED goes on.
+        assert run(three_days, "--as-of", DAY4) == 0
+        assert "never reached the record was dropped" in capsys.readouterr().out
+        assert predict.read_following(folder)["run"] == FITTED
+        assert record_of(three_days)[-1]["run"] == FITTED
+        assert run(three_days, "--run", SLOW, "--switch", "--as-of", "2025-06-06") == 0
+    else:
+        # The record says SLOW: the files are moved into place, and SLOW goes on.
+        assert run(three_days, "--as-of", DAY4) == 0
+        assert f"the choice of {SLOW} was in the record and is now in place" in (
+            capsys.readouterr().out
+        )
+    assert not (folder / predict.PENDING_DIR).exists()
+    assert predict.read_following(folder)["run"] == SLOW
+    assert record_of(three_days)[-1]["run"] == SLOW
+    assert predict.verify_record(folder) == ([], [])
+    assert sorted(p.name for p in (folder / "earlier").iterdir()) == [f"01-{FITTED}"]
+    assert (folder / "earlier" / f"01-{FITTED}" / "following.json").read_bytes() == before
+
+
+def test_a_first_choice_cut_off_by_a_crash_leaves_nothing_behind(workdir, monkeypatch, capsys):
+    folder = workdir / "predictions"
+    real = predict.append_entry
+
+    def power_cut(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(predict, "append_entry", power_cut)
+    with pytest.raises(KeyboardInterrupt):
+        run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check")
+    monkeypatch.setattr(predict, "append_entry", real)
+    assert not (folder / "following.json").exists() and not (folder / "record.jsonl").exists()
+    # A plain daily run has nothing to follow, and says so instead of saving a day.
+    assert run(workdir, "--as-of", DAY1) == 2
+    assert "no model is followed here yet" in capsys.readouterr().err
+    assert not (folder / predict.PENDING_DIR).exists()
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 0
+    assert predict.verify_record(folder) == ([], [])
+    # A description with no record behind it is a problem, not an empty record.
+    (folder / "record.jsonl").unlink()
+    problems, _ = predict.verify_record(folder)
+    assert problems == ["following.json is there, but no line of the record chose a model"]
+    assert run(workdir, "--as-of", DAY2) == 2
+
+
+def test_a_repair_takes_off_one_day_at_most_and_deletes_nothing(three_days, capsys):
+    folder = three_days / "predictions"
+    assert run(three_days, "--as-of", DAY4) == 0
+    lines = lines_of(folder)
+    changed = (folder / "picks" / f"{DAY3}.csv").read_bytes() + b"X,1,1,0,0,\n"
+    (folder / "picks" / f"{DAY3}.csv").write_bytes(changed)
+    (folder / "picks" / f"{DAY2}.csv").unlink()
+    half = (folder / "picks" / f"{DAY4}.csv").read_bytes()[:40]
+    (folder / "picks" / f"{DAY4}.csv").write_bytes(half)
+    capsys.readouterr()
+    # The last day goes. The days before it are not a crash's doing, and stay a problem.
+    assert run(three_days, "--repair") == 1
+    out = capsys.readouterr().out
+    assert f"the entry of {DAY4}" in out and DAY3 not in out.split("still has problems")[0]
+    assert "still has problems that this cannot repair" in out
+    after = lines_of(folder)
+    assert after[:4] == lines[:4] and len(after) == 5
+    repair = json.loads(after[4])
+    assert repair["taken_off"] == [f"the entry of {DAY4}, whose picks file is not whole"]
+    assert (folder / repair["kept_in"]).read_bytes() == lines[4] + b"\n"
+    # The file that did not match is kept, not deleted.
+    assert (folder / repair["picks_kept_in"]).read_bytes() == half
+    assert (folder / "picks" / f"{DAY3}.csv").read_bytes() == changed
+    problems, _ = predict.verify_record(folder)
+    assert len(problems) == 2 and DAY2 in problems[0] and DAY3 in problems[1]
+    # A second repair finds a whole end, takes nothing off, and still says 1.
+    assert run(three_days, "--repair") == 1
+    assert "nothing was taken off" in capsys.readouterr().out
+    assert lines_of(folder) == after
+
+
+def test_a_repair_touches_no_file_outside_the_picks_folder(three_days, capsys):
+    folder = three_days / "predictions"
+    log = three_days / "state" / "research_log.jsonl"
+    before = log.read_bytes()
+    entry = {
+        "kind": "picks",
+        "signal_date": DAY4,
+        "picks_file": "../state/research_log.jsonl",
+        "picks_sha256": "0" * 64,
+        "prev": predict.record_head(folder),
+    }
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()
+    write_lines(folder, [*lines_of(folder), line])
+    assert run(three_days, "--repair") == 1
+    assert "nothing was taken off" in capsys.readouterr().out
+    assert log.read_bytes() == before
+    problems, _ = predict.verify_record(folder)
+    assert problems == [
+        f"line 5: ../state/research_log.jsonl is not where the picks of {DAY4} are kept"
+    ]
+
+
+def test_a_switch_on_a_day_already_saved_fits_the_new_model_first(three_days, monkeypatch, capsys):
+    folder = three_days / "predictions"
+    real = predict.make_scores
+
+    def fails(*args, **kwargs):
+        raise predict.PredictError("the model of r003 could not be fitted: out of memory")
+
+    monkeypatch.setattr(predict, "make_scores", fails)
+    assert run(three_days, "--run", SLOW, "--switch", "--as-of", DAY3, "--no-check") == 2
+    assert predict.read_following(folder)["run"] == FITTED
+    assert not (folder / "earlier").exists()
+
+    fitted = []
+    monkeypatch.setattr(predict, "make_scores", lambda *a, **k: fitted.append(1) or real(*a, **k))
+    capsys.readouterr()
+    assert run(three_days, "--run", SLOW, "--switch", "--as-of", DAY3) == 0
+    out = capsys.readouterr().out
+    assert fitted == [1, 1]  # once for the check, once for the day
+    assert "already saved by the model followed before" in out and "MIND" not in out
+    assert predict.read_following(folder)["run"] == SLOW
+    kinds = [(e["kind"], e["run"]) for e in record_of(three_days) if "run" in e]
+    assert kinds[-2:] == [("picks", FITTED), ("follow", SLOW)]
+    assert predict.verify_record(folder) == ([], [])
+
+
+def test_prices_put_together_before_their_last_close_are_refused(real_workspace, tmp_path, capsys):
+    """A cache built at noon holds half a day as its last row, whenever it is used."""
+    config, research, run_id = real_workspace
+    live = tmp_path / "noon"
+    shutil.copytree(research, live)
+    meta = store.read_meta(live)
+    evening = datetime(2025, 12, 31, 22, 0, tzinfo=timezone.utc)
+    argv = ["--run", run_id, "--data-dir", str(live)]
+    meta["built_at_utc"] = "2025-12-31T17:00:00+00:00"  # noon in New York
+    (live / store.META_FILE).write_text(json.dumps(meta))
+    assert run(config.workdir, *argv, now=evening) == 2
+    assert "before the close of their last day, 2025-12-31" in capsys.readouterr().err
+    assert not (config.workdir / "predictions").exists()
+    meta["built_at_utc"] = "2025-12-31T21:30:00+00:00"  # half an hour after the close
+    (live / store.META_FILE).write_text(json.dumps(meta))
+    assert run(config.workdir, *argv, now=evening) == 0
+    assert record_of(config.workdir)[-1]["on_time"] is True
+
+    # The folder of those prices is now out of reach of research in this workspace.
+    listed = (config.workdir / "predictions" / predict.PRICE_FOLDERS_FILE).read_text()
+    assert listed.splitlines() == [str(live.resolve())]
+    assert live.resolve() in Session.create(config).protected_dirs()
+    assert run(config.workdir, "--data-dir", str(live), now=evening) == 0
+    assert listed == (config.workdir / "predictions" / predict.PRICE_FOLDERS_FILE).read_text()
+    assert predict.verify_record(config.workdir / "predictions")[0] == []
+
+
+def test_one_command_at_a_time(three_days, capsys):
+    from agent.keepgoing import SearchLock
+
+    before = (three_days / "predictions" / "record.jsonl").read_bytes()
+    lock = SearchLock(three_days / "state" / predict.LOCK_FILE)
+    assert lock.acquire()
+    try:
+        assert run(three_days, "--as-of", DAY4) == 2
+        assert "another `python -m agent.predict` is at work" in capsys.readouterr().err
+        assert run(three_days, "--repair") == 2
+        # Reading is not held up.
+        assert run(three_days, "--verify") == 0 and run(three_days, "--status") == 0
+    finally:
+        lock.release()
+    assert (three_days / "predictions" / "record.jsonl").read_bytes() == before
+    assert run(three_days, "--as-of", DAY4) == 0
+
+
+def test_the_words_of_a_failed_fit_are_not_passed_on(workdir, monkeypatch, capsys):
+    """Strategy code that fails here had the latest prices in front of it."""
+
+    def fit(job, timeout_s, seed):
+        told = {
+            "ok": False,
+            "error_type": "ValueError",
+            "error": "ValueError: S03 closed at 181.25",
+        }
+        return ({**told, "traceback": "close 181.25"}, 1.0)
+
+    monkeypatch.setattr(predict, "_run_phase", fit)
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 2
+    err = capsys.readouterr().err
+    assert "could not be fitted: the fit stopped (ValueError)" in err
+    assert "181.25" not in err and "S03" not in err
+    monkeypatch.setattr(
+        predict, "_run_phase", lambda *a: ({"ok": False, "error": "training timed out after 5s"}, 5)
+    )
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 2
+    assert "training timed out after 5s" in capsys.readouterr().err
+    assert not (workdir / "predictions").exists()

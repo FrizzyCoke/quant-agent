@@ -516,6 +516,7 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         "horizon": request.horizon,
         "smooth_halflife": smooth,
         "seed": 0,
+        "id_order": ID_ORDER,
         "n_jobs": n_jobs,
         "splits": {
             "train_start": session.splits.train_start,

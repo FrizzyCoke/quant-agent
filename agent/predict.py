@@ -53,9 +53,12 @@ The record
 ``record.jsonl`` is only ever added to. Every line carries the fingerprint
 (SHA-256) of the line before it and of the picks file it stands for, so an
 edit, a day taken out of the middle or a changed file shows up with
-``--verify`` (days taken off the end do not: ``--status`` prints the
+``--verify`` (the end does not: days taken off it, or a last line
+written again before another follows it. ``--status`` prints the
 fingerprint of the last line, to keep somewhere else). A day has
-one entry: the first that was saved. An entry saved after the close it was
+one entry: the first that was saved (``--repair`` can take off the last
+day's entry when a crash left it unfinished, and says so in the record). An
+entry saved after the close it was
 meant for says ``"on_time": false``, stays in the record, and takes no part
 in the books of later days. A day without an on-time entry is a day on
 which the book of the day before is simply kept; whoever scores the record

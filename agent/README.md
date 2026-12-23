@@ -1618,6 +1618,12 @@ to look at:
 | 1 | Something to look at: saved, but late; or nothing new to save because the prices hold no day after the last one saved, although that day's close has passed (the download is behind and a day is going missing); or `--verify` found a problem. |
 | 2 | Nothing saved, with the reason. |
 
+`--status` ends with 0; `--verify` with 0 or 1; `--repair` with 0 when the
+record is whole afterwards and 1 when a problem is left that it cannot
+repair. Two of these commands at once in one workspace are not possible: the
+second says so and ends with 2 (`--status` and `--verify` only read, and are
+not held up).
+
 ### Timing
 
 Scores dated day *t* use prices up to the close of *t*. The referee trades
@@ -1629,7 +1635,9 @@ in the evening once Sharadar has the day's prices, or the next morning. Run
 after the close it was meant for, the entry is still saved, marked late, and
 left out of later books. Prices whose last day has not closed yet (a
 download during trading hours that already holds a row for today) are
-refused: a score from half a day is not what was tested.
+refused: a score from half a day is not what was tested. So is a price
+cache that was put together before the close of its last day, whenever it
+is used.
 
 A day has one entry, the first. A day you miss is a day on which the book of
 the day before is kept. Whoever scores the record later has to read it the
@@ -1665,6 +1673,14 @@ move the fitted model a little between two days is the data itself: each
 download restates the adjusted history (dividends), and a stock can be
 added to or dropped from the list. The check below measures how much.
 
+(The order of the rows is the order of the hidden ticker ids. Since this
+command exists, the ids are dealt out so that the order of two stocks does
+not depend on which others are in the data, and each run records which way
+its ids were dealt. A run trained before that is fitted here the way it was
+trained, so it passes the check just the same; the command tells you that
+its scores can shift a little more on a day the stock list changes. Runs
+trained from now on do not have this.)
+
 - A **blend** fits each member and combines them with the members and
   weights the harness chose for the time after dev. Its smoothing is an
   average over earlier days' scores. In the first weeks after a change of
@@ -1685,7 +1701,7 @@ of the last day of validation by the same path and compares them with the
 scores the run stored when it was trained (rank correlation of at least
 0.98, and at least 90% of the stocks of each side found on the other).
 Scores against scores, so it is no look at validation results. On the prices
-the run was trained on they are identical. On a later download, dividends
+the run was trained on they are identical, to rounding. On a later download, dividends
 paid since have rescaled the adjusted history a little, so a small
 difference is normal; a miss means the predictions would come from other
 data or another stock list than the test did, and nothing is followed.
@@ -1762,10 +1778,12 @@ the middle, a line put in, a file replaced or a trade rule edited afterwards
 all show. The daily command runs the same check and adds nothing to a record
 that fails it.
 
-One thing the chain cannot show is days taken off its **end**: a record
-that stops a week earlier is a whole record. `--status` prints the
-fingerprint of the last line; mailing that to yourself now and then pins the
-record up to that day, and is the only thing that does.
+What the chain cannot show is its **end**. A record that stops a week
+earlier is a whole record; and the last line, with its picks file, can be
+written again until the next line is added after it, because nothing points
+at it yet. `--status` prints the fingerprint of the last line; mailing that
+to yourself now and then pins the record up to that day, and is the only
+thing that does.
 
 So this guards against accidents and against fooling yourself. It is not
 proof for anyone else: whoever can write the folder can write all of it
@@ -1773,13 +1791,23 @@ again.
 
 If the computer went down while a day was being written, `--verify` fails on
 the last line and names `--repair`. That takes off an unfinished last line,
-or a last entry whose picks file was not written whole, keeps what it took
-off in `record.removed-<time>.txt`, and notes the repair in the record. It
-touches nothing but the end, and the day can then be saved again.
+or the last day's entry if its picks file was not written whole. It deletes
+nothing: the lines go to `record.removed-<time>.txt` and a picks file that
+did not match to `record.removed-<time>.<day>.csv`, and the repair is noted
+in the record. It takes off one day at most, the last, since a crash cannot
+leave more; a missing or changed file of an earlier day stays a problem that
+`--verify` reports. The day can then be saved again, and is in time if its
+close is still ahead. So "a day has one entry, the first" has this one
+exception, and it shows: whoever scores the record can see the repair line
+in front of that day.
 
 To follow another run, name it with `--run` and add `--switch`. The record
 keeps everything saved so far, notes the change, and the new model starts
-from an empty book.
+from an empty book. If the day in the prices was already saved by the model
+followed so far, that entry stands (a day has one entry): the new model is
+checked and fitted all the same, and its first entry is the next day's. A
+change of model that the computer went down in the middle of is finished, or
+dropped if it had not reached the record, the next time the command starts.
 
 ### Limits
 
@@ -1799,6 +1827,16 @@ from an empty book.
 - The working copy of the prices (`state/live/`) is deleted when the command
   ends, however it ends, and at the start of the next run. If the process is
   killed outright it stays until then.
+- The folder of the latest prices holds the sealed period, so strategy code
+  of a research session must not read it. The default, `data/live`, is
+  inside the project folder, which the training sandbox keeps closed. A
+  folder elsewhere (`--live-dir`, `--data-dir`) is written down in
+  `predictions/price_folders.txt` and closed to research **in this
+  workspace**; research in another workspace does not know of it, so keep to
+  the default unless you have a reason.
+- When a fit fails here, the command names the kind of error and not its
+  text. The text comes from strategy code that had the latest prices in
+  front of it, and nothing of them is to leave by that way.
 - A scorer of this record has to treat late and missing days as "book
   unchanged", and has to allow for the fit moving slightly with each
   download (above).
