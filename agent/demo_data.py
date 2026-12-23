@@ -232,6 +232,46 @@ def make_demo_groups(n_tickers: int = N_TICKERS) -> pd.DataFrame:
     return pd.concat([groups, moved], ignore_index=True)
 
 
+def make_demo_scores(n_tickers: int = N_TICKERS, seed: int = 7) -> pd.DataFrame:
+    """Made-up scores of results announcements: ticker, filed, kind and the five numbers.
+
+    One per simulated results filing (``make_demo_filings``). No text exists
+    and no model was asked: the tone leans the way the company's hidden drift
+    pointed in the quarter, so that the columns carry a little signal, and the
+    rest is noise. About one announcement in twelve has no scores, as when a
+    filing holds no press release.
+    """
+    from data import announcements as rules
+    from data.events import EARNINGS
+
+    _, drift = _simulate(n_tickers, seed)
+    rng = np.random.default_rng(seed + 5000)
+    typical = float(drift.to_numpy().std()) or 1.0
+    filings = make_demo_filings(n_tickers, seed)
+    filings = filings[filings["kind"] == EARNINGS]
+    rows = []
+    for ticker, filed in zip(filings["ticker"], filings["filed"], strict=True):
+        if rng.random() < 1 / 12:
+            rows.append((ticker, filed, rules.EARNINGS, *[np.nan] * len(rules.FIELDS)))
+            continue
+        quarter = drift[ticker].loc[filed - pd.Timedelta(days=90) : filed]
+        lean = float(quarter.mean()) / typical if len(quarter) else 0.0
+        tone = int(np.clip(np.round(1.2 * lean + rng.normal(0.3, 1.0)), -2, 2))
+        surprise = int(np.clip(np.round(0.8 * lean + rng.normal(0.0, 1.0)), -2, 2))
+        outlook = int(np.clip(np.round(0.5 * tone + rng.normal(0.0, 0.8)), -2, 2))
+        hype = int(np.clip(np.round(rng.normal(0.8, 0.7)), 0, 2))
+        risk = int(np.clip(np.round(rng.normal(0.5 - 0.3 * lean, 0.7)), 0, 2))
+        rows.append((ticker, filed, rules.EARNINGS, tone, surprise, outlook, hype, risk))
+    return pd.DataFrame(rows, columns=[*rules.SCORED_KEYS, *rules.FIELDS])
+
+
+def make_demo_announcements(prices: pd.DataFrame, n_tickers: int = N_TICKERS) -> pd.DataFrame:
+    """The simulated scores as the daily table that goes next to ``prices``."""
+    from data import announcements as rules
+
+    return rules.build_panel(prices, make_demo_scores(n_tickers), kinds=(rules.EARNINGS,))[0]
+
+
 def make_demo_events(prices: pd.DataFrame, n_tickers: int = N_TICKERS) -> pd.DataFrame:
     """The simulated events and trades as the daily table that goes next to ``prices``."""
     from data.events import build_panel
@@ -260,4 +300,8 @@ def write_demo_cache(directory: Path, n_tickers: int = N_TICKERS) -> Path:
     if not store.has_events(directory):
         prices = make_demo_prices(n_tickers)
         store.save_events(make_demo_events(prices, n_tickers), directory)
+    # And for the scores of the announcements.
+    if not store.has_announcements(directory):
+        prices = make_demo_prices(n_tickers)
+        store.save_announcements(make_demo_announcements(prices, n_tickers), directory)
     return directory

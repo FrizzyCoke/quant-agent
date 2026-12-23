@@ -112,8 +112,56 @@ mechanism, as it would have been argued before the dev period, not from what you
 how such companies went on to do.
 """
 
+# Added to the strategy file contract when the panel has the announcement scores.
+ANNOUNCEMENTS_RULES = """
+`prices` also has scores of the companies' own announcements, one column each, on the same rows:
+{columns}
+{rule}. So a value on row t was public by the close of t at the latest, and you may use it as \
+you use the close of t. Source: {source}. What this means for your code:
+- What the numbers are. A language model read the press release of each announcement, with \
+the company's name, its stock symbol and every calendar year hidden, and answered with whole \
+numbers: tone, surprise and outlook from -2 to 2, hype and risk from 0 to 2. They are one \
+model's reading, coarse (three or five levels) and noisy. Rank or z-score them across the \
+day's tickers, and expect a weak signal.
+- This is the one group of columns made by a model that may know the future. The model that \
+gave the scores was trained on text written after most of these announcements, so it may \
+have recognised a company and its quarter in spite of the hiding, and scored the text with \
+what happened next in mind. Nothing in your code can detect or undo that. A dev result that \
+rests on these columns is weaker evidence than the same result from prices: say in the \
+hypothesis that the strategy uses them, keep them next to features that do not have this \
+problem, and when a run does well, train the same file without them once to see how much \
+of the result they carry.
+- The earn_text_ scores are those of the latest results announcement. They appear on the \
+trading day after it was filed and repeat unchanged until the next one, about a quarter \
+later. Whatever a text says should fade over weeks: use a score together with \
+earn_text_age (an indicator such as `earn_text_age <= 30`, or a decay such as \
+`np.exp(-age / 30)`), and do not treat a text of three months ago like one of yesterday.
+- Companies write about themselves, and nearly always favourably. The level of the tone says \
+less than how it compares: with the company's own last announcement (earn_text_tone_change), \
+with the other companies of the day, or with the hype in the same text.
+- Blanks. The earn_text_ score columns are blank when the company has not announced results \
+in the last months, and also when its latest announcement had no press release that could be \
+scored, while earn_text_age is still counted. The news_text_ means are blank when there was \
+no other announcement in the window, and news_text_count is then 0. Decide on purpose what \
+a blank becomes. Left in a feature, it depends on the model: linear, ridge, lasso, \
+elasticnet, mlp and custom models get the median of the day in its place; lightgbm gets the \
+blank as it is and may split on it; a signal leaves the feature out of that ticker's average, \
+and a ticker whose features are all blank gets no score.
+- If the panel also has the company events: earn_text_age and days_since_earnings count \
+from the same announcement and can differ by a day or two, because the two sources date a \
+filing differently around weekends and late filings. Use one of them, not their difference.
+- The hindsight rule applies with more force here than anywhere: take the direction of a \
+signal from its mechanism, as it would have been argued before the dev period (good news \
+that prices take in slowly, hype that disappoints later), and do not turn a sign around \
+because dev disagreed.
+"""
+
 # The text on each group of columns (agent/column_groups.py), by the name of its switch.
-GROUP_RULES = {"fundamentals": FUNDAMENTALS_RULES, "events": EVENTS_RULES}
+GROUP_RULES = {
+    "fundamentals": FUNDAMENTALS_RULES,
+    "events": EVENTS_RULES,
+    "announcements": ANNOUNCEMENTS_RULES,
+}
 
 # Added when the researcher is shown the library (--recall).
 RECALL_RULES = f"""

@@ -43,7 +43,7 @@ UNIVERSE_NOTES = {
 
 # Groups of columns a session can add to the price panel, each behind a switch
 # of its name in AgentConfig (see agent/column_groups.py for what they are).
-COLUMN_GROUPS = ("fundamentals", "events")
+COLUMN_GROUPS = ("fundamentals", "events", "announcements")
 
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
@@ -206,6 +206,10 @@ class AgentConfig:
     # The same for company events, insider trades and industries (see
     # data/events.py). The two combine.
     events: bool = False
+    # The same for the scores a language model gave the companies' press
+    # releases (see data/announcements.py). Read the warning there before
+    # trusting a result that rests on them.
+    announcements: bool = False
     baseline: bool = True
     demo: bool = False
     quiet: bool = False

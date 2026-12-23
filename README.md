@@ -10,7 +10,7 @@ Read-only research. Nothing here places trades.
 ```
 data/          download, cache, check and load daily prices (Yahoo, or Sharadar for a larger list),
                and company financials, company events and insider trades as they were known
-               on each day (Sharadar)
+               on each day (Sharadar), and company announcements from the SEC
 referee/       locked splits, the sealed test period, evaluate(), look-ahead checks, paired tests
 baselines/     buy-and-hold, equal-weight, 12-1 momentum
 agent/         the LLM researcher and its auditor: tools, guard hooks, budget, ranked report
@@ -740,6 +740,123 @@ Things to know:
   several insiders at once and for the drift after results, and weaker in large, heavily
   traded companies than in small ones.
 
+### Company announcements, scored by a language model
+
+Events are a date and a code. The text behind them is public too: when a company announces
+its quarterly results it files the press release with the SEC, on form 8-K, and the SEC's
+EDGAR site gives it away. Three commands turn those texts into numbers per stock and day.
+The texts are free; the scoring uses a Claude model, so it costs usage or money once.
+
+```bash
+# 0. Once: the SEC asks who is downloading. Put your name and email in .env:
+#      SEC_USER_AGENT=Your Name you@example.com
+# 1. Download the results announcements of the stocks in the Sharadar cache (hours; it can
+#    be stopped and started again, and goes on where it was):
+python -m data.edgar
+python -m data.edgar --status                     # what is downloaded and scored so far
+# 2. Look before you spend anything:
+python -m agent.text_scoring --show 3             # three texts exactly as the model is sent them
+python -m agent.text_scoring --check-hiding 200   # are names and years really hidden?
+python -m agent.text_scoring --estimate           # how many texts, tokens and dollars
+# 3. Score them (asks before it starts; can be stopped and started again):
+python -m agent.text_scoring
+# 4. Build the daily table next to the prices, and use it:
+python -m data.edgar --build
+python -m agent.run --goal "..." --announcements --workdir runs/texts1
+```
+
+Try the whole chain on a small piece first: `python -m data.edgar --limit 20`, then
+`--show 3`, `--check-hiding 20` and `python -m agent.text_scoring --limit 20`.
+
+**What is scored, and how.** Every text gets the same fixed instruction
+(`data.announcements.PROMPT`) and the model answers with five whole numbers:
+
+| Score | Range | What it is |
+|---|---|---|
+| tone | -2 to 2 | how good or bad the news is for the company, as the text tells it |
+| surprise | -2 to 2 | results against what the company or the market expected, as far as the text says |
+| outlook | -2 to 2 | what the company says about the time ahead |
+| hype | 0 to 2 | promotional language beyond what the figures in the text support |
+| risk | 0 to 2 | problems named: write-offs, lawsuits, restatements, doubts about funding |
+
+This is a fixed step, not an agent: the model has no tools, does not see the other texts, and
+its answer is checked and saved as it is, never repaired. An answer that is not five numbers
+in range is asked for once more and otherwise left out. The scores are stored under the model,
+the version of the instruction and the length of text shown, so another model or a changed
+instruction starts a new set and never mixes with the old one.
+
+**The warning that comes with these numbers.** The model that reads a press release of 2015
+was trained on text written years later. If it recognises the company and the quarter, it may
+score the text knowing how things went on, and a backtest would then look better than the
+signal is ([Glasserman and Lin, 2023](https://arxiv.org/abs/2309.17322) measured this). So
+before a text is sent, the company's names (present and former, from the SEC and from
+Sharadar), its stock symbols, links, phone numbers and every calendar year are replaced:
+"Acme Holdings (NASDAQ: ACME) reported 2017 revenue" becomes "the Company ([symbol]) reported
+year T revenue". Tables of figures are left out. That reduces the problem and does not remove
+it: a well-known company can be recognised from what it sells, and a brand that is in neither
+source's records (a nickname, a product) stays visible. `--check-hiding` counts how often a
+name or a year still shows, with examples. **Only announcements published after the scoring
+model's training ended are free of this doubt.** With the default split that is the sealed test
+period at the earliest, not dev or validation. The researcher is told, the auditor is told to
+treat any result that rests on these columns as a standing concern, and the report says so
+wherever the columns were available.
+
+**The daily table** (`data.announcements.COLUMNS`; `--build` writes `announcements.parquet`
+and, behind the seal, `announcements_test.parquet`):
+
+| Column | Meaning |
+|---|---|
+| `earn_text_tone`, `earn_text_surprise`, `earn_text_outlook`, `earn_text_hype`, `earn_text_risk` | the five scores of the company's latest results announcement |
+| `earn_text_tone_change` | its tone minus the tone of the results announcement before it (blank if that was more than 135 days earlier or has no score) |
+| `earn_text_age` | calendar days since it was filed |
+| `news_text_tone`, `news_text_outlook`, `news_text_risk`, `news_text_count` | only with `--kinds earnings,other`: means over the other press releases of the last 30 days, and how many there were |
+
+- **A row dated t uses only announcements with an SEC filing date before t**, the same rule
+  as for the financials. Most results come out after the close or before the open, so the
+  market's first reaction is over by the time a score appears; what is left to find is slow.
+  The build checks the finished table by hiding later announcements and building it again.
+- **Results scores are used for 120 days**, then blank. If the latest results announcement
+  had no press release that could be scored, the scores are blank (they do not fall back to
+  the quarter before) and `earn_text_age` is still counted.
+- **Only while a stock is on the tradable list**, and from 265 days before it joins, so
+  that the first rows already know the last results and the one before.
+- **Results announcements only by default** (item 2.02 of form 8-K, about four a year per
+  company). `--kinds earnings,other` on all three commands adds every other 8-K with a press
+  release, several times as many texts.
+
+**Size and cost.** For about 1,500 stocks since 2007 expect on the order of 120,000 results
+announcements. `--estimate` prints the number for your cache before anything is sent, and
+the job prints what the first 50 texts really took and what the rest will at that rate. With
+the default model (`claude-haiku-5-5`) expect tens of dollars at list prices; the larger
+models cost twenty to forty times as much (`--model`). With an API key in `.env` it is billed
+per token; without one it runs on the Claude login of this machine and counts against that
+plan's usage limits. When a limit is reached the job stops and says so; run it again later.
+`--max-usd` and `--limit` cap one run.
+
+**Stopping and going on.** Everything collected is in one file,
+`data/raw/edgar/announcements.sqlite`, apart from the price cache: lists of filings, texts
+and scores, each saved the moment it arrives. Ctrl-C loses at most the piece in hand, and
+nothing is downloaded or paid for twice. One command at a time writes to the file. A rebuild
+of the price cache (`python -m data.sharadar`) removes the daily table, because it belongs to
+one set of prices, and keeps the archive: `python -m data.edgar` then fetches what the new
+prices need and `--build` makes the table again without scoring anything twice.
+`python -m data.edgar --refresh` looks for announcements filed since the last download.
+
+What this does not do:
+
+- **Press releases only.** Not the call with analysts, not the annual report, not news
+  written by others. An 8-K that only attaches slides, or whose press release is a PDF or a
+  picture, has no text here and its scores are blank.
+- **One SEC number per ticker.** Sharadar's ticker list gives one. A company that was
+  reorganised under a new legal entity has its earlier filings under the old number, and
+  they are not found.
+- **The filing day, not the hour.** A release filed before the open is used a day later
+  than it could be. That is the safe side.
+- **Not checked against real filings at scale.** The reader of the SEC's formats is tested on
+  made-up filings in the real layout and on the live list of filings of five companies. The
+  SEC refuses downloads of the texts themselves without a real name and email, so run the
+  20-announcement trial above and look at `--show` before the long download.
+
 ## Baselines
 
 `python -m baselines.run` scores three reference strategies on the validation split
@@ -789,6 +906,11 @@ A research result is interesting only if it beats these on the same split.
 - **Events are coarse and public.** See
   [Company events and insider trades](#company-events-and-insider-trades): a date and a code
   without text, used from the day after the filing, and industries that are mostly today's.
+- **Announcement scores come from a model that may know the future.** See
+  [Company announcements, scored by a language model](#company-announcements-scored-by-a-language-model):
+  names and years are hidden from it, which reduces the problem and does not remove it. A
+  result that rests on those columns is a hypothesis until it holds on announcements from
+  after the scoring model's training.
 - **Costs are simple.** A flat cost per dollar traded. No market impact, no borrow fees on shorts,
   no interest on cash, zero risk-free rate.
 - **Yahoo data.** Free, good enough for research, occasionally wrong. Run the checks.

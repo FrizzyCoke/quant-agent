@@ -441,6 +441,7 @@ function dataLine(study) {
   if (d.list) bits.push("a list that changes over time");
   if (d.fundamentals) bits.push("with company financials");
   if (d.events) bits.push("with company events");
+  if (d.announcements) bits.push("with announcement scores");
   return bits.join(", ") || "data not recorded by the session";
 }
 

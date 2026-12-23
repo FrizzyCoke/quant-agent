@@ -338,6 +338,8 @@ class ResearchTools:
             filled = tradable[columns].notna().mean() if len(tradable) else {}
             label = group.spec.label
             note = f"{group.spec.note} " if group.spec.note else ""
+            if group.spec.caution:
+                note += f"{group.spec.caution} "
             lines.append(
                 f"{label[0].upper()}{label[1:]}: {len(columns)} more columns on the same rows. "
                 f"{group.rule}. Source: {group.source.rstrip('.')}. "

@@ -438,8 +438,8 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
         raise ValueError(
             f"{run_id} was made on exactly the data this command selects, so training it again "
             "would only repeat its result. A rerun is for new data: build the new price cache "
-            "first, or give the --universe, --tickers, --start, --fundamentals or --events of "
-            "the data to test on."
+            "first, or give the --universe, --tickers, --start, --fundamentals, --events or "
+            "--announcements of the data to test on."
         )
     console.say(f"[harness] rerun of {run_id} from {source.workdir}, unchanged")
     console.say(f"[harness] data: {session.backend.name}")
@@ -872,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
                     "existing report was left as it is. Either the prices were downloaded "
                     "again since, or the runs were made by an earlier version of the code, or "
                     "the session used another --universe, --tickers, --start, --fundamentals, "
-                    "--events or --demo: in "
+                    "--events, --announcements or --demo: in "
                     "that last case, give the same flags. Results on other data cannot be "
                     "compared, so a new session is the way forward; it keeps the old report "
                     "as report_earlier_data.md."

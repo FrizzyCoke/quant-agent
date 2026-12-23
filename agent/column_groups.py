@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from data.announcements import HINDSIGHT_NOTE
+
 from .config import COLUMN_GROUPS
 
 
@@ -54,6 +56,9 @@ class GroupSpec:
     default_source: str
     # A sentence for the description of the data, after the rule and the source.
     note: str = ""
+    # A standing doubt about the whole group, for whoever reads a result made
+    # with it: shown with the description of the data and in the report.
+    caution: str = ""
 
 
 SPECS: dict[str, GroupSpec] = {
@@ -84,6 +89,21 @@ SPECS: dict[str, GroupSpec] = {
             build="python -m data.sharadar --add-events",
             demo_source="simulated filings and insider trades (not real companies)",
             default_source="company filings in the price cache",
+        ),
+        GroupSpec(
+            key="announcements",
+            label="announcement scores",
+            examples=(
+                "the tone, surprise, outlook, hype and risk a language model read in each "
+                "company's latest results press release, as known on each day"
+            ),
+            module="data.announcements",
+            has="has_announcements",
+            load="load_announcements",
+            build="python -m data.edgar --build",
+            demo_source="simulated scores (no text was read and no model was asked)",
+            default_source="company press releases scored by a language model",
+            caution=HINDSIGHT_NOTE + ".",
         ),
     )
 }

@@ -1017,9 +1017,10 @@ def column_group_lines(session: Session) -> list[str]:
             lines.append(f"- {label}: not used.")
             continue
         group = active[key]
+        caution = f" **Caution.** {spec.caution}" if spec.caution else ""
         lines.append(
             f"- {label}: available to strategies, next to prices and volume. {group.rule}. "
-            f"Source: {group.source.rstrip('.')}."
+            f"Source: {group.source.rstrip('.')}.{caution}"
         )
     return lines
 

@@ -184,10 +184,47 @@ lightgbm gets the blank as it is, which is fine. Insider amounts in dollars used
 which mostly measure the size of the company.
 """
 
+# Added to "How the result was produced" when the panel has the announcement scores.
+ANNOUNCEMENTS = """\
+- prices also has scores of company announcements as columns ({columns}). The harness, not \
+the strategy, decides what a row holds. {rule}. So reading such a column on its own row, or \
+on earlier rows of the same ticker, is not look-ahead by date. The numbers themselves are \
+another matter. Each is a whole number that a language model gave after reading the \
+company's press release, with the company's name, its symbol and every calendar year hidden: \
+tone, surprise and outlook from -2 to 2, hype and risk from 0 to 2. Source: {source}. That \
+model was trained on text written after most of these announcements. It may have recognised \
+a company and its quarter in spite of the hiding and scored the text knowing what followed, \
+and no check of the harness can see that: the replay checks cover dates, not what the scorer \
+knew. Only announcements published after that model's training ended are free of this doubt, \
+and the periods scored here are almost certainly before it.
+"""
+
+# Added to the list of where to look, in the same case.
+ANNOUNCEMENTS_CHECKS = """\
+- Announcement scores in the features (any column that begins earn_text_ or news_text_). \
+This is a standing concern under leakage, however clean the code is: give leakage at least \
+"concern" for any strategy whose result rests on these columns, say so in the summary, and \
+say how much rests on them (are they the only features, or a few among price features; does \
+the case file show the same idea without them). It is not a "fail" by itself. Make it worse \
+when the signal looks like the scorer's hindsight more than like news: a direction that has \
+no argument except that it did well, a result much stronger than such coarse scores could \
+plausibly give, or a result that holds in the early periods and fades towards the latest one \
+(the scorer knows older events best).
+- The scores used as if they stayed fresh: a text of three months ago weighted like one of \
+yesterday (no use of earn_text_age), or blank scores left in a feature without a decision. \
+What becomes of a blank depends on the model: linear, ridge, lasso, elasticnet, mlp and \
+custom models get the median of the day, lightgbm gets the blank as it is, and a signal \
+leaves the feature out and gives no score to a ticker whose features are all blank.
+"""
+
 # What the auditor is told of each group of columns (agent/column_groups.py), by the name of
 # its switch: how the columns came about, and where to look.
-GROUP_NOTES = {"fundamentals": FUNDAMENTALS, "events": EVENTS}
-GROUP_CHECKS = {"fundamentals": FUNDAMENTALS_CHECKS, "events": EVENTS_CHECKS}
+GROUP_NOTES = {"fundamentals": FUNDAMENTALS, "events": EVENTS, "announcements": ANNOUNCEMENTS}
+GROUP_CHECKS = {
+    "fundamentals": FUNDAMENTALS_CHECKS,
+    "events": EVENTS_CHECKS,
+    "announcements": ANNOUNCEMENTS_CHECKS,
+}
 
 
 def system_prompt(session: Session) -> str:

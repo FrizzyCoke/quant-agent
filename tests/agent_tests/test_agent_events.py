@@ -308,12 +308,12 @@ def test_the_auditor_and_the_report_are_told_too(rich):
 
 def test_every_group_has_its_texts_and_its_switch_everywhere():
     """What a new group of columns needs, so that a third one is not half added."""
-    assert tuple(SPECS) == COLUMN_GROUPS == ("fundamentals", "events")
+    assert tuple(SPECS) == COLUMN_GROUPS == ("fundamentals", "events", "announcements")
     assert set(GROUP_RULES) == set(auditor.GROUP_NOTES) == set(auditor.GROUP_CHECKS) == set(SPECS)
     for key, spec in SPECS.items():
         assert LAYOUT["data"][key][0] == key and FLAG_FIELDS[key] == key
         assert getattr(make_config_defaults(), key) is False
-        assert callable(getattr(store, spec.has)) and f"--add-{key}" in spec.build
+        assert callable(getattr(store, spec.has)) and spec.build.startswith("python -m data.")
         for text in (GROUP_RULES[key], auditor.GROUP_NOTES[key]):
             assert "{columns}" in text and "{rule}" in text and "{source}" in text
     assert labels(["events", "fundamentals"]) == "company financials and company events"

@@ -59,7 +59,7 @@ LAYOUT: dict[str | None, dict[str, tuple[str, str]]] = {
         "universe": ("universe", _TEXT),
         "tickers": ("tickers", _NAMES),
         "start": ("start", _TEXT),
-        # One switch per group of columns: fundamentals, events.
+        # One switch per group of columns: fundamentals, events, announcements.
         **{key: (key, _SWITCH) for key in COLUMN_GROUPS},
     },
     "audit": {

@@ -1220,10 +1220,12 @@ def build_table(
     }
     filled = panel[listed].notna().mean() if listed.any() else panel.notna().mean() * 0.0
     open_scores = with_score[with_score["kind"].isin(kinds) & (with_score["filed"] < TEST_START)]
+    model = scorer.split("/")[0]
     summary = {
-        "source": SOURCE,
+        # Shown wherever the columns are described: prompt, auditor, report.
+        "source": f"{SOURCE}, each scored by the language model {model}",
         "scorer": scorer,
-        "model": scorer.split("/")[0],
+        "model": model,
         "prompt_version": rules.PROMPT_VERSION,
         "kinds": list(kinds),
         "columns": list(panel.columns),

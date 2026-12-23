@@ -345,6 +345,7 @@ def _dataset(sessions: list[dict[str, Any]], tag: str) -> dict[str, Any]:
                 "list": _text(described.get("list"), 300),
                 "fundamentals": bool(described.get("fundamentals")),
                 "events": bool(described.get("events")),
+                "announcements": bool(described.get("announcements")),
                 "splits": described.get("splits"),
             }
     # A log from before sessions described their data: only the settings are known.
@@ -359,6 +360,7 @@ def _dataset(sessions: list[dict[str, Any]], tag: str) -> dict[str, Any]:
                 "first": data.get("start"),
                 "fundamentals": bool(data.get("fundamentals")),
                 "events": bool(data.get("events")),
+                "announcements": bool(data.get("announcements")),
             }
     return {}
 
