@@ -191,7 +191,8 @@ BLEND_SCHEMA = {
                 "equal (default): every kept member the same. fit: weights fitted before each "
                 "period to the kept members' daily returns in earlier periods, none negative, "
                 "pulled half-way to equal. Or an object giving your own weight for each "
-                "member, e.g. {'r003': 2, 'r007': 1}."
+                "member, e.g. {'r003': 2, 'r007': 1}; each needs at least half of an equal "
+                "share, and a run you do not want is left out of members."
             ),
         },
         "normalise": {

@@ -31,7 +31,14 @@ What the harness holds to, whatever the recipe:
 What this cannot do: the researcher picked the pool after seeing every
 member's result on every dev period, the last one included. The last period
 is a fair check of what the harness chose, not of what the researcher chose.
-That part is covered the usual way, by counting every blend as a try.
+A pool can be made to pass: a member that did well early and badly late
+lowers both bars. It has to carry real weight to stand in the pool (stated
+weights have a floor, ``blendmath.MIN_SHARE_OF_EQUAL``), so it costs the
+blend performance, and the auditor is shown every member's record; but the
+check is a test, not a proof. Two more things to know. A recipe that falls
+back had two results on the last period and kept the better, which flatters
+it a little there. And all of this is covered the usual way: every blend is
+counted as a try, and validation is scored once.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ from typing import Any
 import pandas as pd
 
 from .blendmath import (
+    WEIGHT_DECIMALS,
     Period,
     Recipe,
     blend_scores,
@@ -55,7 +63,6 @@ from .blendmath import (
 )
 from .book import MARKET_FILE
 from .config import BLEND_MODEL
-from .interfaces import BackendError
 from .paired import fresh_returns_path, returns_path, stored_returns
 from .periods import breakdown
 from .research_log import RunRecord, fingerprint, latest_baseline, on_data
@@ -112,6 +119,25 @@ def _settings_for_identity(recipe: Recipe, members: dict[str, RunRecord]) -> dic
     if explicit is not None:
         settings["weights"] = [weight for _, weight in pool]
     return settings
+
+
+def _plain_twin(session: Session, recipe: Recipe) -> RunRecord | None:
+    """An earlier blend of this pool that was replaced by the plain mean asked for now.
+
+    Its scores are the ones this request would make, so it answers the request.
+    """
+    for record in on_data(session.log.runs(), session.data_tag()).values():
+        info = blend_info(record)
+        asked = info.get("asked_for") or {}
+        if (
+            record.status == "trained"
+            and info.get("fell_back")
+            and sorted(info.get("members") or []) == sorted(recipe.members)
+            and asked.get("normalise") == recipe.normalise
+            and float(record.smooth_halflife) == recipe.smooth_halflife
+        ):
+            return record
+    return None
 
 
 def _periods(session: Session) -> list[Period]:
@@ -261,7 +287,7 @@ def _score(session: Session, scores: pd.Series, returns_file: Path) -> _Scored:
 
 
 def _rounded(weights: dict[str, float]) -> dict[str, float]:
-    return {name: round(float(weight), 4) for name, weight in weights.items()}
+    return {name: round(float(weight), WEIGHT_DECIMALS) for name, weight in weights.items()}
 
 
 def _validation_scores(
@@ -279,7 +305,7 @@ def _validation_scores(
     for name in used:
         try:
             stored[name] = load_predictions(session, name, "validation")
-        except (OSError, ValueError, KeyError) as exc:
+        except Exception as exc:
             return None, {
                 "ok": False,
                 "error": f"member {name} has no validation scores ({type(exc).__name__})",
@@ -287,7 +313,8 @@ def _validation_scores(
     try:
         scores = blend_scores(stored, [(window, weights)], recipe.normalise)
         scores = smooth_scores(scores, recipe.smooth_halflife).rename("score")
-    except (ValueError, KeyError) as exc:
+    except Exception as exc:
+        # Whatever it is, it must not change what the researcher is told.
         return None, {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:1000]}
     if scores.notna().sum() == 0:
         return None, {"ok": False, "error": "the members have no validation scores in common"}
@@ -334,6 +361,18 @@ def make_blend(session: Session, recipe: Recipe, hypothesis: str = "") -> TrainO
                 "Change the members or the settings to try something new."
             ),
         )
+    twin = _plain_twin(session, recipe) if recipe.plain else None
+    if twin is not None:
+        return TrainOutcome(
+            ok=True,
+            reused=True,
+            record=twin,
+            message=(
+                f"The plain mean of this pool is already on record as {twin.run_id}: the "
+                "recipe asked for there was not ahead of it and was replaced by it. No budget "
+                "used."
+            ),
+        )
     blocked = session.budget.training_blocked_reason()
     if blocked:
         return TrainOutcome(ok=False, message=blocked)
@@ -360,6 +399,11 @@ def make_blend(session: Session, recipe: Recipe, hypothesis: str = "") -> TrainO
             _rounded(weights) == _rounded(plain_weights)
             for weights in [*per_period, for_validation]
         )
+        if is_plain:
+            # Recorded as the plain mean, so scored as exactly that: a weight
+            # that differs in the fifth decimal still reorders tied ranks.
+            per_period = [dict(plain_weights) for _ in periods]
+            for_validation = dict(plain_weights)
 
         def dev_blend(weights_by_period: list[dict[str, float]]) -> pd.Series:
             mixed = blend_scores(
@@ -399,7 +443,11 @@ def make_blend(session: Session, recipe: Recipe, hypothesis: str = "") -> TrainO
         _write_scores(final.scores, out_dir / DEV_PREDICTIONS)
         validation, validation_fit = _validation_scores(session, recipe, for_validation)
         if validation is not None:
-            _write_scores(validation, out_dir / VALIDATION_PREDICTIONS)
+            try:
+                _write_scores(validation, out_dir / VALIDATION_PREDICTIONS)
+            except Exception as exc:
+                (out_dir / VALIDATION_PREDICTIONS).unlink(missing_ok=True)
+                validation_fit = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:1000]}
 
         scored = final.scores.dropna()
         info = {
@@ -438,8 +486,11 @@ def make_blend(session: Session, recipe: Recipe, hypothesis: str = "") -> TrainO
             "validation_fit": validation_fit,
         }
         (out_dir / BLEND_FILE).write_text(json.dumps(info, indent=2), encoding="utf-8")
-    except (BackendError, ValueError, KeyError, OSError) as exc:
+    except Exception as exc:
+        # The run is claimed and paid for by now. Whatever went wrong, it is
+        # logged as a failed run, so that no try goes missing from the count.
         error = f"{type(exc).__name__}: {exc}"[:3000]
+        final = None
         spare.unlink(missing_ok=True)
     train_info["duration_s"] = round(time.monotonic() - started, 1)
 

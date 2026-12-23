@@ -277,6 +277,78 @@ def test_a_blend_not_ahead_of_its_best_member_takes_no_place_on_the_shortlist(se
     assert "## Blends" in report and "NOT CONFIRMED" in report
 
 
+def test_a_member_cannot_be_put_in_the_pool_just_to_lower_the_bars(session):
+    """Three-month momentum did best early and badly in the last period. In the pool with no
+    weight it would become the yardstick and drag the plain mean down, and the two long
+    lookbacks would pass both checks with unchanged scores."""
+    tools = ResearchTools(session)
+    used = session.budget.runs_used
+    for decoy in (0, 0.001, 0.2):
+        result = asyncio.run(
+            tools.blend(
+                {
+                    "members": ["r002", "r003", "r004"],
+                    "weights": {"r002": 1, "r003": 1, "r004": decoy},
+                    "hypothesis": "h",
+                }
+            )
+        )
+        text = result["content"][0]["text"]
+        assert result.get("is_error"), text
+        assert "leave it out of members" in text or "left out of members" in text
+    assert session.budget.runs_used == used and len(session.log.runs()) == 5
+    # Without the decoy the same two are measured against the better of them, and fail.
+    record = make_blend(session, recipe(session, members=["r002", "r003"]), "the long two").record
+    assert info(record)["best_member"] == "r002" and not confirmed(record)
+
+
+def test_the_plain_mean_a_recipe_fell_back_to_is_not_paid_for_twice(session):
+    fell = make_blend(session, recipe(session, top_k=2), "the best two").record
+    assert info(fell)["fell_back"]
+    used = session.budget.runs_used
+    outcome = make_blend(session, recipe(session), "all four, plainly")
+    assert outcome.ok and outcome.reused and outcome.record.run_id == fell.run_id
+    assert "No budget used" in outcome.message and session.budget.runs_used == used
+    # Another scale or smoothing is another blend.
+    other = make_blend(session, recipe(session, normalise="zscore"), "z-scores")
+    assert other.ok and not other.reused
+
+
+def test_a_blend_that_breaks_after_it_was_paid_for_is_logged_as_a_failed_run(session, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("the solver gave up")
+
+    monkeypatch.setattr(blend_module, "compositions", broken)
+    used = session.budget.runs_used
+    outcome = make_blend(session, recipe(session, weights="fit"), "fitted")
+    assert not outcome.ok and "the solver gave up" in outcome.message
+    record = session.log.runs()["r006"]
+    assert record.status == "failed" and record.model == BLEND_MODEL and not record.evaluated
+    assert session.budget.runs_used == used + 1  # the try is counted, and it is on record
+    assert "r006" in build_report(session)
+    assert not list(session.config.returns_dir.glob("r006*"))
+
+
+def test_a_failure_while_building_validation_scores_never_reaches_the_researcher(
+    session, monkeypatch
+):
+    real = blend_module.blend_scores
+
+    def broken_on_validation(members, weights_by_period, normalise):
+        if len(weights_by_period) == 1:  # the single validation window
+            raise RuntimeError("something unexpected")
+        return real(members, weights_by_period, normalise)
+
+    monkeypatch.setattr(blend_module, "blend_scores", broken_on_validation)
+    tools = ResearchTools(session)
+    result = asyncio.run(tools.blend({"members": POOL, "hypothesis": "h"}))
+    text = result["content"][0]["text"]
+    assert not result.get("is_error") and "something unexpected" not in text
+    record = session.log.runs()["r006"]
+    assert record.evaluated and record.train["validation_fit"]["ok"] is False
+    assert "something unexpected" in record.train["validation_fit"]["error"]
+
+
 def test_a_confirmed_blend_can_be_shortlisted_and_scored_on_validation(session):
     record = make_blend(session, recipe(session), "all four").record
     cfg = session.config

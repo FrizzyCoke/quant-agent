@@ -244,6 +244,12 @@ def _settings(record: RunRecord) -> str:
 
 
 # --- one run ------------------------------------------------------------------------------
+def _label(record: RunRecord) -> str:
+    if record.blend is not None:
+        return "its members' labels"  # a blend fits nothing itself
+    return f"{record.target}, {record.horizon}-day horizon" if record.target else ""
+
+
 def _run_entry(
     session: Session,
     record: RunRecord,
@@ -274,7 +280,7 @@ def _run_entry(
         "model": record.model,
         "strategy": Path(record.strategy_file or "").name,
         "settings": _settings(record),
-        "label": f"{record.target}, {record.horizon}-day horizon" if record.target else "",
+        "label": _label(record),
         "hypothesis": _text(record.hypothesis),
         "features": [_text(f, 60) for f in (record.train.get("features") or [])[:MAX_FEATURES]],
         "error": _text((record.error or "").strip().splitlines()[0], 300) if record.error else "",

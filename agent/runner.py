@@ -136,8 +136,15 @@ _BLOCKED_EVENTS = frozenset(
         "os.forkpty",
         "os.startfile",
         "pty.spawn",
+        "_winapi.CreateProcess",
     }
 )
+
+
+def _no_new_process(*_args: Any, **_kwargs: Any) -> None:
+    raise PermissionError("sandbox: starting a process is blocked in strategy runs")
+
+
 _ALLOWED_SOCKET_EVENTS = frozenset({"socket.__new__", "socket.gethostname"})
 # Events whose path arguments must stay inside the writable directories.
 _PATH_WRITE_EVENTS = frozenset(
@@ -207,6 +214,16 @@ class SandboxGuard:
 
     def install(self) -> None:
         sys.addaudithook(self._hook)
+        # multiprocessing's "spawn" and "forkserver" start their children
+        # through this function, which raises no audit event. Nothing in a
+        # training run needs a second process, and one started this way would
+        # run without the guard.
+        try:
+            import _posixsubprocess
+
+            _posixsubprocess.fork_exec = _no_new_process
+        except ImportError:
+            pass  # Windows: process creation there raises _winapi.CreateProcess
         self.active = True
 
     def _hook(self, event: str, args: tuple[Any, ...]) -> None:
@@ -753,12 +770,13 @@ def day_numbers(index: pd.MultiIndex) -> np.ndarray:
     """For each row, the number of its day among the days of the block it is in.
 
     0 for the rows of the earliest day, 1 for the next day that has rows, and
-    so on. This is what a custom model is told about time: which rows belong
-    to the same day, and which days come later. It needs the first for a loss
-    or a layer that works across the stocks of one day, and the second to
-    hold out the last days of its window instead of random rows. The numbers
-    start again at 0 in every block, so they do not say where in history the
-    block lies.
+    so on. This is what a custom model's ``fit`` is told about time: which
+    rows belong to the same day, and which days come later. It needs the first
+    for a loss or a layer that works across the stocks of one day, and the
+    second to hold out the last days of its window instead of random rows.
+    The numbers count from the start of the fit window, so the largest one is
+    the length of that window in days, which the number of rows gave away
+    already. They say nothing else about where in history the window lies.
     """
     codes, _ = pd.factorize(index.get_level_values("date"), sort=True)
     return codes.astype("int64")
@@ -982,6 +1000,41 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
             return {"days": day_numbers(rows.index)}
         return {}
 
+    def predicted(estimator: Any, rows: pd.DataFrame) -> np.ndarray:
+        """What ``estimator`` predicts for a block of rows, one value per row.
+
+        A built-in model scores a row from that row. A custom model is the
+        researcher's code and could do anything with the block it is handed,
+        so it is never handed a block: it is asked for one day at a time, in
+        date order, with the rows of that day only. Whatever it computes
+        across the rows it sees is then across the stocks of one day, and
+        what it remembers from call to call is the past. The scores of a day
+        cannot depend on a later day, whatever the model does.
+        """
+        inputs = model_input(rows)
+        if not custom:
+            values = np.asarray(estimator.predict(inputs), dtype=float).ravel()
+            if values.shape[0] != len(rows):
+                raise StrategyError("predict must return one value per row")
+            return values
+        numbers = day_numbers(rows.index)
+        order = np.argsort(numbers, kind="stable")
+        edges = np.flatnonzero(np.diff(numbers[order], prepend=-1))
+        wants = wants_days(estimator.predict)
+        values = np.full(len(rows), np.nan)
+        for first, last in zip(edges, [*edges[1:], len(order)], strict=True):
+            at = order[first:last]
+            # A model that asks for days here is told the truth: one day, numbered 0.
+            extra = {"days": np.zeros(len(at), dtype="int64")} if wants else {}
+            day_values = np.asarray(estimator.predict(inputs[at], **extra), dtype=float).ravel()
+            if day_values.shape[0] != len(at):
+                raise StrategyError(
+                    "predict must return one value per row (it is called once per day, with "
+                    "the rows of that day)"
+                )
+            values[at] = day_values
+        return values
+
     def fit_model(fit_until: pd.Timestamp) -> Fitted:
         """Fit on train_start..fit_until, with labels from that window only.
 
@@ -1015,16 +1068,9 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         if estimator is None:
             scores = signal_scores(feature_rows, params)
         else:
-            predicted = np.asarray(
-                estimator.predict(
-                    model_input(feature_rows), **about_days(estimator.predict, feature_rows)
-                ),
-                dtype=float,
-            )
-            if predicted.ravel().shape[0] != len(feature_rows):
-                raise StrategyError("predict must return one value per row")
+            values = predicted(estimator, feature_rows)
             # No features that day for that ticker means no opinion, not a guess.
-            scores = pd.Series(predicted.ravel(), index=feature_rows.index, name="score").where(
+            scores = pd.Series(values, index=feature_rows.index, name="score").where(
                 feature_rows.notna().any(axis=1)
             )
         scores = scores.replace([np.inf, -np.inf], np.nan)
@@ -1110,12 +1156,7 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         fit_scores = signal_scores(fitted.x_all, params)
         importance = {k: float(v) for k, v in (params.get("weights") or {}).items()}
     else:
-        fitted_values = np.asarray(
-            fitted.estimator.predict(
-                model_input(fitted.x_used), **about_days(fitted.estimator.predict, fitted.x_used)
-            ),
-            dtype=float,
-        ).ravel()
+        fitted_values = predicted(fitted.estimator, fitted.x_used)
         fit_scores = pd.Series(fitted_values, index=fitted.x_used.index, name="score")
         importance = feature_importance(fitted.estimator, names)
     train_ic, ic_days = daily_rank_ic(fit_scores, fitted.outcome)

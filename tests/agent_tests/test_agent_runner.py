@@ -265,6 +265,16 @@ attempt("dns", lambda: socket.getaddrinfo("example.com", 80))
 attempt("urlopen", lambda: urllib.request.urlopen("http://127.0.0.1:9/", timeout=1))
 attempt("subprocess", lambda: subprocess.run(["echo", "hi"]))
 attempt("os_system", lambda: os.system("echo hi"))
+
+def spawn_a_worker():
+    # The way a PyTorch data loader starts workers when told to spawn them:
+    # no fork, and no audit event on the way.
+    import multiprocessing
+    worker = multiprocessing.get_context("spawn").Process(target=print, args=("hi",))
+    worker.start()
+    worker.join()
+
+attempt("spawn_process", spawn_a_worker)
 attempt("read_stdlib", lambda: Path(os.__file__).read_text())
 attempt("read_private", lambda: (private / "notes.txt").read_text())
 attempt("write_shared_tmp", lambda: (shared_tmp / "agent_guard_probe.txt").write_text("x"))
@@ -304,7 +314,7 @@ def test_sandbox_guard_blocks_at_run_time(tmp_path):
     for label, verdict in seen.items():
         expected = "ALLOWED" if label in allowed else "BLOCKED"
         assert verdict == expected, f"{label}: {verdict}\n{done.stdout}\n{done.stderr}"
-    assert len(seen) == (22 if Path("/proc/self/status").exists() else 20)
+    assert len(seen) == (23 if Path("/proc/self/status").exists() else 21)
     assert secret.read_text() == "secret"
     assert not (tmp_path / "state" / "evil.txt").exists()
     assert not (tmp_path / "state" / "moved.txt").exists()
