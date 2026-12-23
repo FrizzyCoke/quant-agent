@@ -26,7 +26,14 @@ from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
 from .column_groups import SPECS
 from .keepgoing import report_lines as search_lines
-from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
+from .library import (
+    EarlierSearch,
+    ablation_here_count,
+    earlier_search,
+    earlier_way_note,
+    sources,
+    was_shown,
+)
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_test, tries_tested, typical_lead_error
 from .rerun import reruns_by_run
@@ -633,6 +640,48 @@ def _earlier_research(session: Session, search: EarlierSearch | None) -> str | N
     return text
 
 
+def _ablation_line(
+    session: Session, tries: list[RunRecord], baseline: RunRecord | None, dev_days: int | None
+) -> str | None:
+    """The variants the ablation report scored on dev, and what they do to the count of tries.
+
+    None of them is in a table of this report: a variant is a run trained
+    again with a group of inputs scrambled (``agent/ablation.py``), it cannot
+    be picked, and no researcher saw it. But a table of them is made to
+    choose the inputs of a search, which is a choice made on dev.
+    """
+    search = earlier_search(session, dev_days)
+    here = search.ablation_here if search is not None else ablation_here_count(session)
+    before = search.ablation_earlier if search is not None else 0
+    if not here + before:
+        return None
+    where = []
+    if here:
+        where.append(f"{here} in this workspace on this data")
+    if before:
+        where.append(f"{before} in earlier research on file in the library")
+    runs = search.total if search is not None else len(tries)
+    total = runs + here + before
+    if search is not None:
+        allowance = search.allowance_with_ablation
+    else:
+        allowance = luck_allowance(total, dev_days, typical_lead_error(session, tries, baseline))
+    text = (
+        f"- Input comparisons: `python -m agent.ablation` scored {here + before} variant(s) of "
+        f"a run on dev, each with a group of inputs scrambled ({', '.join(where)}). None of "
+        "them could be picked or shortlisted and no researcher was shown them, so they are not "
+        "among the tries counted above. If the inputs of this search were chosen from such a "
+        f"table, they are tries all the same: with them, {total} configurations have been "
+        "scored on dev over these years"
+    )
+    if allowance is not None:
+        text += (
+            f", and the best of {total} with no real edge lands about {allowance:.2f} Sharpe "
+            "above the typical one"
+        )
+    return text + "."
+
+
 def _trust_section(
     session: Session,
     order: list[RunRecord],
@@ -738,6 +787,9 @@ def _trust_section(
     research = _earlier_research(session, earlier_search(session, dev_days))
     if research:
         lines.append(research)
+    ablated = _ablation_line(session, tries, baseline, dev_days)
+    if ablated:
+        lines.append(ablated)
     # This workspace's own runs on other data are part of that research when
     # the library could place them. The rest are counted here as before.
     on_file = session.memory.own_run_ids() if session.memory is not None else set()

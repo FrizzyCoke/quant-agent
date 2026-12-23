@@ -5,7 +5,8 @@ drivers. The features were built apart; this is the session that uses them
 at once: a buy-only book, a search that keeps going over two rounds, the
 company financials, events and announcement scores in one strategy file, a
 model the researcher wrote itself, a blend, other trade rules, then the one
-look at validation and the audit.
+look at validation and the audit. Afterwards the person asks which of the
+inputs the chosen model leans on (``python -m agent.ablation``).
 
     together_driver.py WORKDIR [real]
 
@@ -15,6 +16,8 @@ at instead of the demo prices (every ticker, all history).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -24,10 +27,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parent)]
 
+from agent import ablation  # noqa: E402
 from agent.keepgoing import render_tried, so_far  # noqa: E402
+from agent.library import attach  # noqa: E402
+from agent.report import build_report  # noqa: E402
 from agent.run import run_research  # noqa: E402
+from agent.session import Session  # noqa: E402
 from agent_tests.helpers import LOOKBACKS, make_config  # noqa: E402
 from agent_tests.mock_anthropic import AUDIT_TOOL, MockAnthropic, last_tool_results  # noqa: E402
+from referee.evaluate import read_log  # noqa: E402
 
 Q = "mcp__quant__"
 
@@ -213,6 +221,46 @@ def audit_script():
     ] * 6
 
 
+def which_inputs_help(cfg, n_events: int) -> dict:
+    """What a person does once the search is done: ask which inputs the chosen model uses.
+
+    The command as they would type it, on the run it picks by itself, for two
+    of the groups. Returns what it did to the workspace as well as what it found.
+    """
+    looks_before = len(read_log())
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+        code = ablation.main(
+            [
+                "--workdir", str(cfg.workdir),
+                "--only", "fundamentals,announcements",
+                "--memory-dir", str(cfg.memory_dir),
+            ]
+        )  # fmt: skip
+    results = sorted((cfg.state_dir / ablation.FOLDER).glob(f"*/{ablation.RESULT_FILE}"))
+    reports = sorted(cfg.workdir.glob("ablation_*.md"))
+    after = Session.create(cfg)
+    attach(after)
+    return {
+        "exit": code,
+        "printed": printed.getvalue(),
+        "result": json.loads(results[0].read_text(encoding="utf-8")) if results else None,
+        "report": reports[0].read_text(encoding="utf-8") if reports else "",
+        "looks": [str(split) for split in read_log().iloc[looks_before:]["split"]],
+        "new_events": [event["kind"] for event in after.log.events()[n_events:]],
+        "runs_after": {
+            run_id: [record.status, record.evaluated, record.validated]
+            for run_id, record in after.log.runs().items()
+        },
+        "files": sorted(
+            str(path.relative_to(cfg.state_dir / ablation.FOLDER))
+            for path in (cfg.state_dir / ablation.FOLDER).rglob("*")
+            if path.is_file()
+        ),
+        "research_report": build_report(after),
+    }
+
+
 def main() -> None:
     workdir = Path(sys.argv[1])
     real = len(sys.argv) > 2 and sys.argv[2] == "real"
@@ -250,6 +298,7 @@ def main() -> None:
     events = session.log.events()
     state = so_far(session.log)
     runs = session.log.runs()
+    asked = which_inputs_help(cfg, n_events=len(events))
     history = cfg.sandbox_dir / "history"
     first = mock.requests[0] if mock.requests else {}
     audit_first = mock.audit_requests[0] if mock.audit_requests else {}
@@ -307,6 +356,7 @@ def main() -> None:
             json.loads(path.read_text(encoding="utf-8"))
             for path in cfg.memory_dir.glob("workspaces/*.json")
         ],
+        "ablation": asked,
     }
     print("E2E_SUMMARY " + json.dumps(summary, default=str))
 

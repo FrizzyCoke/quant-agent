@@ -648,6 +648,29 @@ def _earlier_research_lines(search: SearchRecord, run_id: str) -> list[str]:
     ]
 
 
+def _ablation_lines(search: SearchRecord) -> list[str]:
+    """The variants the ablation report scored on dev, which no table here shows."""
+    earlier = search.earlier
+    if earlier is None or not earlier.ablation:
+        return []
+    total = earlier.total + earlier.ablation
+    allowance = (
+        f", and the best of {total} with no edge lands about "
+        f"{earlier.allowance_with_ablation:.2f} Sharpe above the typical one"
+        if earlier.allowance_with_ablation is not None
+        else ""
+    )
+    return [
+        f"- Input comparisons: {earlier.ablation} more configuration(s) were scored on dev by "
+        "the ablation report: a run trained again with one group of inputs scrambled, to see "
+        f"which inputs it leans on ({earlier.ablation_here} in this workspace on this data, "
+        f"{earlier.ablation_earlier} in earlier research). None of them could be picked and no "
+        "researcher saw them, so they are not in the table below and not in the figures above. "
+        "They bear on this run if the person chose which inputs the session got from such a "
+        f"report, which the log cannot tell. Counted in, that is {total} tries{allowance}."
+    ]
+
+
 @dataclass
 class Case:
     """Everything the auditor is given about one run."""
@@ -827,6 +850,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
     lines.append(f"- Validation: {noise.text}.")
     lines += _dev_noise_lines(search, record.run_id)
     lines += _earlier_research_lines(search, record.run_id)
+    lines += _ablation_lines(search)
 
     rank = f"{search.dev_rank} of {search.tries}" if search.dev_rank else "not ranked"
     lines += [

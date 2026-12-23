@@ -431,6 +431,56 @@ def _validation_phase(
     return summary
 
 
+def dev_job(
+    session: Session,
+    *,
+    prices_path: Path,
+    strategy_path: Path,
+    out_dir: Path,
+    model: str,
+    params: dict[str, Any],
+    target: str,
+    horizon: int,
+    smooth_halflife: float,
+) -> dict[str, Any]:
+    """The job file of the dev phase of a training run: what the runner is told.
+
+    One place says what a training process gets, so that whatever trains a
+    configuration again (the ablation report, ``agent/ablation.py``) trains
+    it the way ``train`` did: the same periods, the same seed, the same places
+    out of reach.
+    """
+    return {
+        "phase": "dev",
+        "prices_path": str(prices_path),
+        "strategy_path": str(strategy_path),
+        "out_dir": str(out_dir),
+        "model": model,
+        "params": params,
+        "target": target,
+        "horizon": horizon,
+        "smooth_halflife": smooth_halflife,
+        "seed": 0,
+        "n_jobs": max(1, min(4, os.cpu_count() or 1)),
+        "splits": {
+            "train_start": session.splits.train_start,
+            "fit_end": session.splits.fit_end,
+            "dev_start": session.splits.dev_start,
+            "train_end": session.splits.train_end,
+            "validation_start": session.splits.validation_start,
+            "validation_end": session.splits.validation_end,
+        },
+        # The periods each phase walks through. A model is fitted for every
+        # one of them, on what came before it.
+        "periods": {
+            "dev": [period._asdict() for period in session.dev_periods()],
+            "validation": [period._asdict() for period in session.validation_periods()],
+        },
+        "protected_dirs": [str(p) for p in session.protected_dirs()],
+        "private_dirs": [str(p) for p in _private_dirs()],
+    }
+
+
 def train(session: Session, request: TrainRequest, source: str | None = None) -> TrainOutcome:
     """Train one configuration and record it. Blocking; call from a worker thread.
 
@@ -504,36 +554,17 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     run_id, out_dir = _claim_run_dir(session)
     snapshot = out_dir / "strategy.py"
     snapshot.write_text(source, encoding="utf-8")
-    n_jobs = max(1, min(4, os.cpu_count() or 1))
-    job = {
-        "phase": "dev",
-        "prices_path": str(prices_path),
-        "strategy_path": str(snapshot),
-        "out_dir": str(out_dir),
-        "model": request.model,
-        "params": params,
-        "target": request.target,
-        "horizon": request.horizon,
-        "smooth_halflife": smooth,
-        "seed": 0,
-        "n_jobs": n_jobs,
-        "splits": {
-            "train_start": session.splits.train_start,
-            "fit_end": session.splits.fit_end,
-            "dev_start": session.splits.dev_start,
-            "train_end": session.splits.train_end,
-            "validation_start": session.splits.validation_start,
-            "validation_end": session.splits.validation_end,
-        },
-        # The periods each phase walks through. A model is fitted for every
-        # one of them, on what came before it.
-        "periods": {
-            "dev": [period._asdict() for period in session.dev_periods()],
-            "validation": [period._asdict() for period in session.validation_periods()],
-        },
-        "protected_dirs": [str(p) for p in session.protected_dirs()],
-        "private_dirs": [str(p) for p in _private_dirs()],
-    }
+    job = dev_job(
+        session,
+        prices_path=prices_path,
+        strategy_path=snapshot,
+        out_dir=out_dir,
+        model=request.model,
+        params=params,
+        target=request.target,
+        horizon=request.horizon,
+        smooth_halflife=smooth,
+    )
     seed = ticker_seed(session, source)
 
     if not request.baseline:
@@ -753,6 +784,7 @@ __all__ = [
     "TrainOutcome",
     "TrainRequest",
     "allow_training",
+    "dev_job",
     "ensure_baseline",
     "evaluate_run",
     "load_predictions",

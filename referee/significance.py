@@ -39,6 +39,11 @@ covariances between each day and the few days after it. With independent
 normal returns and no benchmark it reduces to the textbook formula of Lo
 (2002), ``sqrt((1 + sharpe**2 / 2) / n)``.
 
+``average_lead_test``
+    One strategy against the average of several others: the first test, for
+    a comparison that was repeated (the same model retrained on several
+    scrambled copies of an input, say). With one other it is the first test.
+
 The second test cannot be done with a formula, because it needs the luck of
 all candidates at once. It redraws the history many times in blocks of
 consecutive days (a circular block bootstrap), taking the same days for every
@@ -213,6 +218,70 @@ def sharpe_lead_test(returns, benchmark=None, *, lags: int | None = None) -> dic
 def lead_needed(se: float, p_value: float = 0.05) -> float:
     """The lead that would just reach ``p_value`` in ``sharpe_lead_test``, given its ``se``."""
     return _NORMAL.inv_cdf(1.0 - p_value) * se
+
+
+def average_lead_test(returns, others, *, lags: int | None = None) -> dict:
+    """Test whether a strategy's Sharpe ratio is above the average of several others'.
+
+    For a comparison that was repeated: one strategy on the one side, and on
+    the other the same alternative made several times over, each with a
+    different random draw. The lead is the strategy's Sharpe ratio minus the
+    mean of the others' Sharpe ratios, and its standard error is built like
+    that of ``sharpe_lead_test``, from the day-by-day difference between the
+    strategy's influence and the mean of the others' influences. Averaging
+    over the repeats takes out part of what the random draw adds, which a
+    single repeat cannot do.
+
+    ``others`` is a sequence of daily return series over the same days as
+    ``returns``. With a single one the result equals
+    ``sharpe_lead_test(returns, others[0])``.
+
+    Returns the keys of ``sharpe_lead_test``, where ``benchmark_sharpe`` and
+    ``correlation`` are means over the others, with three more: ``n_others``,
+    ``leads`` (the lead over each of the others, in the order given) and
+    ``p_two_sided`` (how often a gap at least this large, in either
+    direction, would be seen if the two sides were in truth equally good).
+
+    Raises ValueError as ``sharpe_lead_test`` does, and when ``others`` is
+    empty or every one of them is the same series as ``returns``.
+    """
+    others = list(others)
+    if not others:
+        raise ValueError("there is nothing to compare the returns with")
+    a = None
+    arrays = []
+    for other in others:
+        a, b = _paired(returns, other)
+        arrays.append(b)
+    sharpe = _sharpe(a)
+    bases = [_sharpe(b) for b in arrays]
+    influence = _influence(a) - np.mean([_influence(b) for b in arrays], axis=0)
+    lead = sharpe - float(np.mean(bases))
+    n = len(a)
+    used = hac_lags(n) if lags is None else max(0, min(int(lags), n - 1))
+    se = math.sqrt(long_run_variance(influence, used) / n)
+    if se < _NO_VARIATION:
+        raise ValueError("the return series are the same, so there is nothing to test")
+
+    year = math.sqrt(TRADING_DAYS_PER_YEAR)
+    tstat = lead / se
+    half_width = _NORMAL.inv_cdf(0.975) * se
+    return {
+        "n_days": n,
+        "lags": used,
+        "n_others": len(arrays),
+        "sharpe": sharpe * year,
+        "benchmark_sharpe": float(np.mean(bases)) * year,
+        "lead": lead * year,
+        "leads": [(sharpe - base) * year for base in bases],
+        "se": se * year,
+        "tstat": tstat,
+        "p_value": 1.0 - _NORMAL.cdf(tstat),
+        "p_two_sided": 2.0 * (1.0 - _NORMAL.cdf(abs(tstat))),
+        "ci_low": (lead - half_width) * year,
+        "ci_high": (lead + half_width) * year,
+        "correlation": float(np.mean([np.corrcoef(a, b)[0, 1] for b in arrays])),
+    }
 
 
 # --- the best of several against a benchmark ---------------------------------

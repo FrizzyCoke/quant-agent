@@ -48,6 +48,13 @@ scores the best few configurations on validation, once each, has a second model 
 writes a report: that shortlist, a verdict on each entry, a paired test of each entry against the
 baseline that says whether its lead is more than luck, and every configuration tried.
 
+Once a search is done, `python -m agent.ablation --workdir <workspace>` shows which of the input
+groups (financials, events, insider trades, industries, announcement scores) the chosen model
+really leans on: it trains the run again with one group scrambled at a time and reports how far
+the dev result falls, with a paired test that says whether the fall is more than noise. Dev only,
+and every scored variant is counted as a try. See
+[Which inputs help](agent/README.md#which-inputs-help-the-ablation-report).
+
 A session is **buy-only** unless told otherwise: a strategy buys the best fifth of its ranking,
 keeps a stock until it has left the best two fifths, puts the same amount in each, and never
 sells short. The bar it has to beat is the market itself: every stock on the list held in equal

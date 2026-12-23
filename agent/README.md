@@ -1515,6 +1515,128 @@ referee changes. It takes the universe, tickers, start, label horizon and
 training timeout from `settings.toml`, like a research session, and
 `--universe`, `--tickers` and `--start` override them.
 
+## Which inputs help: the ablation report
+
+A session can be given company financials, events and insider trades, and
+announcement scores. Whether the model you ended up with leans on any of them
+is a question the research report cannot answer. This command answers it for
+one run:
+
+```bash
+python -m agent.ablation --workdir runs/financials1            # the run a shortlist would put first
+python -m agent.ablation --workdir runs/financials1 --run r014
+python -m agent.ablation --workdir runs/financials1 --only fundamentals,announcements
+python -m agent.ablation --workdir runs/financials1 --repeats 3   # three scrambles per group, averaged
+```
+
+(In PowerShell the same lines, with `runs\financials1`.) It calls no language
+model and costs no usage. It writes `ablation_<run>.md` in the workspace and
+prints one line per group.
+
+**What it does.** In deep-learning terms it is an ablation with retraining,
+by permuting the inputs. The run is trained again from scratch on dev, once
+as it was (the control) and once per group with that group *scrambled*: on
+every day, each company is handed the values another company had on that day
+(all columns of the group together, from the same other company, and the same
+one for as long as both are listed). The columns keep their names, types,
+blanks and spread, so the code runs exactly as before, but they no longer say
+anything about the company they sit on. Each variant is then scored by the
+referee on **dev**, period by period, like any run. The groups are the three
+switches, with the events switch told apart into its three kinds of data:
+
+| Group | Columns |
+|---|---|
+| `fundamentals` | the company financials |
+| `events` | filings and the reaction to earnings |
+| `insiders` | the `insider_*` columns |
+| `industries` | `sector`, `industry` |
+| `announcements` | the announcement scores |
+| `all` | all of the above at once: what the extra data is worth together |
+
+Prices are never scrambled: they are also what the result is measured on.
+
+**Two measures per group.** *What you would trade*: the Sharpe ratio after
+costs of the book the run is traded as (buy-only, or its own trade rules).
+*How well the scores rank all stocks*: the same scores as a plain long-short
+book over every stock, before costs, with the rank IC. The second uses the
+whole ranking and not only the fifth that is bought, so it sees a change more
+sharply; the first is the one that pays.
+
+**Is a fall more than noise?** The control and a variant trade nearly the
+same book on the same days, so their daily returns are compared day by day
+(the paired test of `referee.significance`, here as `average_lead_test`).
+That gives a standard error for the fall that is far smaller than the
+uncertainty of either Sharpe ratio alone. Each fall gets a p-value, and the
+p-values of all rows and both measures are corrected together (Holm), so
+asking about six groups does not produce a finding by itself. A group is said
+to **help** or **hurt** only when a corrected p-value is 0.05 or below;
+otherwise the line reads **no clear effect** and says how small a fall could
+have been told from zero. **Not used** means the scores did not change by a
+single digit: the strategy code does not read those columns. Such a group is
+not scored at all.
+
+How well that noise figure holds was measured on made-up data (16 simulated
+markets, one group carrying a real signal, three groups pure noise, a ridge
+model that reads all four): the real group was found in 16 of 16; of the 48
+noise groups, 1 was called a finding, and before the correction 7 of 96
+single tests passed the usual 5% line where 5 are expected. So the noise
+figure is a little too small, because it does not contain the luck of the one
+scramble that was drawn. `--repeats 3` draws three, trains three times as
+often, and averages that luck out; the report then shows each draw.
+
+**Dev only, and counted.** The command never fits or scores anything on
+validation or on the sealed test period: it runs the dev phase of the training
+process and asks the referee for dev. A scrambled variant is not a run. It is
+not in the log's list of runs, cannot be evaluated again, blended, shortlisted
+or audited, and nothing about it is ever shown to a researcher, `--recall`
+included. But a table made to decide which inputs the next search gets is a
+choice made on dev, the same kind of tuning as trying another model. So every
+variant that was scored is recorded as a count (never its result) in the
+research log, carried into the [library](#the-library-one-count-of-tries-across-workspaces),
+and reported: the research report gets an *Input comparisons* line with the
+number of tries and the best-of-N luck figure with them counted in, and the
+auditor's brief gets the same. The same variant asked for again (same run,
+group and seed) is read from file: nothing is trained, scored or counted
+twice.
+
+**What kinds of run.** Any trained run with a dev result: a model, a model of
+the researcher's own, a run that trades another run's scores by other rules
+(those rules are used), and a blend. For a blend every member that carries
+weight is trained again and the members are combined with the weights the
+harness chose for each dev period when the blend was made; the weights are
+not chosen again. The control must give back the logged scores exactly, and
+the report says whether it did. If it did not (a model that is not repeatable
+on your machine), every fall is still measured against the control, and the
+report says how far the control is from the log.
+
+**Cost.** One training run on dev per group, plus the control and `all`:
+seven for a run on a session with every group, times the number of members
+for a blend, times `--repeats`. Each is the dev phase only, so a little under
+the time the run took in the session, and the same memory as a training run
+there. The command prints an estimate first. One scrambled copy of the price
+table is on disk at a time (in `state/ablation/<run>/data`, deleted after its
+training run). Ctrl+C keeps what is finished, and the same command carries
+on. It refuses to start while a search that keeps going holds the workspace.
+`--train-timeout`, `--settings` and `--memory-dir` are as for a session; the
+data settings (universe, start, switches, book) are read from the log of the
+session that made the run, not from `settings.toml`.
+
+**What it cannot tell.**
+
+- "No clear effect" is not "useless". On three dev periods a fall of a few
+  tenths of a Sharpe ratio can hide in the noise.
+- Groups can stand in for each other: if two carry the same information,
+  each can go without loss. The `all` line is the guard against reading that
+  as "neither is needed".
+- It is about one model. The researcher wrote this model with all the inputs
+  in front of it; a search that never had a group might have found another.
+- The scrambled columns are still there as noise to be ignored, so a fall is
+  if anything a little overstated compared with a model that never had them.
+- A fall without the announcement scores can be the scoring model's
+  hindsight, not skill (see [Announcement scores](#announcement-scores)).
+- It is a dev result. Dropping a group because of it is tuning on dev, and
+  only validation says whether the leaner search is better.
+
 ## Tests
 
 ```bash
@@ -1666,6 +1788,10 @@ looks, in the library, exactly like one that held up. That is on purpose: "it
 failed on validation" is a validation result, and a researcher that was told
 would be tuning on validation one session at a time.
 
+It also keeps, per dataset, how many variants the
+[ablation report](#which-inputs-help-the-ablation-report) scored on dev: a
+count only, for your report and the auditor, never shown to a researcher.
+
 What code cannot close: what you do next is informed by validation. Which run
 you rerun, whether you start another session, and above all what you write in
 `--goal` all reach the researcher. Keep validation outcomes out of the goal.
@@ -1772,6 +1898,7 @@ not take it out of the library: the tries were made either way.
 | `budget.py` | Run and dollar caps, cost from token usage. |
 | `research_log.py` | Append-only log, ranking on dev, the summary the agent reads (dev results only). |
 | `report.py` | The markdown report. |
+| `ablation.py` | `python -m agent.ablation`: trains one run again with a group of inputs scrambled at a time and reports how far its dev result falls and whether that is more than noise. Dev only; adds no run; every scored variant is counted as a try. |
 | `sanity.py` | `python -m agent.sanity`: runs the pipeline on a shuffled and a planted copy of the prices, where the right answer is known. Dev only; writes nothing to the real research. |
 | `dashboard.py`, `dashboard_page.html` | `python -m agent.dashboard`: reads workspaces and writes one self-contained page of charts for the human. Scores nothing. |
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |
