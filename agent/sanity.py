@@ -1,0 +1,1255 @@
+"""A sanity check of the whole pipeline: ``python -m agent.sanity``.
+
+A backtest that scores well proves little until the pipeline that scored it
+has been shown to score nothing when there is nothing to find. This command
+does that, and the reverse: it runs the real loader, the real training runs
+and the real referee on two made-up copies of your prices, where the right
+answer is known beforehand.
+
+**The shuffled copy.** On every day, the day's returns are dealt out again
+among the tickers at random, and the prices are rebuilt from them. The dates,
+the tickers, the days each one is listed and the spread of returns on each
+day stay as they are, but which ticker gets which return no longer depends on
+anything that came before. It is the training-on-shuffled-labels test: a
+model may still memorise its training rows, and every score on dev has to
+come out at about zero. A score that does not is information from the future
+reaching the scores through the code.
+
+**The planted copy.** The shuffled copy again, with three columns of random
+numbers added that the returns are made to follow:
+
+* ``sanity_modest`` moves the return two days later a little, about as much
+  as a real edge could. Two days later is the first return a score can earn
+  (the referee trades at the next close). It has to be found, at the strength
+  it was planted with.
+* ``sanity_early`` moves the return of the very next day, which is over
+  before the referee's trade. It predicts well and has to earn nothing. If it
+  earns, something is a day ahead of itself.
+* ``sanity_loud`` moves the return two days later far more than any real
+  signal does, which is what a column that knows the future looks like. It
+  has to be found, by the models too, and the referee's alarm has to ring.
+
+In between, three strategies that cheat in known ways (tomorrow's price,
+statistics over the whole history, the level of an adjusted price) are sent
+in and have to be refused.
+
+What it leaves alone. Nothing after the end of dev is in either copy: the
+prices are cut there before anything is computed, so the validation years
+and the sealed test are never scored, fitted on or looked at. The copies
+live in a folder of their own with a price cache and a workspace of their
+own, so the referee's evaluation log, the research logs and the library of
+the real research do not hear of it, and no run here counts as a try.
+
+What it cannot see. Both copies are made from prices, so a column of real
+data that is dated wrongly (a report stamped with a day before it was
+public) is outside this check: shuffling the returns takes its advantage
+away. That is for the loader of each kind of data to prove. And it checks
+the code as it is today: run it again after the code changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import shutil
+import sys
+import time
+import warnings
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .config import DEFAULT_UNIVERSE, MAX_HORIZON, UNIVERSE_CHOICES, AgentConfig
+from .interfaces import Backend, BackendError, load_backend
+from .session import Session
+from .settings import SettingsError, find_settings, load_settings
+
+DEFAULT_WORKDIR = Path("sanity_check")
+MARKER = ".sanity_check"  # a folder this command made, and may clear
+REPORT_FILE, RESULT_FILE = "report.md", "result.json"
+
+# --- the planted columns -------------------------------------------------------
+MODEST, EARLY, LOUD = "sanity_modest", "sanity_early", "sanity_loud"
+PLANTED_COLUMNS = (MODEST, EARLY, LOUD)
+# Trading days between a column's value and the return it moves. The referee
+# pays a score dated t the return of day t+2, so 2 is the first lag that can
+# be earned and 1 is one day too early.
+LAG = {MODEST: 2, EARLY: 1, LOUD: 2}
+# How strongly each is planted: the daily rank IC of the column with the
+# return it moves. The modest one is sized by the Sharpe ratio it gives a
+# book of this many tickers, so that it stays under the referee's tripwire
+# (4 before costs) whatever the size of the universe. The loud one is above
+# the IC tripwire (0.10) on purpose and the early one below it.
+MODEST_SHARPE = 2.5
+MODEST_IC_CAP = 0.05
+EARLY_IC = 0.05
+LOUD_IC = 0.20
+# The modest column moves slowly, like a real characteristic: each day it
+# keeps this share of the day before. The other two are new every day, which
+# is what makes them sharp about timing: a day off and nothing is left.
+MODEST_PERSISTENCE = 0.97
+# No return below this, so that a rebuilt price stays above zero.
+MIN_RETURN = -0.9999
+MIN_NAMES = 5  # tickers a day needs for a rank IC, as in the referee
+
+# --- reading the results --------------------------------------------------------
+# "About zero" means within this many standard errors, for the IC and for the
+# mean daily return before costs. Where there is nothing to find both are
+# averages of numbers with mean zero that do not depend on each other from day
+# to day, so the t-statistics behave. 3.5 is crossed by chance about once in
+# 2,000 tries.
+ZERO_BAND = 3.5
+# "Found at the planted strength": the pipeline's IC over the IC the planted
+# column really has with the return it moves, measured on the same days.
+FOUND_EXACTLY = (0.9, 1.1)
+# "Found by a model": a model given the loud column among others has to reach
+# this share of that IC.
+FOUND_BY_A_MODEL = 0.5
+# The label horizon of those models, in trading days. The loud column moves
+# one day's return, the one a label of horizon 1 is made of (the return from
+# the close of t+1 to the close of t+2). A model whose labels were a day off
+# in either direction would be taught by the early column or by nothing. The
+# runs on the shuffled copy use the horizon of a research session.
+LEARN_HORIZON = 1
+
+MODEL_CHOICES = ("ridge", "lightgbm", "mlp", "tree")
+
+# --- the strategies that are sent in -------------------------------------------
+_PRICE_FEATURES = """
+def price_features(prices):
+    close = prices["close"]
+    by_ticker = close.groupby(level="ticker")
+    volume = prices["volume"]
+    usual = volume.groupby(level="ticker").transform(lambda s: s.rolling(21).mean())
+    return pd.DataFrame(
+        {
+            "ret_1": close / by_ticker.shift(1) - 1,
+            "ret_5": close / by_ticker.shift(5) - 1,
+            "ret_21": close / by_ticker.shift(21) - 1,
+            "mom_12_1": by_ticker.shift(21) / by_ticker.shift(252) - 1,
+            "range": prices["high"] / prices["low"] - 1,
+            "volume_rel": volume / usual - 1,
+        }
+    )
+"""
+
+HONEST_SOURCE = f'''"""Sanity check: ordinary price and volume features, nothing from the future."""
+import pandas as pd
+
+{_PRICE_FEATURES}
+
+def build_features(prices):
+    return price_features(prices)
+'''
+
+MEMORISER_SOURCE = f'''"""Sanity check: a model that memorises its training rows."""
+import pandas as pd
+from sklearn.tree import DecisionTreeRegressor
+
+{_PRICE_FEATURES}
+
+def build_features(prices):
+    return price_features(prices)
+
+
+def build_model(params):
+    return DecisionTreeRegressor(min_samples_leaf=5, random_state=0)
+'''
+
+CHEAT_TOMORROW = '''"""Sanity check, a cheat: the return of the days after."""
+
+
+def build_features(prices):
+    close = prices["close"].groupby(level="ticker")
+    return (close.shift(-2) / close.shift(-1) - 1).rename("future_return").to_frame()
+'''
+
+CHEAT_WHOLE_HISTORY = '''"""Sanity check, a cheat: scaled with statistics of the whole history."""
+
+
+def build_features(prices):
+    change = prices["close"].groupby(level="ticker").pct_change()
+    whole = change.groupby(level="ticker")
+    scaled = (change - whole.transform("mean")) / whole.transform("std")
+    return scaled.rename("scaled_by_all_history").to_frame()
+'''
+
+CHEAT_PRICE_LEVEL = '''"""Sanity check, a cheat: how high the adjusted close stands."""
+
+
+def build_features(prices):
+    return prices["close"].rename("price_level").to_frame()
+'''
+
+
+def planted_source(column: str) -> str:
+    """A strategy whose only feature is one planted column, as it stands."""
+    return f'''"""Sanity check: reads the planted column {column} and nothing else."""
+
+
+def build_features(prices):
+    return prices[["{column}"]]
+'''
+
+
+PLANTED_MODEL_SOURCE = f'''"""Sanity check: two planted columns among ordinary features."""
+import pandas as pd
+
+{_PRICE_FEATURES}
+
+def build_features(prices):
+    return pd.concat([prices[["{LOUD}", "{EARLY}"]], price_features(prices)], axis=1)
+'''
+
+
+# --- the two copies of the prices ----------------------------------------------
+class Grid:
+    """The panel's rows laid out as a table of days by tickers.
+
+    Everything here is arithmetic on such tables. ``wide`` puts a column of
+    the panel on the table and ``long`` reads a table back into the order of
+    the panel's rows.
+    """
+
+    def __init__(self, index: pd.MultiIndex) -> None:
+        row_days = index.get_level_values("date")
+        row_tickers = index.get_level_values("ticker")
+        self.days = pd.DatetimeIndex(row_days.unique()).sort_values()
+        self.tickers = pd.Index(row_tickers.unique()).sort_values()
+        self.rows = (self.days.get_indexer(row_days), self.tickers.get_indexer(row_tickers))
+        self.shape = (len(self.days), len(self.tickers))
+
+    def wide(self, values: Any, fill: Any = np.nan, dtype: Any = "float64") -> np.ndarray:
+        table = np.full(self.shape, fill, dtype=dtype)
+        table[self.rows] = np.asarray(values, dtype=dtype)
+        return table
+
+    def long(self, table: np.ndarray) -> np.ndarray:
+        return table[self.rows]
+
+
+def _later(table: np.ndarray, days: int) -> np.ndarray:
+    """``table`` moved ``days`` rows down: row t holds what was in row t - days."""
+    out = np.full_like(table, np.nan, dtype="float64")
+    if days < len(table):
+        out[days:] = table[: len(table) - days]
+    return out
+
+
+def daily_returns(close: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Close-to-close returns on the grid: (returns, where there is one, where the price is good).
+
+    A return runs from the ticker's last good price, so the move across a
+    missing bar lands on the day the price comes back, as the referee books
+    it. The first price of a ticker has no return.
+    """
+    good = np.isfinite(close) & (close > 0)
+    marks = pd.DataFrame(np.where(good, close, np.nan)).ffill().to_numpy()
+    before = _later(marks, 1)
+    has = good & np.isfinite(before)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        returns = np.where(has, close / before - 1.0, np.nan)
+    return returns, has, good
+
+
+def shuffle_each_day(returns: np.ndarray, has: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Deal each day's returns out again among the tickers that have one that day."""
+    out = np.full_like(returns, np.nan)
+    for day in range(len(returns)):
+        where = np.flatnonzero(has[day])
+        if len(where):
+            out[day, where] = returns[day, rng.permutation(where)]
+    return out
+
+
+def closes_from(
+    close: np.ndarray, good: np.ndarray, has: np.ndarray, returns: np.ndarray
+) -> np.ndarray:
+    """Prices that start at each ticker's own first price and follow ``returns``."""
+    with np.errstate(invalid="ignore"):
+        growth = np.where(has, np.log1p(np.maximum(returns, MIN_RETURN)), 0.0)
+    path = np.exp(np.cumsum(growth, axis=0))
+    first_row = good.argmax(axis=0)
+    first = close[first_row, np.arange(close.shape[1])]
+    return np.where(good, first[None, :] * path, close)
+
+
+def panel_with(prices: pd.DataFrame, grid: Grid, close: np.ndarray) -> pd.DataFrame:
+    """The panel with its closes replaced, and each bar moved with its close.
+
+    Open, high and low keep their distance to the close of their own bar.
+    Volume, the tradable flag and every other column stay as they are.
+    """
+    old = prices["close"].to_numpy(dtype="float64")
+    new = grid.long(close)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        factor = np.where(np.isfinite(old) & (old > 0), new / old, 1.0)
+    out = prices.copy()
+    for column in ("open", "high", "low"):
+        if column in out.columns:
+            out[column] = out[column].to_numpy(dtype="float64") * factor
+    out["close"] = new
+    return out
+
+
+def _allowed(prices: pd.DataFrame, grid: Grid) -> np.ndarray:
+    """Where a ticker may be held: its tradable days, or every day it has a row."""
+    if "in_universe" in prices.columns:
+        return grid.wide(prices["in_universe"].to_numpy(dtype=bool), fill=False, dtype=bool)
+    return grid.wide(np.ones(len(prices), dtype=bool), fill=False, dtype=bool)
+
+
+def _spread(returns: np.ndarray) -> np.ndarray:
+    """How far apart the tickers' returns lie on each day: half the 16th-to-84th percentile gap."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        low, high = np.nanpercentile(returns, [16, 84], axis=1)
+    return np.nan_to_num((high - low) / 2.0)
+
+
+def daily_rank_correlation(left: np.ndarray, right: np.ndarray, use: np.ndarray) -> np.ndarray:
+    """Per day, the rank correlation across tickers of two tables, on the cells of ``use``.
+
+    NaN for a day with fewer than ``MIN_NAMES`` cells or no spread in either table.
+    """
+    use = use & np.isfinite(left) & np.isfinite(right)
+    a = pd.DataFrame(np.where(use, left, np.nan)).rank(axis=1).to_numpy()
+    b = pd.DataFrame(np.where(use, right, np.nan)).rank(axis=1).to_numpy()
+    count = use.sum(axis=1)
+    with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        a = a - np.nanmean(a, axis=1, keepdims=True)
+        b = b - np.nanmean(b, axis=1, keepdims=True)
+        covariance = np.nansum(a * b, axis=1)
+        scale = np.sqrt(np.nansum(a * a, axis=1) * np.nansum(b * b, axis=1))
+        return np.where((scale > 0) & (count >= MIN_NAMES), covariance / scale, np.nan)
+
+
+def mean_and_tstat(values: np.ndarray) -> tuple[float, float, int]:
+    """Mean of the values that are numbers, its t-statistic, and how many there are."""
+    values = values[np.isfinite(values)]
+    n = len(values)
+    if n < 2:
+        return (float(values.mean()) if n else math.nan), math.nan, n
+    mean, spread = float(values.mean()), float(values.std(ddof=1))
+    return mean, (mean / (spread / math.sqrt(n)) if spread > 1e-12 else math.nan), n
+
+
+def planted_ic(
+    close: np.ndarray,
+    column: np.ndarray,
+    allowed: np.ndarray,
+    lag: int,
+    days: np.ndarray | None = None,
+) -> tuple[float, float, int]:
+    """The daily rank IC a column really has with the return ``lag`` days later.
+
+    Computed from the prices alone, without the pipeline: this is what there
+    is to find. Among the tickers that may be held on the day and have a
+    price, as the referee counts. ``days`` picks the rows (days) to use.
+    Returns (mean, t-statistic, number of days).
+    """
+    good = np.isfinite(close) & (close > 0)
+    # As the referee books it: a position is marked at the last good price, so
+    # a missing bar, or a stock that has stopped trading, is a return of zero.
+    marks = pd.DataFrame(np.where(good, close, np.nan)).ffill().to_numpy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        returns = marks / _later(marks, 1) - 1.0
+    outcome = np.full_like(returns, np.nan)
+    if lag < len(returns):
+        outcome[: len(returns) - lag] = returns[lag:]
+    daily = daily_rank_correlation(column, outcome, allowed & good)
+    if days is not None:
+        daily = daily[days]
+    return mean_and_tstat(daily)
+
+
+@dataclass
+class Worlds:
+    """The two copies of the prices, and what was planted in the second."""
+
+    shuffled: pd.DataFrame
+    planted: pd.DataFrame
+    columns: pd.DataFrame  # the planted columns, on the rows of the panel
+    targets: dict[str, float]  # the IC each column was planted to have
+    names_per_day: float
+
+
+def modest_target(names_per_day: float) -> float:
+    """The IC that gives a rank-weighted book of this many tickers a Sharpe of ``MODEST_SHARPE``."""
+    breadth = max(names_per_day, 1.0) * 252.0
+    return min(MODEST_IC_CAP, MODEST_SHARPE / math.sqrt(breadth))
+
+
+def _random_columns(shape: tuple[int, int], rng: np.random.Generator) -> dict[str, np.ndarray]:
+    keep = MODEST_PERSISTENCE
+    slow = np.empty(shape)
+    slow[0] = rng.standard_normal(shape[1])
+    for day in range(1, shape[0]):
+        slow[day] = keep * slow[day - 1] + math.sqrt(1 - keep * keep) * rng.standard_normal(
+            shape[1]
+        )
+    return {MODEST: slow, EARLY: rng.standard_normal(shape), LOUD: rng.standard_normal(shape)}
+
+
+def _plant(
+    returns: np.ndarray,
+    has: np.ndarray,
+    columns: dict[str, np.ndarray],
+    strength: dict[str, float],
+) -> np.ndarray:
+    """``returns`` with each column's push added ``LAG`` days after the column's value.
+
+    The push is in units of the day's spread of returns, so that a column is
+    as strong in a quiet year as in a wild one.
+    """
+    push = np.zeros_like(returns)
+    for name, values in columns.items():
+        push += strength[name] * np.nan_to_num(_later(values, LAG[name]))
+    with np.errstate(invalid="ignore"):
+        moved = returns + _spread(returns)[:, None] * push
+        return np.where(has, np.maximum(moved, MIN_RETURN), np.nan)
+
+
+def make_worlds(prices: pd.DataFrame, seed: int = 0) -> Worlds:
+    """The shuffled copy and the planted copy of a price panel.
+
+    ``prices`` is the panel as the loader returns it: indexed by (date,
+    ticker), sorted, with open, high, low, close and volume, and
+    ``in_universe`` when the stock list changes over time. The same seed
+    gives the same copies.
+    """
+    rng = np.random.default_rng(seed)
+    grid = Grid(prices.index)
+    close = grid.wide(prices["close"].to_numpy(dtype="float64"))
+    returns, has, good = daily_returns(close)
+    dealt = shuffle_each_day(returns, has, rng)
+    shuffled = panel_with(prices, grid, closes_from(close, good, has, dealt))
+
+    present = grid.wide(np.ones(len(prices), dtype=bool), fill=False, dtype=bool)
+    allowed = _allowed(prices, grid)
+    names_per_day = float((allowed & good).sum(axis=1).mean())
+    targets = {MODEST: modest_target(names_per_day), EARLY: EARLY_IC, LOUD: LOUD_IC}
+    # A column is seen only on the rows the panel has, so it moves returns only from there.
+    columns = {
+        name: np.where(present, values, np.nan)
+        for name, values in _random_columns(grid.shape, rng).items()
+    }
+    # One trial to learn how much IC a unit of push gives on these returns
+    # (their tails decide), read off the loud column, where it is clearest.
+    trial = closes_from(close, good, has, _plant(dealt, has, columns, targets))
+    measured, _, _ = planted_ic(trial, columns[LOUD], allowed, LAG[LOUD])
+    scale = targets[LOUD] / measured if measured and measured > 0 else 1.0
+    strength = {name: target * scale for name, target in targets.items()}
+    planted_close = closes_from(close, good, has, _plant(dealt, has, columns, strength))
+    planted = panel_with(prices, grid, planted_close)
+    seen = pd.DataFrame(
+        {name: grid.long(values) for name, values in columns.items()}, index=prices.index
+    ).astype("float64")
+    return Worlds(shuffled, planted, seen, targets, names_per_day)
+
+
+# --- running the pipeline on a copy --------------------------------------------
+@contextlib.contextmanager
+def data_dir(path: Path | None) -> Iterator[None]:
+    """Point the data layer and the referee at another price cache for a while.
+
+    With ``None`` nothing is changed, and whatever is changed inside is put
+    back afterwards (the demo points the data layer at a cache of its own).
+    """
+    from data import store
+
+    before = os.environ.get(store.DATA_DIR_ENV_VAR)
+    if path is not None:
+        os.environ[store.DATA_DIR_ENV_VAR] = str(path)
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(store.DATA_DIR_ENV_VAR, None)
+        else:
+            os.environ[store.DATA_DIR_ENV_VAR] = before
+
+
+def write_cache(
+    directory: Path, prices: pd.DataFrame, extra: pd.DataFrame | None, meta: dict[str, Any]
+) -> None:
+    """Write a copy as a price cache of its own, in the layout the loader reads.
+
+    The planted columns go where further columns of data go in a real cache:
+    the file of the company financials, which a session joins to the prices
+    row for row.
+    """
+    from data import store
+
+    store.save_prices(prices, directory)
+    if extra is not None:
+        store.save_fundamentals(extra, directory)
+    (directory / store.META_FILE).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+@dataclass
+class Check:
+    """One thing that was run, what had to happen and what did."""
+
+    group: str  # "shuffled", "cheats" or "planted"
+    name: str
+    expect: str  # "zero", "refused", "found", "alarm" or "learned"
+    happened: str = "error"  # "scored", "refused" (by a look-ahead guard) or "error"
+    verdict: str = "error"  # "pass", "fail" or "error" (could not be run)
+    detail: str = ""
+    run_id: str | None = None
+    ic: float | None = None
+    ic_tstat: float | None = None
+    sharpe_gross: float | None = None
+    gross_tstat: float | None = None
+    train_ic: float | None = None
+    planted_ic: float | None = None  # what there was to find
+    share_found: float | None = None
+    flagged: bool | None = None  # the referee called the result invalid
+    seconds: float = 0.0
+
+
+@dataclass
+class Task:
+    """A strategy to send in, and what is expected of it."""
+
+    group: str
+    name: str
+    expect: str
+    source: str
+    model: str = "signal"
+    smooth_halflife: float = 0.0
+    column: str | None = None  # the planted column the result is compared with
+    needs: str | None = None  # the model choice it belongs to, if any
+    horizon: int | None = None  # label horizon in days; None: the session's
+
+
+def tasks(models: tuple[str, ...]) -> list[Task]:
+    """Everything the check runs, in order."""
+    from .training import BASELINE_SOURCE
+
+    listed = [
+        Task("shuffled", "12-1 momentum, no fitting", "zero", BASELINE_SOURCE),
+        Task("shuffled", "ridge", "zero", HONEST_SOURCE, "ridge", needs="ridge"),
+        Task(
+            "shuffled",
+            "lightgbm, scores smoothed",
+            "zero",
+            HONEST_SOURCE,
+            "lightgbm",
+            smooth_halflife=5.0,
+            needs="lightgbm",
+        ),
+        Task("shuffled", "neural net (mlp)", "zero", HONEST_SOURCE, "mlp", needs="mlp"),
+        Task(
+            "shuffled",
+            "a tree that memorises (custom model)",
+            "zero",
+            MEMORISER_SOURCE,
+            "custom",
+            needs="tree",
+        ),
+        Task("cheats", "uses the return of the days after", "refused", CHEAT_TOMORROW),
+        Task("cheats", "scales with the whole history", "refused", CHEAT_WHOLE_HISTORY),
+        Task("cheats", "uses the level of the price", "refused", CHEAT_PRICE_LEVEL),
+        Task("planted", "modest signal, read directly", "found", planted_source(MODEST)),
+        Task("planted", "one day too early, read directly", "zero", planted_source(EARLY)),
+        Task("planted", "loud signal, read directly", "alarm", planted_source(LOUD)),
+    ]
+    for task, column in zip(listed[-3:], PLANTED_COLUMNS, strict=True):
+        task.column = column
+    for model, label in (("ridge", "ridge"), ("lightgbm", "lightgbm"), ("mlp", "neural net (mlp)")):
+        listed.append(
+            Task(
+                "planted",
+                f"loud signal, to be learned by {label}",
+                "learned",
+                PLANTED_MODEL_SOURCE,
+                model,
+                column=LOUD,
+                needs=model,
+                horizon=LEARN_HORIZON,
+            )
+        )
+    return [task for task in listed if task.needs is None or task.needs in models]
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _is_guard(error: str) -> bool:
+    """Whether a refusal came from one of the look-ahead guards."""
+    text = error.lower()
+    return "look-ahead" in text or "price level" in text
+
+
+def run_task(session: Session, task: Task, number: int) -> Check:
+    """Send one strategy through a training run and the referee, on dev only.
+
+    This and ``open_session`` are the two places that touch the pipeline:
+    the same ``train`` and ``evaluate_run`` a research session calls.
+    """
+    from .training import RequestError, StrategyError, TrainRequest, evaluate_run, train
+
+    check = Check(task.group, task.name, task.expect)
+    started = time.monotonic()
+    relative = f"strategies/sanity_{number:02d}.py"
+    path = session.config.sandbox_dir / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(task.source, encoding="utf-8")
+    request = TrainRequest(
+        strategy_file=relative,
+        model=task.model,
+        horizon=task.horizon or session.config.horizon,
+        smooth_halflife=task.smooth_halflife,
+        hypothesis=f"sanity check: {task.group}, {task.name}",
+    )
+    try:
+        outcome = train(session, request)
+        if outcome.record is not None:
+            check.run_id = outcome.record.run_id
+            check.train_ic = _number(outcome.record.train.get("train_ic"))
+        if not outcome.ok:
+            error = (outcome.record.error if outcome.record else None) or outcome.message
+            check.detail = " ".join(str(error).split())[:400]
+            if "timed out" in check.detail:
+                check.detail += (
+                    ". Give a run more time (train_timeout_s in settings.toml) or leave this "
+                    "model out with --models."
+                )
+            check.happened = "refused" if _is_guard(str(error)) else "error"
+        else:
+            record, _ = evaluate_run(session, outcome.record.run_id)
+            metrics = record.metrics or {}
+            check.ic = _number(metrics.get("ic"))
+            check.ic_tstat = _number(metrics.get("ic_tstat"))
+            check.sharpe_gross = _number(metrics.get("sharpe_gross"))
+            n_days = _number(metrics.get("n_days"))
+            if check.sharpe_gross is not None and n_days:
+                check.gross_tstat = check.sharpe_gross * math.sqrt(n_days / 252.0)
+            check.flagged = metrics.get("valid") is False
+            if check.flagged:
+                check.detail = " ".join("; ".join(map(str, metrics.get("flags") or [])).split())
+            check.happened = "scored"
+    except StrategyError as exc:  # refused before anything ran
+        check.detail = " ".join(str(exc).split())[:400]
+        check.happened = "refused" if _is_guard(str(exc)) else "error"
+    except (RequestError, BackendError, ValueError, KeyError, OSError, RuntimeError) as exc:
+        check.detail = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:400]
+        check.happened = "error"
+    check.seconds = round(time.monotonic() - started, 1)
+    return check
+
+
+def _about_zero(check: Check) -> bool:
+    return (
+        check.ic_tstat is not None
+        and check.gross_tstat is not None
+        and abs(check.ic_tstat) <= ZERO_BAND
+        and abs(check.gross_tstat) <= ZERO_BAND
+    )
+
+
+def judge(check: Check) -> Check:
+    """Turn what happened into a verdict: pass, fail, or error when it could not be run."""
+    happened = check.happened
+    if happened == "error":
+        check.verdict = "error"
+        return check
+    if check.expect == "refused":
+        if happened == "refused":
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = "the guards let it through and it was trained and scored. " + (
+                check.detail or ""
+            )
+        return check
+    if happened == "refused":
+        check.verdict = "error"
+        check.detail = "an honest strategy was refused: " + check.detail
+        return check
+    if check.ic is None or check.ic_tstat is None:
+        check.verdict = "error"
+        check.detail = "the referee returned no IC. " + check.detail
+        return check
+    if check.planted_ic and check.planted_ic > 0:
+        check.share_found = check.ic / check.planted_ic
+
+    if check.expect == "zero":
+        if check.flagged:
+            check.verdict = "fail"
+        elif _about_zero(check):
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = (
+                f"not zero: more than {ZERO_BAND:g} standard errors away. A leak repeats with "
+                "another --seed; a fluke does not."
+            )
+        return check
+    if check.share_found is None:
+        check.verdict = "error"
+        check.detail = "the planted strength could not be measured on these prices"
+        return check
+    low, high = FOUND_EXACTLY
+    exact = low <= check.share_found <= high
+    if check.expect == "found":
+        if check.flagged:
+            check.verdict = "fail"
+            check.detail = "found, but the referee called a modest result invalid. " + check.detail
+        elif exact:
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = (
+                f"the pipeline measured {check.share_found:.0%} of what was planted "
+                f"(expected {low:.0%} to {high:.0%})"
+            )
+    elif check.expect == "alarm":
+        if exact and check.flagged:
+            check.verdict = "pass"
+        elif not exact:
+            check.verdict = "fail"
+            check.detail = (
+                f"the pipeline measured {check.share_found:.0%} of what was planted "
+                f"(expected {low:.0%} to {high:.0%}). " + check.detail
+            )
+        else:
+            check.verdict = "fail"
+            check.detail = "found, but the referee's alarm did not ring"
+    else:  # learned
+        if check.share_found >= FOUND_BY_A_MODEL:
+            check.verdict = "pass"
+        else:
+            check.verdict = "fail"
+            check.detail = (
+                f"the model reached {check.share_found:.0%} of what was planted "
+                f"(needs {FOUND_BY_A_MODEL:.0%}). " + check.detail
+            )
+    return check
+
+
+def open_session(base: AgentConfig, folder: Path, with_columns: bool) -> Session:
+    """A session on the price cache the data layer points at now, in a workspace of its own.
+
+    Called inside ``data_dir``. The library folder is inside ``folder`` too
+    and is never written: only ``agent.run`` files a workspace.
+    """
+    config = AgentConfig(
+        goal="sanity check of the pipeline",
+        workdir=folder / "workspace",
+        memory_dir=folder / "no_library",
+        max_runs=1000,
+        horizon=base.horizon,
+        train_timeout_s=base.train_timeout_s,
+        universe=base.universe,
+        fundamentals=with_columns,
+        baseline=False,
+        audit=False,
+        quiet=True,
+        protected_dirs=list(base.protected_dirs),
+    )
+    return Session.create(config, load_backend())
+
+
+@dataclass
+class Result:
+    """Everything one run of the check found."""
+
+    source: str = ""
+    seed: int = 0
+    tickers: int = 0
+    names_per_day: float = 0.0
+    first_day: str = ""
+    last_day: str = ""
+    dev_start: str = ""
+    dev_end: str = ""
+    periods_note: str = ""
+    horizon: int = MAX_HORIZON
+    targets: dict[str, float] = field(default_factory=dict)
+    planted: dict[str, float] = field(default_factory=dict)  # as measured on dev
+    checks: list[Check] = field(default_factory=list)
+    seconds: float = 0.0
+
+    @property
+    def failed(self) -> list[Check]:
+        return [check for check in self.checks if check.verdict == "fail"]
+
+    @property
+    def errors(self) -> list[Check]:
+        return [check for check in self.checks if check.verdict == "error"]
+
+    @property
+    def passed(self) -> bool:
+        return bool(self.checks) and not self.failed and not self.errors
+
+    @property
+    def smallest_leak(self) -> float | None:
+        """The IC a leak needed to be noticed on the shuffled copy: the band, in IC."""
+        errors = [
+            abs(check.ic / check.ic_tstat)
+            for check in self.checks
+            if check.group == "shuffled" and check.ic and check.ic_tstat
+        ]
+        return ZERO_BAND * max(errors) if errors else None
+
+
+def _say(quiet: bool, text: str) -> None:
+    if not quiet:
+        print(text, flush=True)
+
+
+def _line(check: Check) -> str:
+    """What one check measured, in a line."""
+    parts = []
+    if check.ic is not None:
+        t = "" if check.ic_tstat is None else f" (t {check.ic_tstat:+.1f})"
+        parts.append(f"IC {check.ic:+.4f}{t}")
+    if check.sharpe_gross is not None:
+        t = "" if check.gross_tstat is None else f" (t {check.gross_tstat:+.1f})"
+        parts.append(f"Sharpe before costs {check.sharpe_gross:+.2f}{t}")
+    if check.share_found is not None and check.expect != "zero":
+        parts.append(f"{check.share_found:.0%} of the planted IC {check.planted_ic:.4f}")
+    if check.flagged:
+        parts.append("referee: invalid")
+    if check.happened == "refused":
+        parts.append("refused")
+    return ", ".join(parts)
+
+
+def _prepare(folder: Path) -> None:
+    """An empty folder for a copy: its cache and its workspace. Clears one this command made."""
+    if folder.exists():
+        if not (folder / MARKER).is_file():
+            raise ValueError(
+                f"{folder} exists and was not made by this command, so it is left alone. "
+                "Give another --workdir, or remove the folder yourself."
+            )
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    (folder / MARKER).write_text("made by python -m agent.sanity\n", encoding="utf-8")
+
+
+def _remove_copies(folder: Path) -> None:
+    """Delete the bulky copies of the prices; the code, the scores and the logs stay."""
+    shutil.rmtree(folder / "cache", ignore_errors=True)
+    shutil.rmtree(folder / "workspace" / "state" / "data", ignore_errors=True)
+
+
+def run_sanity(
+    base: AgentConfig,
+    workdir: Path = DEFAULT_WORKDIR,
+    *,
+    seed: int = 0,
+    models: tuple[str, ...] = MODEL_CHOICES,
+    keep_data: bool = False,
+    only: tuple[str, ...] | None = None,
+) -> Result:
+    """Make the two copies of the prices and run every check on them.
+
+    ``base`` says which prices (``demo``, ``universe``, ``tickers``,
+    ``start``) and how a run is trained (``horizon``, ``train_timeout_s``);
+    nothing else of it is used. ``only`` keeps the checks whose name contains
+    one of the given pieces of text.
+    """
+    from data import store
+
+    started = time.monotonic()
+    quiet = base.quiet
+    workdir = Path(workdir).resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    if not (workdir / ".gitignore").exists():
+        (workdir / ".gitignore").write_text("*\n", encoding="utf-8")
+    folders = {name: workdir / name for name in ("shuffled", "planted")}
+    for folder in folders.values():
+        _prepare(folder)
+
+    # The real prices, cut at the end of dev before anything is computed.
+    demo_cache = workdir / "demo_prices" if base.demo else None
+    try:
+        with data_dir(None):
+            backend: Backend = load_backend(demo_cache)
+            prices = backend.load_prices(
+                tickers=base.tickers,
+                start=base.start,
+                end=backend.splits.dev_end,
+                universe=base.universe,
+            )
+            real_meta = {} if backend.synthetic else store.read_meta()
+        if prices.empty:
+            raise BackendError("the data layer returned no prices before the end of dev")
+        days = prices.index.get_level_values("date")
+        result = Result(
+            source=backend.name,
+            seed=seed,
+            tickers=int(prices.index.get_level_values("ticker").nunique()),
+            first_day=days.min().date().isoformat(),
+            last_day=days.max().date().isoformat(),
+            horizon=base.horizon,
+        )
+        _say(
+            quiet,
+            f"[sanity] prices: {backend.name}, {result.tickers} tickers, {result.first_day} to "
+            f"{result.last_day} (cut at the end of dev; validation and test are not used)",
+        )
+        worlds = make_worlds(prices, seed)
+        result.targets = dict(worlds.targets)
+        result.names_per_day = round(worlds.names_per_day, 1)
+        meta = {
+            key: real_meta[key] for key in ("kind", "universe_note") if real_meta.get(key)
+        }  # the stock list changes over time in the copy as it does in the original
+        for name, panel, extra in (
+            ("shuffled", worlds.shuffled, None),
+            ("planted", worlds.planted, worlds.columns),
+        ):
+            note = f"sanity check, the {name} copy of: {backend.name}. Not market data."
+            write_cache(folders[name] / "cache", panel, extra, {"source": note, **meta})
+        grid = Grid(prices.index)
+        planted_close = grid.wide(worlds.planted["close"].to_numpy(dtype="float64"))
+        allowed = _allowed(prices, grid)
+        column_tables = {name: grid.wide(worlds.columns[name]) for name in PLANTED_COLUMNS}
+        del worlds, prices
+
+        todo = [
+            task
+            for task in tasks(models)
+            if only is None or any(piece in task.name for piece in only)
+        ]
+        number = 0
+        for name in ("shuffled", "planted"):
+            groups = ("shuffled", "cheats") if name == "shuffled" else ("planted",)
+            mine = [task for task in todo if task.group in groups]
+            if not mine:
+                continue
+            with data_dir(folders[name] / "cache"):
+                session = open_session(base, folders[name], with_columns=name == "planted")
+                result.dev_start, result.dev_end = session.dev_start(), session.splits.dev_end
+                result.periods_note = session.periods_note()
+                scored_days = np.asarray(
+                    (grid.days >= pd.Timestamp(result.dev_start))
+                    & (grid.days <= pd.Timestamp(result.dev_end))
+                )
+                if name == "planted":
+                    for column in PLANTED_COLUMNS:
+                        found, _, _ = planted_ic(
+                            planted_close, column_tables[column], allowed, LAG[column], scored_days
+                        )
+                        result.planted[column] = found
+                for task in mine:
+                    number += 1
+                    _say(quiet, f"[sanity] {number}/{len(todo)} {task.group}: {task.name} ...")
+                    check = run_task(session, task, number)
+                    # An early signal is judged against zero; the others
+                    # against what their column really has on these days.
+                    if task.column is not None:
+                        check.planted_ic = result.planted.get(task.column)
+                    judge(check)
+                    result.checks.append(check)
+                    told = _line(check)
+                    if check.verdict != "pass" and check.detail:
+                        told = f"{told}. {check.detail}".strip(". ")
+                    _say(
+                        quiet,
+                        f"[sanity]     {check.verdict.upper()}  {told}  [{check.seconds:.0f} s]",
+                    )
+    finally:
+        if not keep_data:
+            for folder in folders.values():
+                _remove_copies(folder)
+            if demo_cache is not None:
+                shutil.rmtree(demo_cache, ignore_errors=True)
+    result.seconds = round(time.monotonic() - started, 1)
+    (workdir / RESULT_FILE).write_text(
+        json.dumps({**asdict(result), "passed": result.passed}, indent=2), encoding="utf-8"
+    )
+    (workdir / REPORT_FILE).write_text(report(result), encoding="utf-8")
+    return result
+
+
+# --- the report -------------------------------------------------------------------
+def _fmt(value: float | None, pattern: str = "{:+.4f}") -> str:
+    return "-" if value is None else pattern.format(value)
+
+
+def _table(checks: list[Check], columns: list[tuple[str, Any]]) -> list[str]:
+    lines = [
+        "| " + " | ".join(title for title, _ in columns) + " |",
+        "|" + "|".join(" --- " for _ in columns) + "|",
+    ]
+    for check in checks:
+        lines.append("| " + " | ".join(str(cell(check)) for _, cell in columns) + " |")
+    return lines
+
+
+def _result_word(check: Check) -> str:
+    word = {"pass": "pass", "fail": "**FAIL**", "error": "**could not run**"}[check.verdict]
+    return f"{word}: {check.detail}" if check.detail and check.verdict != "pass" else word
+
+
+def report(result: Result) -> str:
+    """The result as a page of Markdown, written for someone who was not there."""
+    n = len(result.checks)
+    if result.passed:
+        headline = f"PASSED: all {n} checks came out as they should."
+    elif result.failed:
+        headline = (
+            f"FAILED: {len(result.failed)} of {n} checks did not come out as they should. "
+            "Do not trust research results until this is understood."
+        )
+    else:
+        headline = (
+            f"NOT FINISHED: {len(result.errors)} of {n} checks could not be run, so this "
+            "says nothing yet."
+        )
+    lines = [
+        "# Sanity check of the pipeline",
+        "",
+        f"**{headline}**",
+        "",
+        f"- Prices: {result.source}, {result.tickers:,} tickers (about "
+        f"{result.names_per_day:.0f} tradable a day), {result.first_day} to {result.last_day}.",
+        f"- Scored on dev only, {result.dev_start} to {result.dev_end}"
+        + (f". {result.periods_note}." if result.periods_note else "."),
+        "- Nothing after the end of dev was read into the copies, so validation and the "
+        "sealed test were not looked at. No research log, no library and no evaluation log "
+        "of the real research was written to: none of this counts as a try.",
+        f"- Seed {result.seed}, label horizon {result.horizon} days, "
+        f"{result.seconds / 60:.1f} minutes.",
+        "",
+        "How to read the numbers. IC is the daily rank correlation between scores and the "
+        "returns they are paid; t is a value divided by its standard error, so within "
+        f"{ZERO_BAND:g} of zero is what chance alone gives. In-sample IC is the same "
+        "correlation on the rows the model was fitted on: training accuracy next to "
+        "validation accuracy.",
+        "",
+    ]
+    by_group = {
+        group: [check for check in result.checks if check.group == group]
+        for group in ("shuffled", "cheats", "planted")
+    }
+    scores = [
+        ("in-sample IC", lambda c: _fmt(c.train_ic)),
+        ("dev IC", lambda c: _fmt(c.ic)),
+        ("t", lambda c: _fmt(c.ic_tstat, "{:+.1f}")),
+        ("dev Sharpe before costs", lambda c: _fmt(c.sharpe_gross, "{:+.2f}")),
+        ("t", lambda c: _fmt(c.gross_tstat, "{:+.1f}")),
+    ]
+    if by_group["shuffled"]:
+        lines += [
+            "## 1. Shuffled returns: every score should be about zero",
+            "",
+            "Each day's returns were dealt out again among the tickers at random, so nothing "
+            "known on one day says anything about the next. A model can still memorise its "
+            "training rows (in-sample IC above zero); on dev it must score nothing. Anything "
+            "else is the future reaching the scores.",
+            "",
+            *_table(
+                by_group["shuffled"],
+                [("strategy", lambda c: c.name), *scores, ("result", _result_word)],
+            ),
+            "",
+        ]
+        if result.smallest_leak is not None:
+            lines += [
+                f"The smallest leak this run could have seen is a dev IC of about "
+                f"{result.smallest_leak:.4f}.",
+                "",
+            ]
+    if by_group["cheats"]:
+        lines += [
+            "## 2. Known cheats: each should be refused",
+            "",
+            "Three strategies that use the future in ways the guards are built to catch.",
+            "",
+            *_table(
+                by_group["cheats"],
+                [
+                    ("strategy", lambda c: c.name),
+                    (
+                        "what happened",
+                        lambda c: {"refused": "refused", "scored": "trained and scored"}.get(
+                            c.happened, "could not run"
+                        ),
+                    ),
+                    ("result", _result_word),
+                ],
+            ),
+            "",
+        ]
+    if by_group["planted"]:
+        wanted = {
+            "found": "found at full strength, and accepted",
+            "zero": "about zero: it pays before the trade",
+            "alarm": "found at full strength, and the referee's alarm rings",
+            "learned": f"at least {FOUND_BY_A_MODEL:.0%} of the planted IC",
+        }
+        lines += [
+            "## 3. Planted signals: found when they can be traded, and only then",
+            "",
+            "Three columns of random numbers were added to the shuffled copy, and the "
+            "returns were made to follow them:",
+            "",
+            f"- modest: moves the return two days later, the first one a score can earn. "
+            f"Planted IC {_fmt(result.planted.get(MODEST))} on dev.",
+            f"- one day too early: moves the return of the next day, which is over before "
+            f"the trade. Planted IC {_fmt(result.planted.get(EARLY))} with that return.",
+            f"- loud: moves the return two days later far more than a real signal could, "
+            f"as a column that knows the future would. Planted IC "
+            f"{_fmt(result.planted.get(LOUD))} on dev.",
+            "",
+            *_table(
+                by_group["planted"],
+                [
+                    ("strategy", lambda c: c.name),
+                    ("should be", lambda c: wanted[c.expect]),
+                    ("dev IC", lambda c: _fmt(c.ic)),
+                    (
+                        "share of planted",
+                        lambda c: (
+                            "-"
+                            if c.share_found is None or c.expect == "zero"
+                            else f"{c.share_found:.0%}"
+                        ),
+                    ),
+                    ("dev Sharpe before costs", lambda c: _fmt(c.sharpe_gross, "{:+.2f}")),
+                    ("referee", lambda c: "invalid" if c.flagged else "valid"),
+                    ("result", _result_word),
+                ],
+            ),
+            "",
+        ]
+    lines += [
+        "## What this does not cover",
+        "",
+        "- A column of real data that is dated wrongly, such as a company report stamped "
+        "with a day before it was public. Shuffling the returns takes its advantage away, "
+        "so it cannot show here.",
+        "- The validation step. It runs the same code on later dates and was left out on "
+        "purpose, so that no look at validation is used.",
+        "- What the researcher model remembers about the years it is tested on.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --- the command line -----------------------------------------------------------------
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="python -m agent.sanity",
+        description="Check the whole pipeline on two made-up copies of your prices: one with "
+        "shuffled returns, where every score must be zero, and one with planted signals, "
+        "which must be found. Uses dev only; validation and test are never read. Nothing is "
+        "added to the research logs or the library.",
+    )
+    parser.add_argument(
+        "--demo", action="store_true", help="Use simulated prices instead of the price cache."
+    )
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=DEFAULT_WORKDIR,
+        help=f"Where the copies and the report go (default {DEFAULT_WORKDIR}). Cleared and "
+        "written again by every run.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Which shuffle to use (default 0). If a check fails, run again with another: "
+        "a leak fails again, a fluke does not.",
+    )
+    parser.add_argument(
+        "--models",
+        default=",".join(MODEL_CHOICES),
+        help=f"Which fitted models to include, comma separated (default all: "
+        f"{', '.join(MODEL_CHOICES)}). The neural net is the slow one.",
+    )
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        help="Settings file to take universe, tickers, start, horizon and train_timeout_s "
+        "from (default: settings.toml here, if there is one).",
+    )
+    parser.add_argument("--universe", choices=UNIVERSE_CHOICES, help="stocks or etfs.")
+    parser.add_argument("--tickers", help="Comma-separated subset of tickers.")
+    parser.add_argument("--start", help="First date to load, YYYY-MM-DD. Default: all history.")
+    parser.add_argument(
+        "--keep-data",
+        action="store_true",
+        help="Keep the two copies of the prices after the run (they are as large as the "
+        "price cache). Default: delete them, keep the code, the scores and the report.",
+    )
+    parser.add_argument("--quiet", action="store_true", help="Print only the result.")
+    return parser.parse_args(argv)
+
+
+def config_from(args: argparse.Namespace) -> AgentConfig:
+    """The data and training settings of a research session, from the same settings file."""
+    file = find_settings(args.settings)
+    found = load_settings(file) if file is not None else {}
+    values: dict[str, Any] = {
+        key: found[key]
+        for key in ("horizon", "train_timeout_s", "universe", "tickers", "start")
+        if key in found
+    }
+    if args.universe:
+        values["universe"] = args.universe
+    if args.tickers:
+        values["tickers"] = [t.strip() for t in args.tickers.split(",") if t.strip()]
+    if args.start:
+        values["start"] = args.start
+    values.setdefault("universe", DEFAULT_UNIVERSE)
+    return AgentConfig(goal="sanity check", demo=args.demo, quiet=args.quiet, **values)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    models = tuple(m.strip() for m in args.models.split(",") if m.strip())
+    unknown = sorted(set(models) - set(MODEL_CHOICES))
+    if unknown:
+        print(f"error: unknown --models {unknown}; choose from {MODEL_CHOICES}", file=sys.stderr)
+        return 2
+    try:
+        config = config_from(args)
+        result = run_sanity(
+            config, args.workdir, seed=args.seed, models=models, keep_data=args.keep_data
+        )
+    except FileNotFoundError as exc:
+        print(
+            f"error: {exc}\nThe check needs the price cache, or pass --demo to run it on "
+            "simulated prices.",
+            file=sys.stderr,
+        )
+        return 2
+    except (BackendError, SettingsError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    n = len(result.checks)
+    print()
+    for check in result.failed + result.errors:
+        word = "FAILED" if check.verdict == "fail" else "COULD NOT RUN"
+        print(f"{word}: {check.group}, {check.name}. {_line(check)}. {check.detail}")
+    if result.passed:
+        print(f"Sanity check PASSED: all {n} checks came out as they should.")
+    elif result.failed:
+        print(f"Sanity check FAILED: {len(result.failed)} of {n} checks.")
+    else:
+        print(f"Sanity check NOT FINISHED: {len(result.errors)} of {n} checks could not be run.")
+    print(f"report: {Path(args.workdir).resolve() / REPORT_FILE}")
+    return 0 if result.passed else (1 if result.failed else 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
