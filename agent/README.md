@@ -602,13 +602,77 @@ once. Keep in mind that the LLM has read about the test years too (see the
 limits above), so the cleanest evidence is how the pick does on prices that
 did not exist when the model was trained.
 
+## The dashboard: the research in charts
+
+```bash
+python -m agent.dashboard                        # every workspace under runs/ (and agent_workspace/)
+python -m agent.dashboard runs/real1 runs/fresh1  # only these
+python -m agent.dashboard --out elsewhere.html --no-open
+```
+
+Writes one file, `dashboard.html` in the current directory, and opens it in
+the browser. The file stands on its own: no server, no internet, nothing more
+to install. Run the command again after a session to bring it up to date.
+
+What is on the page:
+
+- **The four periods**, drawn to scale, with what each is usually called: fit
+  is the training set, dev is what most courses call the validation set (the
+  researcher sees it and tunes on it), validation is what they call the test
+  set (scored once for a shortlist, never shown to the researcher), and test
+  is a second test set that stays sealed.
+- **All workspaces side by side.** For each configuration that was scored on
+  validation, its dev Sharpe and its validation Sharpe on one line, with the
+  baseline's below it, and a table with the pick, the paired test's p and the
+  audit verdict of every workspace.
+- **One workspace in detail.** Growth of $1 after costs for the baseline and
+  the runs you tick, dev on the left and validation on the right, each period
+  starting again at $1, with every other try drawn faintly behind. Below it
+  the fall from the highest point so far, whose deepest point is the max
+  drawdown. Then every run in a table, and for the run you click its idea,
+  settings, numbers, three deepest falls with their dates, the paired test in
+  words and what the auditor wrote.
+- **The words used**, in plain language.
+
+Where the numbers come from: the research log of each workspace and the daily
+returns the referee saved when it scored a run (`state/returns/`). The command
+loads no prices and never calls the referee, so making the page is not a look
+at any split and nothing in a workspace or in the library changes. It needs no
+price cache, which means a workspace whose data has since been replaced can
+still be shown. A workspace that has used more than one dataset is shown once
+per dataset, because results on different data are not comparable. A run
+scored before daily returns were kept is in the tables without a curve.
+
+There is no line for a stock index such as SPY. The strategies here are
+long-short: they hold as much short as long, carry almost no market risk, and
+are not like for like with an index fund. The Sharadar price cache holds no
+ETFs either. The yardsticks on the page are the 12-1 momentum baseline and $1
+itself.
+
+The page shows validation results, so it is for you and not for the
+researcher:
+
+- `--out` is refused inside a workspace's sandbox, the only place the
+  researcher's file tools reach, and inside the library, which `--recall`
+  copies from.
+- The default place is the folder you start sessions from. The training
+  sandbox keeps strategy code from reading anything in the repository or the
+  home folder; the command prints a note when `--out` points outside both.
+- It never replaces a file that is not a dashboard it wrote.
+- The curves are made from the price data, which may be licensed for personal
+  use only (Sharadar's is). `dashboard.html` is in `.gitignore`: keep it on
+  your machine.
+
+Text the LLM wrote (ideas, notes, the auditor's reasons) is shown as text and
+labelled as its words. It is put into the page as data, never as markup.
+
 ## Tests
 
 ```bash
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 740 tests in all, ten to fifteen minutes (every training run in them is two
+About 760 tests in all, ten to fifteen minutes (every training run in them is two
 processes). They run on simulated prices through the
 real loader and referee, and need neither a download nor an API key. Four of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
@@ -785,6 +849,7 @@ not take it out of the library: the tries were made either way.
 | `budget.py` | Run and dollar caps, cost from token usage. |
 | `research_log.py` | Append-only log, ranking on dev, the summary the agent reads (dev results only). |
 | `report.py` | The markdown report. |
+| `dashboard.py`, `dashboard_page.html` | `python -m agent.dashboard`: reads workspaces and writes one self-contained page of charts for the human. Scores nothing. |
 | `interfaces.py` | The file that knows the shape of `data.loader`, `referee.evaluate` and `referee.splits`. Everything that loads prices or scores predictions goes through it. |
 | `prompts.py` | System prompt and kickoff message. |
 | `demo_data.py` | Simulated prices, and simulated company reports, for `--demo` and the tests. |
