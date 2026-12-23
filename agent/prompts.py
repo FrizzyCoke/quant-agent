@@ -154,7 +154,10 @@ chase return through volatile stocks: a lead that is only beta is not a finding.
 
 Only the top of your ranking is bought. What the scores say about the rest changes nothing, \
 while the IC is measured over the whole ranking: a good IC can come with a poor book and the \
-reverse. A signal that is good at telling which stocks to avoid earns nothing here."""
+reverse. A signal that is good at telling which stocks to avoid earns nothing here.
+
+Where blend chooses members or fits weights from past results, it uses each member's daily \
+return over the market's, since every buy-only book moves with the market."""
 
 LONG_SHORT_SCORING = """evaluate runs the referee's backtest on dev: each day your scores are \
 turned into a rank-weighted, dollar-neutral long-short book (unless a run has trade rules of \

@@ -58,7 +58,7 @@ from .config import BLEND_MODEL
 from .interfaces import BackendError
 from .paired import fresh_returns_path, returns_path, stored_returns
 from .periods import breakdown
-from .research_log import RunRecord, fingerprint, on_data
+from .research_log import RunRecord, fingerprint, latest_baseline, on_data
 from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS, smooth_scores
 from .session import Session
 from .training import (
@@ -159,7 +159,10 @@ def _members(session: Session, recipe: Recipe) -> dict[str, RunRecord]:
 
 
 def _member_returns(session: Session, members: dict[str, RunRecord]) -> pd.DataFrame:
-    """Daily dev returns after costs of every member, one column each."""
+    """Daily dev returns after costs of every member, one column each.
+
+    In a buy-only session, each member's return over the market baseline's.
+    """
     columns = {}
     for name, record in members.items():
         returns = stored_returns(session, record, "dev")
@@ -169,7 +172,26 @@ def _member_returns(session: Session, members: dict[str, RunRecord]) -> pd.DataF
         if returns is None:
             raise RequestError(f"the daily dev returns of {name} are not on file")
         columns[name] = returns
-    return pd.DataFrame(columns)
+    frame = pd.DataFrame(columns)
+    market = _market_returns(session)
+    if market is not None:
+        # Buy-only books all carry the market, so their returns move together
+        # whatever they hold. What tells members apart, and what a choice
+        # among them should rest on, is the return over the market's.
+        frame = frame.sub(market.reindex(frame.index), axis=0)
+    return frame
+
+
+def _market_returns(session: Session) -> pd.Series | None:
+    """Daily dev returns of the market baseline of a buy-only session, else None."""
+    baseline = latest_baseline(on_data(session.log.runs(), session.data_tag()))
+    if baseline is None or baseline.strategy_file != MARKET_FILE:
+        return None
+    returns = stored_returns(session, baseline, "dev")
+    if returns is None:
+        evaluate_run(session, baseline.run_id)
+        returns = stored_returns(session, baseline, "dev")
+    return returns
 
 
 def _stored(scores: pd.Series) -> pd.DataFrame:

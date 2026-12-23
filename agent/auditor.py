@@ -213,6 +213,8 @@ counts is the lead over the baseline. The case file gives the run's beta (how mu
 moves when the market moves by one) and its alpha (the return a year left once the market's \
 moves are taken out). A lead that comes with a beta well above 1, or from holding the stocks \
 that swing most, is more market, not better picking.
+- Where a blend's members or weights were chosen from the members' daily returns, those are \
+returns over the market baseline's.
 """
 
 TRADE_RULES_NOTE = """\
