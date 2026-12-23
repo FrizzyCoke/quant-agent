@@ -206,9 +206,10 @@ def apply_rules(
     rules = rules_asked_for(book, args)
     runs = session.log.runs()
     owner = _scores_owner(runs, parent)
-    if owner.trade_rules is None and rules == starting_rules(book):
+    if rules == rules_of(book, owner.trade_rules):
+        standard = "the standard rules" if owner.trade_rules is None else "the rules"
         raise RequestError(
-            f"these are the standard rules, which {owner.run_id} is already scored with "
+            f"these are {standard} {owner.run_id} is already scored with "
             f"({describe_rules(rules)}). Change at least one setting."
         )
     # The scores are the owner's. Only a run without rules of its own has a

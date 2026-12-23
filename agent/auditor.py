@@ -45,6 +45,8 @@ from claude_agent_sdk import (
     tool,
 )
 
+from referee.portfolio import describe_rules
+
 from .audit import (
     CHECK_TITLES,
     CHECKS,
@@ -55,6 +57,7 @@ from .audit import (
     overall_verdict,
     parse_verdict,
 )
+from .book import MARKET_LABEL, is_long_only, starting_rules
 from .budget import BudgetTracker
 from .config import AUDIT_SERVER, AUDIT_TOOL, FILE_TOOLS, NEVER_TOOLS
 from .hooks import deny
@@ -191,6 +194,49 @@ depends on it: {note}.
 """
 
 
+# How scores become positions, for each kind of book. Part of "How the result was produced".
+LONG_SHORT_BOOK = """\
+- The referee turns the scores of day t into a rank-weighted, dollar-neutral long-short book that \
+trades at the close of t+1, rebalances daily and pays a cost per dollar traded, unless the case \
+file says the run has trade rules of its own. "After costs" figures include that cost; turnover \
+drives it.
+"""
+
+LONG_ONLY_BOOK = """\
+- This was a buy-only session. The referee turns the scores of day t into a book that trades at \
+the close of t+1 and pays a cost per dollar traded. Unless the case file says the run has trade \
+rules of its own, the book is this: {standard}. Nothing is sold short and all of the capital is \
+invested. "After costs" figures include the cost; turnover drives it.
+- The baseline is {market}, put back to equal once a month and paying the same costs. A buy-only \
+book rises and falls with the market, so its own Sharpe ratio is mostly the market's: what \
+counts is the lead over the baseline. The case file gives the run's beta (how much the book \
+moves when the market moves by one) and its alpha (the return a year left once the market's \
+moves are taken out). A lead that comes with a beta well above 1, or from holding the stocks \
+that swing most, is more market, not better picking.
+"""
+
+TRADE_RULES_NOTE = """\
+- Trade rules (the share of the ranking held, how long a holding is kept, the weights, how often \
+and how readily the book is changed) are the researcher's to choose, with a tool that trades the \
+stored scores of a trained run by other rules. It chose them after seeing dev results. Every \
+set of rules is a run of its own in the search table and a try like any other: several sets on \
+one set of scores are a parameter sweep, and values with no natural meaning are a sign of one.
+"""
+
+
+def book_brief(session: Session) -> str:
+    """How scores became positions in this session, for the auditor."""
+    book = session.config.book
+    if is_long_only(book):
+        text = LONG_ONLY_BOOK.format(
+            standard=describe_rules(starting_rules(book)).removeprefix("buy-only: "),
+            market=MARKET_LABEL,
+        )
+    else:
+        text = LONG_SHORT_BOOK
+    return text + TRADE_RULES_NOTE
+
+
 def system_prompt(session: Session, blend: bool = False) -> str:
     """The auditor's brief. ``blend`` adds the part on a run made of other runs."""
     splits = session.splits
@@ -229,9 +275,7 @@ reshuffled for every strategy file.
 - The harness, not the researcher, builds the label (the return from the close of t+1 to the \
 close of t+1+horizon), fits the chosen model on a fit window using labels from inside that \
 window only, and stores one score per ticker per day.
-- The referee turns the scores of day t into a rank-weighted, dollar-neutral long-short book that \
-trades at the close of t+1, rebalances daily and pays a cost per dollar traded. "After costs" \
-figures include that; turnover drives it.
+{book_brief(session)}\
 - Both windows are walked through in periods. At the start of each period the model is fitted \
 again, on everything from {splits.train_start} up to a gap of about five weeks before the \
 period, and that model makes the scores of that period only. The scores of a window are one \

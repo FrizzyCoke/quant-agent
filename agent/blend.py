@@ -53,6 +53,7 @@ from .blendmath import (
     compositions,
     equal_weights,
 )
+from .book import MARKET_FILE
 from .config import BLEND_MODEL
 from .interfaces import BackendError
 from .paired import fresh_returns_path, returns_path, stored_returns
@@ -130,6 +131,18 @@ def _members(session: Session, recipe: Recipe) -> dict[str, RunRecord]:
             )
         if record.status != "trained":
             raise RequestError(f"{name} failed in training, so it cannot be a member")
+        if record.strategy_file == MARKET_FILE:
+            raise RequestError(
+                f"{name} is the market baseline: it gives every stock the same score, so it "
+                "has no ranking to add to a blend"
+            )
+        if record.based_on is not None:
+            # Made by the trade_rules tool: the scores are another run's.
+            raise RequestError(
+                f"{name} trades the stored scores of {record.based_on} by other rules. A "
+                f"blend averages scores, and those are {record.based_on}'s: name that run. "
+                "The blend is traded by the session's standard rules"
+            )
         if is_blend(record):
             raise RequestError(
                 f"{name} is a blend itself. Name the runs it is made of: a blend of blends "
