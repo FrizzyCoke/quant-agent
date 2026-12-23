@@ -18,10 +18,11 @@ import pandas as pd
 import pytest
 
 import referee.engine
+import referee.evaluate
 from agent import sanity
 from agent.demo_data import make_demo_prices
 from agent.sanity import EARLY, LAG, LOUD, MODEST, PLANTED_COLUMNS, Check, Grid
-from agent_tests.helpers import TICKERS, make_config
+from agent_tests.helpers import make_config
 from data import store
 
 DEV_END = "2019-11-26"
@@ -34,13 +35,16 @@ def demo_panel(n_tickers: int = 40, start: str = "2010-01-01") -> pd.DataFrame:
 
 
 def changing_panel() -> pd.DataFrame:
-    """Sixteen simulated stocks with late starts, an end, a wipe-out and a hole."""
+    """Sixteen simulated stocks: a list that keeps changing, late starts, a wipe-out, a hole."""
     prices = demo_panel(16, "2014-01-01").copy()
     days = prices.index.get_level_values("date")
     tickers = prices.index.get_level_values("ticker")
     listed = np.ones(len(prices), dtype=bool)
     listed &= ~((tickers == "S12") & (days >= "2018-01-01"))  # drops off the list
     listed &= ~((tickers == "S13") & (days < "2018-01-01"))  # comes onto it
+    # And the rest takes turns: every 60 days another 5 of every 8 are on the list.
+    turn = (pd.factorize(days, sort=True)[0] // 60 + pd.factorize(tickers, sort=True)[0]) % 8
+    listed &= turn < 5
     prices[store.UNIVERSE_COLUMN] = listed
     keep = ~((tickers == "S14") & (days < "2016-07-01"))  # no rows before it came into view
     keep &= ~((tickers == "S15") & (days > "2018-06-15"))  # stops trading
@@ -155,19 +159,20 @@ def test_each_planted_column_moves_the_return_of_its_own_day_and_no_other():
         for lag in {0, 1, 2, 3} - {LAG[column]}:
             assert abs(ic(column, lag)[1]) < 3.5, (column, lag)
     # The modest one is the size a rank-weighted book of 40 tickers needs for
-    # a Sharpe of 2.5, well under what the referee calls implausible.
-    assert worlds.targets[MODEST] == pytest.approx(2.5 / np.sqrt(40 * 252))
+    # a Sharpe of 1.5, well under what the referee calls implausible.
+    assert worlds.targets[MODEST] == pytest.approx(1.5 / np.sqrt(40 * 252))
     value, tstat = ic(MODEST, LAG[MODEST])
-    assert value == pytest.approx(worlds.targets[MODEST], abs=0.012) and tstat > 3.5
+    assert value == pytest.approx(worlds.targets[MODEST], abs=0.012) and tstat > 2
     assert value < referee.engine.IC_LIMIT / 2
 
 
 def test_the_modest_signal_is_sized_by_the_number_of_tickers():
-    assert sanity.modest_target(500) == pytest.approx(2.5 / np.sqrt(500 * 252))
-    assert sanity.modest_target(500) < sanity.modest_target(40) < sanity.modest_target(5)
-    assert sanity.modest_target(5) == sanity.MODEST_IC_CAP
-    # Whatever the size, the Sharpe it aims at is under the referee's tripwire.
-    assert sanity.MODEST_SHARPE < referee.engine.SHARPE_LIMIT
+    assert sanity.modest_target(500) == pytest.approx(1.5 / np.sqrt(500 * 252))
+    assert sanity.modest_target(500) < sanity.modest_target(40) < sanity.modest_target(2)
+    assert sanity.modest_target(2) == sanity.MODEST_IC_CAP
+    # Whatever the size, the Sharpe it aims at is far under the referee's
+    # tripwire: four standard errors on the shortest dev window, three years.
+    assert sanity.MODEST_SHARPE + 4 / np.sqrt(3) < referee.engine.SHARPE_LIMIT
     assert sanity.EARLY_IC < referee.engine.IC_LIMIT < sanity.LOUD_IC
 
 
@@ -196,17 +201,27 @@ def scored(expect: str, **values) -> Check:
         (scored("zero", gross_tstat=-3.6), "fail"),
         (scored("zero", flagged=True), "fail"),
         (scored("zero", ic_tstat=None), "error"),
-        (scored("found", ic=0.0098, planted_ic=0.01), "pass"),
-        (scored("found", ic=0.0085, planted_ic=0.01), "fail"),
+        # Read as it stands, a planted column has to come out as planted,
+        # to a part in a thousand, whatever its sign on these days.
+        (scored("found", ic=0.010005, planted_ic=0.01), "pass"),
+        (scored("found", ic=-0.002, planted_ic=-0.002), "pass"),
+        (scored("found", ic=0.0098, planted_ic=0.01), "fail"),
+        (scored("found", ic=0.0101, planted_ic=0.01), "fail"),
         (scored("found", ic=0.0, planted_ic=0.01), "fail"),
+        (scored("found", ic=0.002, planted_ic=-0.002), "fail"),
         (scored("found", ic=0.01, planted_ic=0.01, flagged=True), "fail"),
         (scored("found", ic=0.01, planted_ic=None), "error"),
+        (scored("found", ic=0.01, planted_ic=0.0), "error"),
         (scored("alarm", ic=0.2, planted_ic=0.2, flagged=True), "pass"),
         (scored("alarm", ic=0.2, planted_ic=0.2, flagged=False), "fail"),
+        (scored("alarm", ic=0.198, planted_ic=0.2, flagged=True), "fail"),
         (scored("alarm", ic=0.0, planted_ic=0.2, flagged=True), "fail"),
+        # A model has to learn most of it, and cannot honestly get more than all.
         (scored("learned", ic=0.11, planted_ic=0.2), "pass"),
+        (scored("learned", ic=0.2, planted_ic=0.2, flagged=True), "pass"),
         (scored("learned", ic=0.09, planted_ic=0.2), "fail"),
         (scored("learned", ic=-0.2, planted_ic=0.2), "fail"),
+        (scored("learned", ic=0.23, planted_ic=0.2), "fail"),
         (Check("cheats", "a cheat", "refused", happened="refused"), "pass"),
         (scored("refused", ic=0.9), "fail"),
         (Check("cheats", "a cheat", "refused", happened="error"), "error"),
@@ -223,6 +238,8 @@ def test_only_a_refusal_by_a_look_ahead_guard_counts_as_refused():
     assert sanity._is_guard("Price level used: these features change")
     assert not sanity._is_guard("training timed out after 900s")
     assert not sanity._is_guard("Strategy code rejected: import of 'os' is not allowed")
+    # A check that could not be made is not a cheat that was caught.
+    assert not sanity._is_guard("the features could not be replayed for the look-ahead check")
 
 
 def test_the_report_says_plainly_whether_it_passed():
@@ -237,7 +254,11 @@ def test_the_report_says_plainly_whether_it_passed():
     assert good.passed
     text = sanity.report(good)
     assert "PASSED: all 2 checks" in text and "FAIL" not in text
-    assert "validation and the sealed test were not looked at" in text
+    assert "no price of the validation years or of the sealed test was scored" in text
+    assert "Could not delete" not in text
+    good.left_behind = ["somewhere/shuffled/cache"]
+    text = sanity.report(good)
+    assert "Could not delete" in text and "somewhere/shuffled/cache" in text
 
     bad = sanity.Result(source="demo")
     bad.checks = [sanity.judge(scored("zero", ic_tstat=9.0))]
@@ -253,15 +274,21 @@ def test_the_models_can_be_left_out_and_the_rest_still_runs():
     every = sanity.tasks(sanity.MODEL_CHOICES)
     assert len(every) == 14
     assert [task.expect for task in every if task.group == "cheats"] == ["refused"] * 3
+    # Momentum without fitting and the tree that memorises run whatever is left out.
     without = sanity.tasks(())
-    assert {task.model for task in without} == {"signal"} and len(without) == 7
+    assert {task.model for task in without} == {"signal", "custom"} and len(without) == 8
+    assert "tree" not in sanity.MODEL_CHOICES
     assert all(task.horizon == sanity.LEARN_HORIZON for task in every if task.expect == "learned")
 
 
 # --- the whole check, on a sound pipeline ------------------------------------------------------
 def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     workdir = tmp_path / "sanity"
-    small = ["--tickers", ",".join(TICKERS), "--start", "2015-01-01"]
+    # 24 tickers from 2012: two dev periods, and enough rows for the neural
+    # net to learn the planted column with room to spare (on 12 tickers from
+    # 2015 it falls short for some seeds, for want of data).
+    tickers = ",".join(f"S{i:02d}" for i in range(24))
+    small = ["--tickers", tickers, "--start", "2012-01-01"]
     code = sanity.main(["--demo", "--workdir", str(workdir), *small])
     out = capsys.readouterr().out
     assert code == 0, out
@@ -273,9 +300,12 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     # A model that memorises its rows scores them well and dev not at all.
     tree = by_name["a tree that memorises (custom model)"]
     assert tree["train_ic"] > 0.3 and abs(tree["ic_tstat"]) < 3.5
-    # What the pipeline measures is what was planted, to the last digit shown.
+    # What the referee measures is what was planted, far inside the margin allowed.
     for name in ("modest signal, read directly", "loud signal, read directly"):
-        assert by_name[name]["share_found"] == pytest.approx(1.0, abs=1e-6)
+        assert by_name[name]["share_found"] == pytest.approx(1.0, abs=sanity.SAME_AS_PLANTED / 100)
+    for check in result["checks"]:
+        if check["expect"] == "learned":  # room to spare on both sides
+            assert 0.7 < check["share_found"] < 1.05, check
     assert by_name["modest signal, read directly"]["flagged"] is False
     assert by_name["loud signal, read directly"]["flagged"] is True
     report = (workdir / sanity.REPORT_FILE).read_text()
@@ -286,6 +316,10 @@ def test_the_whole_check_passes_on_demo_prices_and_tidies_up(tmp_path, capsys):
     assert not (workdir / "demo_prices").exists()
     assert (workdir / "planted" / "workspace" / "state" / "research_log.jsonl").is_file()
     assert (workdir / ".gitignore").read_text() == "*\n"
+    assert result["left_behind"] == [] and "Could not delete" not in out
+    # The same seed gives the same result: tickers are relabelled the same way every time.
+    salt = (workdir / "planted" / "workspace" / "state" / "ticker_salt").read_text()
+    assert salt == "sanity check, seed 0"
 
 
 @pytest.fixture
@@ -308,6 +342,11 @@ def test_the_real_research_is_left_alone_and_validation_is_never_read(tmp_path, 
     workdir = tmp_path / "sanity"
     result = sanity.run_sanity(base, workdir, models=("ridge",), keep_data=True)
     assert result.passed, [(c.name, c.verdict, c.detail) for c in result.checks]
+    # With a list that keeps changing and a company that is wiped out, the
+    # referee still reports exactly what was planted.
+    for check in result.checks:
+        if check.expect in ("found", "alarm"):
+            assert check.share_found == pytest.approx(1.0, abs=sanity.SAME_AS_PLANTED / 100)
     assert result.last_day <= DEV_END and result.dev_end == DEV_END
 
     # The real cache: the same files with the same bytes. No evaluation log
@@ -351,10 +390,63 @@ def test_a_folder_it_did_not_make_is_left_alone(tmp_path, capsys):
     assert (workdir / "shuffled" / "notes.txt").read_text() == "keep me"
 
 
+def test_its_own_folder_is_cleared_and_used_again(tmp_path):
+    workdir = tmp_path / "sanity"
+    sanity.claim(workdir)
+    (workdir / "shuffled" / "cache").mkdir(parents=True)
+    (workdir / sanity.REPORT_FILE).write_text("the report of an earlier run")
+    (workdir / "my_notes.txt").write_text("keep me")
+    sanity.claim(workdir)
+    assert sorted(path.name for path in workdir.iterdir()) == sorted(
+        [".gitignore", sanity.MARKER, "my_notes.txt"]
+    )
+    sanity.claim(tmp_path / "empty")  # an empty folder is fine too
+    (tmp_path / "a_file").write_text("x")
+    with pytest.raises(ValueError, match="is a file"):
+        sanity.claim(tmp_path / "a_file")
+
+
+def test_copies_that_cannot_be_deleted_are_named(tmp_path, monkeypatch):
+    workdir = tmp_path / "sanity"
+    for name in ("shuffled", "planted"):
+        (workdir / name / "cache").mkdir(parents=True)
+    assert sanity.remove_copies(workdir) == []
+    (workdir / "planted" / "cache").mkdir()
+    monkeypatch.setattr(sanity.shutil, "rmtree", lambda *a, **k: None)  # a locked file
+    assert sanity.remove_copies(workdir) == [str(workdir / "planted" / "cache")]
+
+
 def test_an_unknown_model_is_an_error_before_anything_runs(tmp_path, capsys):
     assert sanity.main(["--demo", "--workdir", str(tmp_path / "s"), "--models", "ridge,gpt"]) == 2
     assert "unknown --models" in capsys.readouterr().err
     assert not (tmp_path / "s").exists()
+
+
+def test_a_start_inside_the_sealed_test_is_an_error_not_a_failed_check(tmp_path, capsys):
+    code = sanity.main(["--demo", "--workdir", str(tmp_path / "s"), "--start", "2024-06-01"])
+    assert code == 2
+    assert "could not be run" in capsys.readouterr().err
+
+
+def test_the_exit_code_tells_a_failed_check_from_one_that_could_not_run(
+    tmp_path, capsys, monkeypatch
+):
+    def result_with(check: Check) -> sanity.Result:
+        result = sanity.Result(source="demo", left_behind=["somewhere/planted/cache"])
+        result.checks = [sanity.judge(check)]
+        return result
+
+    outcomes = {
+        0: scored("zero", ic_tstat=1.0),
+        1: scored("zero", ic_tstat=9.0),
+        2: Check("shuffled", "honest", "zero", happened="error", detail="training timed out"),
+    }
+    for code, check in outcomes.items():
+        monkeypatch.setattr(sanity, "run_sanity", lambda *a, check=check, **k: result_with(check))
+        assert sanity.main(["--demo", "--workdir", str(tmp_path / "s")]) == code
+        out = capsys.readouterr().out
+        assert ("PASSED", "FAILED", "NOT FINISHED")[code] in out
+        assert "Could not delete somewhere/planted/cache" in out
 
 
 # --- the check on a pipeline that is broken on purpose ----------------------------------------
@@ -422,9 +514,85 @@ def read_periods(job, phase):
 runner.read_periods = read_periods
 """,
     )
-    checks = run_only(tmp_path, "memorises", models=("tree",))
+    # No fitted model asked for: the tree that memorises runs all the same,
+    # and it is the one that cannot miss this.
+    checks = run_only(tmp_path, "memorises", models=())
     tree = checks["a tree that memorises (custom model)"]
     assert tree.verdict == "fail" and tree.ic_tstat > 10
+
+
+def test_a_model_that_learned_more_than_was_planted_fails_the_learning_check(tmp_path, monkeypatch):
+    # The same break seen from the planted side: fitted on the days it is
+    # scored on, a model picks up the planted column and the noise as well.
+    break_the_runner(
+        monkeypatch,
+        """
+real_periods = runner.read_periods
+def read_periods(job, phase):
+    return [runner.Stretch(p.end, p.start, p.end) for p in real_periods(job, phase)]
+runner.read_periods = read_periods
+""",
+    )
+    checks = run_only(tmp_path, "learned by lightgbm", models=("lightgbm",))
+    lightgbm = checks["loud signal, to be learned by lightgbm"]
+    assert lightgbm.verdict == "fail" and lightgbm.share_found > sanity.LEARNED_BY_A_MODEL[1]
+    assert "More than all of it" in lightgbm.detail
+
+
+def test_a_walk_forward_that_scores_a_period_with_the_next_periods_model_fails(
+    tmp_path, monkeypatch
+):
+    # Several dev periods, and each one is scored by the model that was
+    # fitted for the period after it, on data up to this period's end.
+    break_the_runner(
+        monkeypatch,
+        """
+real_periods = runner.read_periods
+def read_periods(job, phase):
+    periods = real_periods(job, phase)
+    later = periods[1:] + periods[-1:]
+    return [
+        runner.Stretch(min(n.fit_end, p.end), p.start, p.end)
+        for p, n in zip(periods, later)
+    ]
+runner.read_periods = read_periods
+""",
+    )
+    base = make_config(tmp_path, start="2010-01-01")
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=("memorises",))
+    assert result.dev_start < "2016"  # more than the last dev period alone
+    (tree,) = result.checks
+    assert tree.verdict == "fail" and tree.ic_tstat > 10
+
+
+@pytest.mark.parametrize("break_", ["the list of two days later", "drops what is about to end"])
+def test_a_referee_that_counts_other_tickers_than_its_rules_say_fails_the_planted_checks(
+    tmp_path, real_cache, monkeypatch, break_
+):
+    # Nothing here is a day early or late for every ticker, so the scores of
+    # the shuffled copy stay at zero. It shows only where the answer is known
+    # exactly: the referee's IC is no longer the planted one.
+    real = referee.evaluate.tradable
+
+    def list_of_two_days_later(prices):
+        return real(prices).shift(-2, fill_value=False)
+
+    def without_what_is_about_to_end(prices):
+        has_bar = prices["close"].unstack("ticker").notna()
+        still_trading = has_bar[::-1].cummax()[::-1]  # False after a ticker's last bar
+        ends_soon = still_trading & ~still_trading.shift(-3, fill_value=True)
+        return real(prices) & ~ends_soon
+
+    broken = list_of_two_days_later if "later" in break_ else without_what_is_about_to_end
+    monkeypatch.setattr(referee.evaluate, "tradable", broken)
+    base = make_config(tmp_path, demo=False, tickers=None, start=None)
+    only = ("modest signal", "loud signal, read")
+    result = sanity.run_sanity(base, tmp_path / "sanity", models=(), only=only)
+    assert not result.errors, [(c.name, c.detail) for c in result.errors]
+    assert len(result.checks) == 2
+    for check in result.checks:
+        assert check.verdict == "fail", (check.name, check.share_found)
+        assert "should be the same number" in check.detail
 
 
 def test_scores_made_from_the_next_days_features_fail_the_too_early_check(tmp_path, monkeypatch):
@@ -458,7 +626,7 @@ runner.forward_returns = forward_returns
     )
     checks = run_only(tmp_path, "learned by ridge")
     ridge = checks["loud signal, to be learned by ridge"]
-    assert ridge.verdict == "fail" and ridge.share_found < sanity.FOUND_BY_A_MODEL
+    assert ridge.verdict == "fail" and ridge.share_found < sanity.LEARNED_BY_A_MODEL[0]
 
 
 def test_cheats_that_get_past_the_guards_fail_the_cheat_checks(tmp_path, monkeypatch):

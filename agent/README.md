@@ -771,10 +771,10 @@ labelled as its words. It is put into the page as data, never as markup.
 ## The sanity check: is the pipeline itself sound?
 
 ```bash
-python -m agent.sanity            # on your price cache; about 15 minutes on 500 stocks
+python -m agent.sanity            # on your price cache; 15 to 20 minutes on 500 stocks
 python -m agent.sanity --demo     # on simulated prices, a few minutes
 python -m agent.sanity --models ridge,lightgbm   # leave out the slow neural net
-python -m agent.sanity --seed 1   # another shuffle
+python -m agent.sanity --seed 1   # another shuffle; the same seed gives the same result
 ```
 
 A good backtest proves little until the pipeline that scored it has been
@@ -793,10 +793,13 @@ shuffled labels: a model may still memorise its training rows (the report
 shows its in-sample IC next to its dev IC, like training accuracy next to
 validation accuracy), and on dev it must score nothing. The 12-1 momentum
 baseline, ridge, LightGBM with smoothed scores, the neural net and a decision
-tree that memorises (through the `custom` model path) are each run. "About
-zero" means the IC and the mean daily return before costs are both within 3.5
-standard errors of zero, which chance alone crosses about once in 2,000
-tries.
+tree that memorises (through the `custom` model path) are each run; the
+baseline and the tree run even when `--models` leaves the others out, because
+the tree is the one that shows a model scored on rows it was fitted on.
+"About zero" means the IC and the mean daily return before costs are both
+within 3.5 standard errors of zero. One number crosses that by chance about
+once in 2,000 tries and a run looks at about a dozen, so about one sound run
+in 200 fails a check here.
 
 **2. Known cheats: each must be refused.** Three strategies that use the
 future in ways the guards are built for: the return of the days after,
@@ -809,9 +812,19 @@ as further columns of the panel.
 
 | Column | What it moves | What must happen |
 |---|---|---|
-| `sanity_modest` | the return two days later, a little: the size of a real edge (a Sharpe of about 2.5 before costs) | found at the planted strength, 90% to 110%, and accepted by the referee |
+| `sanity_modest` | the return two days later, a little: the size of a good real edge (a Sharpe of about 1.5 before costs) | the referee reports exactly the planted IC, and accepts it |
 | `sanity_early` | the return of the very next day, which is over before the referee's trade | about zero. If it earns, something is a day ahead of itself |
-| `sanity_loud` | the return two days later, far more than a real signal could (IC 0.20): what a column that knows the future looks like | found at the planted strength, the referee's alarm rings, and ridge, LightGBM and the neural net each learn it (at least half of the planted IC) |
+| `sanity_loud` | the return two days later, far more than a real signal could (IC 0.20): what a column that knows the future looks like | the referee reports exactly the planted IC and its alarm rings; ridge, LightGBM and the neural net each learn it (50% to 110% of the planted IC) |
+
+"Exactly the planted IC" is a comparison of two calculations, not a
+measurement. The IC each column has with the return it is paid is worked out
+a second time from the prices alone, by code that shares nothing with the
+referee, and the two numbers must agree within 0.1% (they agree to six digits
+on a sound pipeline). Chance plays no part in it, so it is the sharpest check
+here: a referee that counts other tickers, other days or other returns than
+its rules say moves the number. A fitted model, in turn, cannot honestly
+learn more than all of what was planted; one that does was scored on
+something it had seen.
 
 Two days later is the first return a score can earn: a score dated `t` trades
 at the close of `t+1` and is paid the return of day `t+2`. The loud and the
@@ -819,17 +832,25 @@ early column are new every day, so a pipeline that is one day off in either
 direction finds nothing where it should find everything, or earns where it
 should earn nothing. The models that learn the loud column use a label of one
 day, which is exactly the return that column moves; labels that begin a day
-early would teach them the early column instead.
+early would teach them the early column instead. On a handful of tickers
+over a few years (12 tickers from 2015, say) the neural net can fall short of
+50% for want of rows to learn from. That is not a leak; the default `--demo`
+panel and a real cache have plenty.
 
 **What it leaves alone.** The prices are cut at the end of dev before
-anything is computed, so nothing of the validation years or of the sealed
-test is in either copy: they cannot be scored, fitted on or looked at. Each
-copy has a price cache and a workspace of its own under `sanity_check/`, and
-that is where the referee's evaluation log and the research log of the check
-go. Your price cache, its evaluation log, your workspaces and the library are
-not written to, and no run of the check counts as a try. The copies of the
-prices are deleted when it ends (`--keep-data` keeps them); the strategy
-code, the scores and the report stay.
+anything is computed, so no price of the validation years or of the sealed
+test is in either copy: they cannot be scored, fitted on or shown. (Each
+training run still starts its validation step, as in research; it finds no
+validation days in the copy and stops at once.) Each copy has a price cache
+and a workspace of its own under `sanity_check/`, and that is where the
+referee's evaluation log and the research log of the check go. Your price
+cache, its evaluation log, your workspaces and the library are not written
+to, and no run of the check counts as a try. The copies of the prices are
+deleted when it ends (`--keep-data` keeps them); the strategy code, the
+scores and the report stay. If a copy cannot be deleted because a file in it
+is open in another program, the command and the report name the folder.
+`--workdir` has to be a new or empty folder, or the folder of an earlier
+check; anything else is left alone and the command stops.
 
 **What it cannot see.**
 
@@ -838,8 +859,18 @@ code, the scores and the report stay.
   and shuffling the returns takes such a column's advantage away. That is for
   the loader of each kind of data to prove (see
   [Company financials](#company-financials)).
-- The validation step. It runs the same code on later dates, and it is left
-  out on purpose so that no look at validation is used.
+- The future hidden in which rows exist: a stock list built with hindsight,
+  or companies that failed missing from the data (survivorship bias). The
+  list, the last bar of each company and the open, high, low and volume are
+  copied as they are, and the shuffled returns do not depend on them, so such
+  a data set scores zero here like any other. Only the referee's own use of
+  the list is checked, by the comparison with the planted IC. Whether the
+  list itself is free of hindsight is for the loader's tests to prove.
+- The validation step itself. No validation day is in the copies, on purpose,
+  so that no look at validation is used; the step runs the same code as dev
+  on later dates.
+- A strategy written on purpose to get round the guards. The three cheats are
+  the plain cases the guards are built for.
 - What the researcher model remembers about the years it is tested on.
 - A leak smaller than the noise. The report says how small a leak the run
   could have seen: on 500 stocks over nine years, a dev IC of about 0.003.
@@ -848,11 +879,14 @@ code, the scores and the report stay.
 again; a fluke does not. A failure that repeats means research results are
 not to be trusted until it is understood: the report names the check, and the
 table above says what kind of fault each one is there for. The tests in
-`tests/agent_tests/test_agent_sanity.py` break the pipeline on purpose in six
-ways (the referee pays the signal day's return, or trades a day early; a
-model is fitted on the days it is scored on; scores are made from the next
-day's features; labels begin a day early; the guards are switched off) and
-check that the sanity check fails each time.
+`tests/agent_tests/test_agent_sanity.py` break the pipeline on purpose in ten
+ways (the referee pays the signal day's return, trades a day early, uses the
+stock list of two days later, or drops companies that are about to stop
+trading; a model is fitted on the days it is scored on, seen from the
+shuffled and from the planted side; a dev period is scored by the model of
+the period after it; scores are made from the next day's features; labels
+begin a day early; the guards are switched off) and check that the sanity
+check fails each time.
 
 Run it again whenever the loader, the runner, the training code or the
 referee changes. It takes the universe, tickers, start, label horizon and

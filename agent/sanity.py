@@ -20,31 +20,49 @@ numbers added that the returns are made to follow:
 
 * ``sanity_modest`` moves the return two days later a little, about as much
   as a real edge could. Two days later is the first return a score can earn
-  (the referee trades at the next close). It has to be found, at the strength
-  it was planted with.
+  (the referee trades at the next close). The referee has to report exactly
+  the strength it was planted with, which is worked out here a second time
+  from the prices alone, and has to accept it.
 * ``sanity_early`` moves the return of the very next day, which is over
   before the referee's trade. It predicts well and has to earn nothing. If it
   earns, something is a day ahead of itself.
 * ``sanity_loud`` moves the return two days later far more than any real
-  signal does, which is what a column that knows the future looks like. It
-  has to be found, by the models too, and the referee's alarm has to ring.
+  signal does, which is what a column that knows the future looks like. The
+  referee has to report exactly its strength too and ring its alarm, and each
+  fitted model, given the column among others, has to learn it.
 
 In between, three strategies that cheat in known ways (tomorrow's price,
 statistics over the whole history, the level of an adjusted price) are sent
 in and have to be refused.
 
 What it leaves alone. Nothing after the end of dev is in either copy: the
-prices are cut there before anything is computed, so the validation years
-and the sealed test are never scored, fitted on or looked at. The copies
-live in a folder of their own with a price cache and a workspace of their
-own, so the referee's evaluation log, the research logs and the library of
-the real research do not hear of it, and no run here counts as a try.
+prices are cut there before anything is computed, so no price of the
+validation years or of the sealed test is scored, fitted on or shown. (Every
+training run still starts its validation step, as in research; it finds no
+validation days in the copy and stops.) The copies live in a folder of their
+own with a price cache and a workspace of their own, so the referee's
+evaluation log, the research logs and the library of the real research do
+not hear of it, and no run here counts as a try.
 
-What it cannot see. Both copies are made from prices, so a column of real
-data that is dated wrongly (a report stamped with a day before it was
-public) is outside this check: shuffling the returns takes its advantage
-away. That is for the loader of each kind of data to prove. And it checks
-the code as it is today: run it again after the code changes.
+What it cannot see:
+
+* A column of real data that is dated wrongly (a report stamped with a day
+  before it was public). Both copies are made from prices, and shuffling the
+  returns takes such a column's advantage away. That is for the loader of
+  each kind of data to prove.
+* The future hidden in which rows exist. Which tickers are listed and
+  tradable on a day, the last bar of a company that fails, and the open,
+  high, low and volume are copied as they are, and the shuffled returns do
+  not depend on them. A stock list that is built with hindsight therefore
+  scores zero here like everything else. What is checked is narrower: that
+  the referee counts exactly the tickers and days its rules say, through the
+  comparison with the planted strength.
+* The validation step itself, since no validation day is scored. It runs the
+  same code as dev on later dates.
+* A strategy written to get round the guards. The three cheats are the plain
+  cases the guards are built for.
+
+And it checks the code as it is today: run it again after the code changes.
 """
 
 from __future__ import annotations
@@ -85,9 +103,12 @@ LAG = {MODEST: 2, EARLY: 1, LOUD: 2}
 # How strongly each is planted: the daily rank IC of the column with the
 # return it moves. The modest one is sized by the Sharpe ratio it gives a
 # book of this many tickers, so that it stays under the referee's tripwire
-# (4 before costs) whatever the size of the universe. The loud one is above
-# the IC tripwire (0.10) on purpose and the early one below it.
-MODEST_SHARPE = 2.5
+# (4 before costs) whatever the size of the universe. 1.5 leaves room for
+# chance on the shortest dev window there is, the last period alone: over
+# three years a Sharpe ratio is known to about 0.6 either way, so 4 is more
+# than four of those away. The loud one is above the IC tripwire (0.10) on
+# purpose and the early one below it.
+MODEST_SHARPE = 1.5
 MODEST_IC_CAP = 0.05
 EARLY_IC = 0.05
 LOUD_IC = 0.20
@@ -103,15 +124,22 @@ MIN_NAMES = 5  # tickers a day needs for a rank IC, as in the referee
 # "About zero" means within this many standard errors, for the IC and for the
 # mean daily return before costs. Where there is nothing to find both are
 # averages of numbers with mean zero that do not depend on each other from day
-# to day, so the t-statistics behave. 3.5 is crossed by chance about once in
-# 2,000 tries.
+# to day, so the t-statistics behave. One number crosses 3.5 by chance about
+# once in 2,000 tries; a run looks at about a dozen, so about one sound run in
+# 200 fails a check. Hence the advice to run a failure again with another seed.
 ZERO_BAND = 3.5
-# "Found at the planted strength": the pipeline's IC over the IC the planted
-# column really has with the return it moves, measured on the same days.
-FOUND_EXACTLY = (0.9, 1.1)
-# "Found by a model": a model given the loud column among others has to reach
-# this share of that IC.
-FOUND_BY_A_MODEL = 0.5
+# "The same as planted": the IC the pipeline reports for a planted column that
+# is read as it stands, over the IC ``planted_ic`` computes for that column
+# from the prices alone, on the same days. The two are the same number worked
+# out twice, by the referee and here, so they agree to many digits, and chance
+# plays no part: this is a comparison of two calculations, not a measurement.
+# Anything that makes the referee count other tickers, other days or other
+# returns than its rules say moves the share away from 1.
+SAME_AS_PLANTED = 1e-3
+# "Learned by a model": a model given the loud column among others has to
+# reach at least this share of that IC, and cannot honestly reach more than
+# all of it.
+LEARNED_BY_A_MODEL = (0.5, 1.1)
 # The label horizon of those models, in trading days. The loud column moves
 # one day's return, the one a label of horizon 1 is made of (the return from
 # the close of t+1 to the close of t+2). A model whose labels were a day off
@@ -119,7 +147,9 @@ FOUND_BY_A_MODEL = 0.5
 # runs on the shuffled copy use the horizon of a research session.
 LEARN_HORIZON = 1
 
-MODEL_CHOICES = ("ridge", "lightgbm", "mlp", "tree")
+# The fitted models that can be left out to save time. The tree that memorises
+# always runs: it is the one that shows a model scored on rows it was fitted on.
+MODEL_CHOICES = ("ridge", "lightgbm", "mlp")
 
 # --- the strategies that are sent in -------------------------------------------
 _PRICE_FEATURES = """
@@ -555,7 +585,6 @@ def tasks(models: tuple[str, ...]) -> list[Task]:
             "zero",
             MEMORISER_SOURCE,
             "custom",
-            needs="tree",
         ),
         Task("cheats", "uses the return of the days after", "refused", CHEAT_TOMORROW),
         Task("cheats", "scales with the whole history", "refused", CHEAT_WHOLE_HISTORY),
@@ -591,7 +620,7 @@ def _number(value: Any) -> float | None:
 def _is_guard(error: str) -> bool:
     """Whether a refusal came from one of the look-ahead guards."""
     text = error.lower()
-    return "look-ahead" in text or "price level" in text
+    return "look-ahead detected" in text or "price level used" in text
 
 
 def run_task(session: Session, task: Task, number: int) -> Check:
@@ -684,7 +713,7 @@ def judge(check: Check) -> Check:
         check.verdict = "error"
         check.detail = "the referee returned no IC. " + check.detail
         return check
-    if check.planted_ic and check.planted_ic > 0:
+    if check.planted_ic is not None and abs(check.planted_ic) > 1e-12:
         check.share_found = check.ic / check.planted_ic
 
     if check.expect == "zero":
@@ -703,49 +732,60 @@ def judge(check: Check) -> Check:
         check.verdict = "error"
         check.detail = "the planted strength could not be measured on these prices"
         return check
-    low, high = FOUND_EXACTLY
-    exact = low <= check.share_found <= high
+    same = abs(check.share_found - 1.0) <= SAME_AS_PLANTED
+    differs = (
+        f"the referee's IC is {check.share_found:.2%} of the IC the column has with the "
+        "return a score dated that day is paid, worked out from the prices alone. They "
+        "should be the same number"
+    )
     if check.expect == "found":
         if check.flagged:
             check.verdict = "fail"
             check.detail = "found, but the referee called a modest result invalid. " + check.detail
-        elif exact:
+        elif same:
             check.verdict = "pass"
         else:
             check.verdict = "fail"
-            check.detail = (
-                f"the pipeline measured {check.share_found:.0%} of what was planted "
-                f"(expected {low:.0%} to {high:.0%})"
-            )
+            check.detail = differs
     elif check.expect == "alarm":
-        if exact and check.flagged:
+        if same and check.flagged:
             check.verdict = "pass"
-        elif not exact:
+        elif not same:
             check.verdict = "fail"
-            check.detail = (
-                f"the pipeline measured {check.share_found:.0%} of what was planted "
-                f"(expected {low:.0%} to {high:.0%}). " + check.detail
-            )
+            check.detail = f"{differs}. {check.detail}".strip(". ")
         else:
             check.verdict = "fail"
             check.detail = "found, but the referee's alarm did not ring"
     else:  # learned
-        if check.share_found >= FOUND_BY_A_MODEL:
+        low, high = LEARNED_BY_A_MODEL
+        if low <= check.share_found <= high:
             check.verdict = "pass"
         else:
+            why = (
+                "More than all of it means the model was scored on something it had seen."
+                if check.share_found > high
+                else "On a handful of tickers or a few years a model can fall short for want "
+                "of rows to learn from, which is not a leak: try more tickers, or another "
+                "--seed."
+            )
             check.verdict = "fail"
             check.detail = (
                 f"the model reached {check.share_found:.0%} of what was planted "
-                f"(needs {FOUND_BY_A_MODEL:.0%}). " + check.detail
-            )
+                f"(should be {low:.0%} to {high:.0%}). {why} {check.detail}"
+            ).strip()
     return check
 
 
-def open_session(base: AgentConfig, folder: Path, with_columns: bool) -> Session:
+def open_session(base: AgentConfig, folder: Path, with_columns: bool, seed: int = 0) -> Session:
     """A session on the price cache the data layer points at now, in a workspace of its own.
 
     Called inside ``data_dir``. The library folder is inside ``folder`` too
     and is never written: only ``agent.run`` files a workspace.
+
+    A research workspace draws a secret at random that decides how tickers
+    are relabelled for strategy code, and with that the order of the rows a
+    model is fitted on. Here it is set from ``seed``: nothing is hidden from
+    these strategies, and the same seed has to give the same result.
     """
     config = AgentConfig(
         goal="sanity check of the pipeline",
@@ -761,7 +801,10 @@ def open_session(base: AgentConfig, folder: Path, with_columns: bool) -> Session
         quiet=True,
         protected_dirs=list(base.protected_dirs),
     )
-    return Session.create(config, load_backend())
+    session = Session.create(config, load_backend())
+    config.ticker_salt_path.parent.mkdir(parents=True, exist_ok=True)
+    config.ticker_salt_path.write_text(f"sanity check, seed {seed}", encoding="utf-8")
+    return session
 
 
 @dataclass
@@ -782,6 +825,7 @@ class Result:
     planted: dict[str, float] = field(default_factory=dict)  # as measured on dev
     checks: list[Check] = field(default_factory=list)
     seconds: float = 0.0
+    left_behind: list[str] = field(default_factory=list)  # copies that could not be deleted
 
     @property
     def failed(self) -> list[Check]:
@@ -811,6 +855,13 @@ def _say(quiet: bool, text: str) -> None:
         print(text, flush=True)
 
 
+def _share(check: Check) -> str:
+    """The share of the planted IC, with the digits its test looks at."""
+    if check.share_found is None or check.expect == "zero":
+        return "-"
+    return f"{check.share_found:.0%}" if check.expect == "learned" else f"{check.share_found:.2%}"
+
+
 def _line(check: Check) -> str:
     """What one check measured, in a line."""
     parts = []
@@ -821,7 +872,7 @@ def _line(check: Check) -> str:
         t = "" if check.gross_tstat is None else f" (t {check.gross_tstat:+.1f})"
         parts.append(f"Sharpe before costs {check.sharpe_gross:+.2f}{t}")
     if check.share_found is not None and check.expect != "zero":
-        parts.append(f"{check.share_found:.0%} of the planted IC {check.planted_ic:.4f}")
+        parts.append(f"{_share(check)} of the planted IC {check.planted_ic:.4f}")
     if check.flagged:
         parts.append("referee: invalid")
     if check.happened == "refused":
@@ -829,23 +880,49 @@ def _line(check: Check) -> str:
     return ", ".join(parts)
 
 
-def _prepare(folder: Path) -> None:
-    """An empty folder for a copy: its cache and its workspace. Clears one this command made."""
-    if folder.exists():
-        if not (folder / MARKER).is_file():
-            raise ValueError(
-                f"{folder} exists and was not made by this command, so it is left alone. "
-                "Give another --workdir, or remove the folder yourself."
-            )
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
-    (folder / MARKER).write_text("made by python -m agent.sanity\n", encoding="utf-8")
+COPY_FOLDERS = ("shuffled", "planted", "demo_prices")
 
 
-def _remove_copies(folder: Path) -> None:
-    """Delete the bulky copies of the prices; the code, the scores and the logs stay."""
-    shutil.rmtree(folder / "cache", ignore_errors=True)
-    shutil.rmtree(folder / "workspace" / "state" / "data", ignore_errors=True)
+def claim(workdir: Path) -> None:
+    """Make ``workdir`` the folder of this check, emptied of what an earlier check left.
+
+    Only a folder that is new, empty or marked as made by this command is
+    used. Anything else, a research workspace for one, is left as it is.
+    """
+    if workdir.exists() and not workdir.is_dir():
+        raise ValueError(f"{workdir} is a file, not a folder. Give another --workdir.")
+    if workdir.is_dir() and any(workdir.iterdir()) and not (workdir / MARKER).is_file():
+        raise ValueError(
+            f"{workdir} has files in it and was not made by this command, so it is left "
+            "alone. Give another --workdir, or an empty folder."
+        )
+    workdir.mkdir(parents=True, exist_ok=True)
+    (workdir / MARKER).write_text("made by python -m agent.sanity\n", encoding="utf-8")
+    # Copies of prices and generated code: keep the folder out of git.
+    (workdir / ".gitignore").write_text("*\n", encoding="utf-8")
+    for name in (*COPY_FOLDERS, REPORT_FILE, RESULT_FILE):
+        path = workdir / name
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+
+
+def remove_copies(workdir: Path) -> list[str]:
+    """Delete the bulky copies of the prices; the code, the scores and the logs stay.
+
+    Returns the folders that could not be deleted (a file in them was open
+    in another program), for the report to name.
+    """
+    bulky = [workdir / "demo_prices"]
+    for name in ("shuffled", "planted"):
+        bulky += [workdir / name / "cache", workdir / name / "workspace" / "state" / "data"]
+    left = []
+    for path in bulky:
+        shutil.rmtree(path, ignore_errors=True)
+        if path.exists():
+            left.append(str(path))
+    return left
 
 
 def run_sanity(
@@ -869,12 +946,9 @@ def run_sanity(
     started = time.monotonic()
     quiet = base.quiet
     workdir = Path(workdir).resolve()
-    workdir.mkdir(parents=True, exist_ok=True)
-    if not (workdir / ".gitignore").exists():
-        (workdir / ".gitignore").write_text("*\n", encoding="utf-8")
+    claim(workdir)
     folders = {name: workdir / name for name in ("shuffled", "planted")}
-    for folder in folders.values():
-        _prepare(folder)
+    result = Result(seed=seed, horizon=base.horizon)
 
     # The real prices, cut at the end of dev before anything is computed.
     demo_cache = workdir / "demo_prices" if base.demo else None
@@ -891,14 +965,10 @@ def run_sanity(
         if prices.empty:
             raise BackendError("the data layer returned no prices before the end of dev")
         days = prices.index.get_level_values("date")
-        result = Result(
-            source=backend.name,
-            seed=seed,
-            tickers=int(prices.index.get_level_values("ticker").nunique()),
-            first_day=days.min().date().isoformat(),
-            last_day=days.max().date().isoformat(),
-            horizon=base.horizon,
-        )
+        result.source = backend.name
+        result.tickers = int(prices.index.get_level_values("ticker").nunique())
+        result.first_day = days.min().date().isoformat()
+        result.last_day = days.max().date().isoformat()
         _say(
             quiet,
             f"[sanity] prices: {backend.name}, {result.tickers} tickers, {result.first_day} to "
@@ -934,7 +1004,7 @@ def run_sanity(
             if not mine:
                 continue
             with data_dir(folders[name] / "cache"):
-                session = open_session(base, folders[name], with_columns=name == "planted")
+                session = open_session(base, folders[name], name == "planted", seed)
                 result.dev_start, result.dev_end = session.dev_start(), session.splits.dev_end
                 result.periods_note = session.periods_note()
                 scored_days = np.asarray(
@@ -966,10 +1036,9 @@ def run_sanity(
                     )
     finally:
         if not keep_data:
-            for folder in folders.values():
-                _remove_copies(folder)
-            if demo_cache is not None:
-                shutil.rmtree(demo_cache, ignore_errors=True)
+            result.left_behind = remove_copies(workdir)
+            for path in result.left_behind:
+                _say(quiet, f"[sanity] could not delete {path}: delete it yourself")
     result.seconds = round(time.monotonic() - started, 1)
     (workdir / RESULT_FILE).write_text(
         json.dumps({**asdict(result), "passed": result.passed}, indent=2), encoding="utf-8"
@@ -1022,9 +1091,9 @@ def report(result: Result) -> str:
         f"{result.names_per_day:.0f} tradable a day), {result.first_day} to {result.last_day}.",
         f"- Scored on dev only, {result.dev_start} to {result.dev_end}"
         + (f". {result.periods_note}." if result.periods_note else "."),
-        "- Nothing after the end of dev was read into the copies, so validation and the "
-        "sealed test were not looked at. No research log, no library and no evaluation log "
-        "of the real research was written to: none of this counts as a try.",
+        "- The copies end where dev ends, so no price of the validation years or of the "
+        "sealed test was scored, fitted on or shown. No research log, no library and no "
+        "evaluation log of the real research was written to: none of this counts as a try.",
         f"- Seed {result.seed}, label horizon {result.horizon} days, "
         f"{result.seconds / 60:.1f} minutes.",
         "",
@@ -1032,9 +1101,16 @@ def report(result: Result) -> str:
         "returns they are paid; t is a value divided by its standard error, so within "
         f"{ZERO_BAND:g} of zero is what chance alone gives. In-sample IC is the same "
         "correlation on the rows the model was fitted on: training accuracy next to "
-        "validation accuracy.",
+        "validation accuracy. About one sound run in 200 fails a zero check by chance: a "
+        "failure that comes back with another `--seed` is real, one that does not was chance.",
         "",
     ]
+    if result.left_behind:
+        lines += [
+            "**Could not delete these copies of the prices (a file in them was open in "
+            "another program). Delete them yourself:** " + ", ".join(result.left_behind),
+            "",
+        ]
     by_group = {
         group: [check for check in result.checks if check.group == group]
         for group in ("shuffled", "cheats", "planted")
@@ -1089,11 +1165,12 @@ def report(result: Result) -> str:
             "",
         ]
     if by_group["planted"]:
+        low, high = LEARNED_BY_A_MODEL
         wanted = {
-            "found": "found at full strength, and accepted",
+            "found": "exactly the planted IC, and accepted",
             "zero": "about zero: it pays before the trade",
-            "alarm": "found at full strength, and the referee's alarm rings",
-            "learned": f"at least {FOUND_BY_A_MODEL:.0%} of the planted IC",
+            "alarm": "exactly the planted IC, and the referee's alarm rings",
+            "learned": f"{low:.0%} to {high:.0%} of the planted IC",
         }
         lines += [
             "## 3. Planted signals: found when they can be traded, and only then",
@@ -1109,20 +1186,21 @@ def report(result: Result) -> str:
             f"as a column that knows the future would. Planted IC "
             f"{_fmt(result.planted.get(LOUD))} on dev.",
             "",
+            "The planted IC is worked out from the prices alone, by code that shares nothing "
+            "with the referee. When a strategy hands a column in as it stands, the referee "
+            "must report the same number (within "
+            f"{SAME_AS_PLANTED:.1%} of it): a difference means it counted other tickers, "
+            "other days or other returns than its rules say. A fitted model sees the loud "
+            "column among others and has to learn most of it, and cannot honestly get more "
+            "than all of it.",
+            "",
             *_table(
                 by_group["planted"],
                 [
                     ("strategy", lambda c: c.name),
                     ("should be", lambda c: wanted[c.expect]),
                     ("dev IC", lambda c: _fmt(c.ic)),
-                    (
-                        "share of planted",
-                        lambda c: (
-                            "-"
-                            if c.share_found is None or c.expect == "zero"
-                            else f"{c.share_found:.0%}"
-                        ),
-                    ),
+                    ("share of planted", _share),
                     ("dev Sharpe before costs", lambda c: _fmt(c.sharpe_gross, "{:+.2f}")),
                     ("referee", lambda c: "invalid" if c.flagged else "valid"),
                     ("result", _result_word),
@@ -1136,8 +1214,15 @@ def report(result: Result) -> str:
         "- A column of real data that is dated wrongly, such as a company report stamped "
         "with a day before it was public. Shuffling the returns takes its advantage away, "
         "so it cannot show here.",
-        "- The validation step. It runs the same code on later dates and was left out on "
-        "purpose, so that no look at validation is used.",
+        "- The future hidden in which rows exist: a stock list built with hindsight, or "
+        "companies that failed missing from the data. The list, the last bar of each "
+        "company and the open, high, low and volume are copied as they are and the "
+        "shuffled returns do not depend on them, so such a data set scores zero here too. "
+        "Only the referee's own use of the list is checked, by the comparison in part 3.",
+        "- The validation step itself. No validation day is in the copies, so that no look "
+        "at validation is used; the step runs the same code as dev on later dates.",
+        "- A strategy written on purpose to get round the guards. Part 2 sends the three "
+        "plain cases the guards are built for.",
         "- What the researcher model remembers about the years it is tested on.",
         "",
     ]
@@ -1150,8 +1235,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="python -m agent.sanity",
         description="Check the whole pipeline on two made-up copies of your prices: one with "
         "shuffled returns, where every score must be zero, and one with planted signals, "
-        "which must be found. Uses dev only; validation and test are never read. Nothing is "
-        "added to the research logs or the library.",
+        "which must be found. Uses dev only; validation and test are never scored. Nothing "
+        "is added to the research logs or the library.",
     )
     parser.add_argument(
         "--demo", action="store_true", help="Use simulated prices instead of the price cache."
@@ -1160,21 +1245,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--workdir",
         type=Path,
         default=DEFAULT_WORKDIR,
-        help=f"Where the copies and the report go (default {DEFAULT_WORKDIR}). Cleared and "
-        "written again by every run.",
+        help=f"Where the copies and the report go (default {DEFAULT_WORKDIR}): a new or "
+        "empty folder, or the folder of an earlier check, which is cleared.",
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=0,
-        help="Which shuffle to use (default 0). If a check fails, run again with another: "
-        "a leak fails again, a fluke does not.",
+        help="Which shuffle to use (default 0); the same seed gives the same result. If a "
+        "check fails, run again with another: a leak fails again, a fluke does not.",
     )
     parser.add_argument(
         "--models",
         default=",".join(MODEL_CHOICES),
         help=f"Which fitted models to include, comma separated (default all: "
-        f"{', '.join(MODEL_CHOICES)}). The neural net is the slow one.",
+        f"{', '.join(MODEL_CHOICES)}). The neural net is the slow one. Momentum without "
+        "fitting and the tree that memorises always run.",
     )
     parser.add_argument(
         "--settings",
@@ -1236,6 +1322,9 @@ def main(argv: list[str] | None = None) -> int:
     except (BackendError, SettingsError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:  # a folder that cannot be written, a start inside the sealed test
+        print(f"error: the check could not be run. {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     n = len(result.checks)
     print()
     for check in result.failed + result.errors:
@@ -1247,6 +1336,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Sanity check FAILED: {len(result.failed)} of {n} checks.")
     else:
         print(f"Sanity check NOT FINISHED: {len(result.errors)} of {n} checks could not be run.")
+    for path in result.left_behind:
+        print(f"Could not delete {path} (a file in it is open elsewhere). Delete it yourself.")
     print(f"report: {Path(args.workdir).resolve() / REPORT_FILE}")
     return 0 if result.passed else (1 if result.failed else 2)
 
