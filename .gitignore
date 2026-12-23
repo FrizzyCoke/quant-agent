@@ -20,3 +20,7 @@ data/raw/
 
 # The library of all research (agent/library.py): generated code and results.
 research_memory/
+
+# The page of charts (`python -m agent.dashboard`). It holds validation results
+# and daily returns made from the price data: local only, never commit it.
+dashboard.html

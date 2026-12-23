@@ -64,6 +64,13 @@ only, never validation) and `--references` gives it a short reading list of publ
 `python -m agent.library show` lists what is on file. See
 [agent/README.md](agent/README.md#the-library-one-count-of-tries-across-workspaces).
 
+To see the research instead of reading reports, `python -m agent.dashboard` writes
+`dashboard.html` and opens it in the browser: for every workspace under `runs/`, how $1 would
+have grown in each strategy next to the baseline, the falls on the way, the dev result next to
+the validation result, and all workspaces side by side, with the terms explained in plain words.
+It reads the workspaces and changes nothing. See
+[agent/README.md](agent/README.md#the-dashboard-the-research-in-charts).
+
 ### Settings and the API key
 
 Everything a flag can set has a line in [`settings.toml`](settings.toml), with a comment on what

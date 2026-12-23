@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="quant-agent dashboard">
+<title>Research dashboard</title>
+<style>
+/* The page template of `python -m agent.dashboard` (see agent/dashboard.py).
+   Everything is in this one file: no library, no font, no request to anywhere. */
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --wash: rgba(37, 125, 224, 0.10);
+  --accent: #257de0;
+  --faint: #c9c9c9;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  --good-ink: #006c10;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --wash: rgba(51, 140, 237, 0.16);
+    --accent: #338ced;
+    --faint: #4a4a4a;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23;
+    --good-ink: #53c556;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main, header.top, footer { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+header.top { padding-top: 28px; }
+h1 { font-size: 26px; margin: 0 0 4px; font-weight: 650; }
+h2 { font-size: 19px; margin: 0 0 4px; font-weight: 650; }
+h3 { font-size: 15px; margin: 0 0 2px; font-weight: 650; }
+p { margin: 0 0 10px; }
+.sub, .note { color: var(--ink-2); }
+.note { font-size: 13px; }
+section { margin: 26px 0; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px 18px; margin-top: 12px;
+}
+.banner { border-left: 4px solid var(--warning); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.tile .k { color: var(--ink-2); font-size: 13px; }
+.tile .v { font-size: 26px; font-weight: 650; line-height: 1.25; }
+.tile .d { color: var(--ink-2); font-size: 13px; }
+
+/* the four periods */
+.periods { display: flex; gap: 2px; height: 16px; margin: 12px 0 8px; }
+.periods > div { border-radius: 4px; min-width: 24px; }
+.p-fit { background: var(--axis); }
+.p-dev { background: var(--wash); border: 2px solid var(--accent); }
+.p-validation { background: var(--accent); }
+.p-test { background: repeating-linear-gradient(135deg, var(--grid) 0 5px, var(--surface) 5px 10px); border: 1px solid var(--axis); }
+.period-notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+.period-notes .name { font-weight: 650; display: flex; align-items: center; gap: 7px; }
+.period-notes .key { width: 14px; height: 10px; border-radius: 3px; flex: none; }
+.period-notes .dates { color: var(--ink-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.period-notes .was { font-size: 13px; }
+
+/* dev next to validation, one row per configuration */
+.pairs { margin-top: 10px; }
+.pair-row { display: grid; grid-template-columns: minmax(130px, 250px) 1fr; align-items: center; column-gap: 12px; min-height: 30px; border-radius: 6px; }
+.pair-row.head { min-height: 22px; margin-top: 8px; }
+.pair-row.head .who { font-weight: 650; }
+.pair-row .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.pair-row.base .who { color: var(--ink-2); }
+.pair-row:not(.head):not(.axis):hover, .pair-row:focus-visible { background: var(--page); outline: none; }
+.pair-plot { position: relative; height: 30px; }
+.pair-plot .zero, .pair-plot .tick { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
+.pair-plot .zero { background: var(--axis); }
+.pair-plot .bar { position: absolute; top: 14px; height: 2px; background: var(--accent); }
+.pair-plot .dot { position: absolute; top: 9px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; border: 2px solid var(--accent); background: var(--surface); box-shadow: 0 0 0 2px var(--surface); }
+.pair-plot .dot.val { background: var(--accent); }
+.base .pair-plot .bar { background: var(--ink-2); }
+.base .pair-plot .dot { border-color: var(--ink-2); }
+.base .pair-plot .dot.val { background: var(--ink-2); }
+.pair-plot .num { position: absolute; top: 5px; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pair-plot .num.left { transform: translateX(-100%); margin-left: -11px; }
+.pair-plot .num.right { margin-left: 11px; }
+.pair-row.axis { min-height: 18px; }
+.pair-row.axis .pair-plot { height: 18px; }
+.pair-row.axis .lab { position: absolute; top: 0; transform: translateX(-50%); font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; font-size: 13px; color: var(--ink-2); margin: 8px 0 2px; }
+.legend .item { display: inline-flex; align-items: center; gap: 6px; }
+.legend .dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--accent); background: var(--surface); }
+.legend .dot.val { background: var(--accent); }
+.legend .dot.grey { border-color: var(--ink-2); background: var(--ink-2); }
+.key-line { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--ink-2); border-radius: 2px; flex: none; }
+.key-line.thin { border-top-width: 1px; border-color: var(--faint); }
+
+/* tables */
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--ink-2); font-weight: 500; font-size: 13px; vertical-align: bottom; line-height: 1.3; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+td.n { white-space: nowrap; }
+tbody tr.pickable { cursor: pointer; }
+tbody tr.pickable:hover { background: var(--page); }
+tbody tr.on { background: var(--wash); }
+td .idea { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-width: 160px; max-width: 320px; }
+td .small { color: var(--ink-2); font-size: 12.5px; }
+.tag { display: inline-block; font-size: 12px; color: var(--ink-2); border: 1px solid var(--axis); border-radius: 20px; padding: 0 7px; margin-left: 6px; white-space: nowrap; }
+.chip { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.chip .mark { width: 16px; height: 16px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: #ffffff; flex: none; }
+.chip.pass .mark, .chip.clear .mark { background: var(--good); }
+.chip.caution .mark, .chip.within .mark { background: var(--warning); color: #0b0b0b; }
+.chip.reject .mark { background: var(--critical); }
+.chip.none .mark, .chip.behind .mark, .chip.unknown .mark { background: var(--ink-2); }
+.minibar { position: relative; display: inline-block; width: 70px; height: 12px; vertical-align: middle; margin-right: 8px; }
+.minibar .z { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--axis); }
+.minibar .b { position: absolute; top: 3px; height: 6px; background: var(--accent); border-radius: 0 3px 3px 0; }
+.minibar .b.neg { border-radius: 3px 0 0 3px; }
+.minibar.grey .b { background: var(--ink-2); }
+
+/* controls */
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+button { font: inherit; color: inherit; }
+.tabs button, .linkish {
+  background: var(--surface); border: 1px solid var(--axis); border-radius: 20px; padding: 4px 14px; cursor: pointer;
+}
+.tabs button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.linkish { font-size: 13px; padding: 2px 10px; }
+button.plain { background: none; border: 0; padding: 0; font-weight: 650; cursor: pointer; }
+label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
+.picked { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 20px; padding: 1px 4px 1px 9px; color: var(--ink); background: var(--surface); }
+.picked button { border: 0; background: none; cursor: pointer; color: var(--ink-2); padding: 0 5px; font-size: 15px; line-height: 1; }
+
+/* the growth and drop charts */
+.panels { display: grid; gap: 4px 18px; margin-top: 6px; }
+.panel-title { font-size: 13px; font-weight: 650; }
+.panel-title .key { display: inline-block; width: 14px; height: 10px; border-radius: 3px; margin-right: 7px; }
+.panel-title .note { display: block; font-weight: 400; }
+.row-title { grid-column: 1 / -1; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+svg.chart { display: block; width: 100%; outline: none; }
+svg.chart:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+svg.chart text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+svg.chart text.end { fill: var(--ink); }
+.empty { color: var(--ink-2); font-size: 13px; border: 1px dashed var(--axis); border-radius: 8px; padding: 18px; align-self: stretch; }
+#tip {
+  position: fixed; z-index: 10; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16); border-radius: 8px; padding: 8px 10px; font-size: 13px; min-width: 150px; display: none;
+}
+#tip .when { font-weight: 650; margin-bottom: 4px; }
+#tip .line { display: grid; grid-template-columns: 22px 1fr auto auto; gap: 8px; align-items: center; }
+#tip .line b { font-variant-numeric: tabular-nums; }
+#tip .line .dd { color: var(--ink-2); font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
+
+/* one run in detail */
+.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; margin-top: 8px; }
+.quote { border-left: 3px solid var(--axis); padding-left: 10px; margin: 6px 0 10px; }
+ul.plain { margin: 4px 0 10px; padding-left: 18px; }
+details { margin-top: 10px; }
+summary { cursor: pointer; font-weight: 650; }
+dl.words { display: grid; grid-template-columns: minmax(120px, 190px) 1fr; gap: 8px 16px; margin: 10px 0 0; }
+dl.words dt { font-weight: 650; }
+dl.words dd { margin: 0; }
+footer { color: var(--ink-2); font-size: 13px; padding-bottom: 36px; }
+@media (max-width: 760px) {
+  .panels { grid-template-columns: 1fr !important; }
+  .pair-row { grid-template-columns: 1fr; }
+  .pair-row.head > div:last-child, .pair-row.axis .who { display: none; }
+  dl.words { grid-template-columns: 1fr; gap: 2px 0; }
+  dl.words dd { margin-bottom: 8px; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Research dashboard</h1>
+  <div class="sub" id="written"></div>
+</header>
+<main id="main"></main>
+<footer><p>Made by <code>python -m agent.dashboard</code> from the research logs and the daily returns the referee saved. Making this page trains nothing and scores nothing. It shows validation results, which the researcher never sees, and it is made from your price data: keep it on this machine.</p></footer>
+<div id="tip" role="status"></div>
+<script>
+(function () {
+"use strict";
+const DATA = /*DASHBOARD_DATA*/null;
+const MINUS = "\u2212";
+const SLOTS = 6;
+const SPLITS = ["dev", "validation"];
+const SPLIT_NAME = { dev: "Dev", validation: "Validation" };
+const SPLIT_NOTE = {
+  dev: "researcher saw these scores and chose by them",
+  validation: "researcher never saw these: held-out data, scored once",
+};
+const VERDICT_MARK = { pass: "\u2713", caution: "!", reject: "\u00d7", "not audited": "\u2013" };
+const NOISE_WORDS = { clear: "significant", within: "within noise", behind: "not ahead", unknown: "not measurable" };
+const NOISE_MARK = { clear: "\u2713", within: "!", behind: "\u2013", unknown: "?" };
+
+// ---- building blocks. Text from the data only ever goes in as text. ----
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key === "css") node.style.cssText = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  fill(node, kids);
+  return node;
+}
+function fill(node, kids) {
+  for (const kid of kids.flat(3)) {
+    if (kid == null || kid === false) continue;
+    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+function svg(tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs || {})) if (value != null) node.setAttribute(key, value);
+  if (text != null) node.textContent = text;
+  return node;
+}
+function num(value, digits = 2) {
+  if (value == null) return "n/a";
+  const text = Math.abs(value).toFixed(digits);
+  return (value < 0 && Number(text) !== 0 ? MINUS : "") + text;
+}
+function signed(value, digits = 2) {
+  if (value == null) return "n/a";
+  return (value > 0 && Number(value.toFixed(digits)) !== 0 ? "+" : "") + num(value, digits);
+}
+function pct(value, digits = 1) { return value == null ? "n/a" : num(value * 100, digits) + "%"; }
+function money(value) { return value == null ? "n/a" : "$" + value.toFixed(2); }
+function niceStep(span, target) {
+  const raw = span / target, power = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * power >= raw) return m * power;
+  return 10 * power;
+}
+function ticksBetween(lo, hi, step) {
+  const out = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-6; v += step) out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+  return out;
+}
+function chip(kind, mark, label) {
+  return el("span", { class: "chip " + kind }, el("span", { class: "mark", "aria-hidden": "true", text: mark }), label);
+}
+function verdictChip(run) {
+  if (!run.verdict) return null;
+  return chip(run.verdict === "not audited" ? "none" : run.verdict, VERDICT_MARK[run.verdict] || "?", run.verdict);
+}
+function noiseChip(run) {
+  if (!run.noise) return null;
+  return chip(run.noise.state, NOISE_MARK[run.noise.state] || "?", NOISE_WORDS[run.noise.state] || run.noise.state);
+}
+function tile(label, value, detail) {
+  return el("div", { class: "tile" }, el("div", { class: "k", text: label }), el("div", { class: "v" }, value), detail ? el("div", { class: "d" }, detail) : null);
+}
+function runOf(study, id) { return study.runs.find((run) => run.id === id) || null; }
+function sharpe(run, split) { const r = run && run.results[split]; return r && r.valid ? r.sharpe : null; }
+
+// ---- what is on screen ----
+const state = { study: null, picked: {}, focus: {}, faint: true };
+
+function defaultPicks(study) {
+  // The shortlist, or the best three on dev when nothing was tested on validation.
+  const ids = study.shortlist.length ? study.shortlist.slice(0, 4)
+    : study.runs.filter((run) => !run.baseline && run.rank != null).slice(0, 3).map((run) => run.id);
+  const picked = {};
+  ids.forEach((id, slot) => { if (hasCurve(study, id)) picked[id] = slot; });
+  return picked;
+}
+function hasCurve(study, id) { return SPLITS.some((split) => study.growth[split][id]); }
+function freeSlot(picked) {
+  const used = new Set(Object.values(picked));
+  for (let slot = 0; slot < SLOTS; slot++) if (!used.has(slot)) return slot;
+  return null;
+}
+function colorOf(study, id) {
+  if (id === study.baseline) return "var(--ink-2)";
+  const slot = state.picked[study.id][id];
+  return slot == null ? "var(--faint)" : "var(--s" + (slot + 1) + ")";
+}
+
+// ---- the top of the page ----
+function renderPeriods(study) {
+  const p = study.periods || {};
+  const days = (pair) => pair ? Math.max((new Date(pair[1]) - new Date(pair[0])) / 864e5, 30) : 0;
+  // Since dev and validation are walked through in periods, the model is fitted again
+  // at the start of each period, on everything before it.
+  const refits = p.refits ? [...(p.refits.dev || []), ...(p.refits.validation || [])] : [];
+  const fitNote = refits.length
+    ? "The first model learns from these years. The model is then trained again on everything before, at the start of each later period (" + refits.map((day) => day.slice(0, 4)).join(", ") + "), and each model scores only its own period."
+    : "The model learns from these years.";
+  const parts = [
+    ["fit", "Fit", p.fit, fitNote, "You know it as the training set."],
+    ["dev", "Dev", p.dev, "Every idea is scored here, and the researcher sees the score and uses it to choose and to tune.", "You know it as the validation set."],
+    ["validation", "Validation", p.validation, "Only the few best ideas are scored here, once each, after the search has ended. The researcher never sees it.", "You know it as the test set."],
+    ["test", "Test", p.test_start ? [p.test_start, null] : null, "Sealed. Nothing has been scored here. It is kept for one last check of one chosen idea.", "A second test set, held back."],
+  ].filter((part) => part[2]);
+  if (!parts.length) return null;
+  const longest = Math.max(...parts.map((part) => days(part[2][1] ? part[2] : null)));
+  return el("div", { class: "card" },
+    el("h2", { text: "The four periods, and what you may know them as" }),
+    el("p", { class: "sub", text: "The years of price history are cut into four parts that never overlap. The names differ from the usual train, validation and test." }),
+    el("div", { class: "periods", "aria-hidden": "true" }, parts.map((part) =>
+      el("div", { class: "p-" + part[0], css: "flex:" + (part[2][1] ? days(part[2]) : longest * 0.3).toFixed(0) + " 1 0" }))),
+    el("div", { class: "period-notes" }, parts.map((part) => el("div", null,
+      el("div", { class: "name" }, el("span", { class: "key p-" + part[0] }), part[1]),
+      el("div", { class: "dates", text: part[2][1] ? part[2][0] + " to " + part[2][1] : "from " + part[2][0] }),
+      el("div", { text: part[3] }),
+      el("div", { class: "was sub", text: part[4] })))));
+}
+
+function pairRows(studies) {
+  // One row per configuration tested on validation, and one for each baseline.
+  const rows = [];
+  for (const study of studies) {
+    const base = runOf(study, study.baseline);
+    let shown = study.shortlist.map((id) => runOf(study, id));
+    if (!shown.length) shown = study.runs.filter((run) => !run.baseline && run.rank != null).slice(0, 1);
+    if (!shown.length && !base) continue;  // nothing scored there yet
+    rows.push({ head: true, study });
+    for (const run of shown) rows.push({ study, run, dev: sharpe(run, "dev"), val: sharpe(run, "validation") });
+    if (base) rows.push({ study, run: base, base: true, dev: sharpe(base, "dev"), val: sharpe(base, "validation") });
+  }
+  return rows;
+}
+
+function renderPairs(studies) {
+  const rows = pairRows(studies);
+  const values = rows.flatMap((row) => [row.dev, row.val]).filter((v) => v != null);
+  if (!values.length) return el("p", { class: "note", text: "No idea has been scored yet." });
+  let lo = Math.min(0, ...values), hi = Math.max(0, ...values);
+  const step = niceStep(hi - lo || 1, 5);
+  // Room at both ends for the numbers printed beside the dots.
+  lo = Math.floor(lo / step) * step - step * 0.9; hi = Math.ceil(hi / step) * step + step * 0.9;
+  const at = (v) => ((v - lo) / (hi - lo) * 100).toFixed(2) + "%";
+  const ticks = ticksBetween(lo + step * 0.9, hi - step * 0.9, step);
+  const grid = () => ticks.map((t) => el("div", { class: t === 0 ? "zero" : "tick", css: "left:" + at(t) }));
+  const box = el("div", { class: "pairs" });
+  box.append(el("div", { class: "pair-row axis" }, el("div", { class: "who note", text: "Sharpe ratio" }),
+    el("div", { class: "pair-plot" }, ticks.map((t) => el("div", { class: "lab", css: "left:" + at(t), text: num(t, step < 0.1 ? 2 : 1) })))));
+  for (const row of rows) {
+    if (row.head) {
+      box.append(el("div", { class: "pair-row head" },
+        el("div", { class: "who", text: row.study.label + (row.study.demo ? " (simulated prices)" : "") }), el("div")));
+      continue;
+    }
+    const name = row.base ? "baseline (12-1 momentum)" : row.run.id + (row.run.id === row.study.pick ? ", the pick" : "");
+    const plot = el("div", { class: "pair-plot" }, grid());
+    if (row.dev != null && row.val != null) {
+      const a = Math.min(row.dev, row.val), b = Math.max(row.dev, row.val);
+      plot.append(el("div", { class: "bar", css: "left:" + at(a) + ";width:" + ((b - a) / (hi - lo) * 100).toFixed(2) + "%" }));
+    }
+    // The left-most value is printed to its left, the other to its right, so they never collide.
+    const devLeft = row.val == null || row.dev <= row.val;
+    if (row.dev != null) plot.append(el("div", { class: "dot", css: "left:" + at(row.dev) }),
+      el("div", { class: "num " + (devLeft && row.val != null ? "left" : "right"), css: "left:" + at(row.dev), text: num(row.dev) }));
+    if (row.val != null) plot.append(el("div", { class: "dot val", css: "left:" + at(row.val) }),
+      el("div", { class: "num " + (devLeft ? "right" : "left"), css: "left:" + at(row.val), text: num(row.val) }));
+    const said = name + ": dev Sharpe " + num(row.dev) + ", validation " + (row.val == null ? "not tested" : num(row.val));
+    box.append(el("div", {
+      class: "pair-row" + (row.base ? " base" : ""), tabindex: "0", title: said, "aria-label": said,
+      onclick: () => choose(row.study.id, row.run.id),
+      onkeydown: (event) => { if (event.key === "Enter") choose(row.study.id, row.run.id); },
+    }, el("div", { class: "who", text: name }), plot));
+  }
+  return box;
+}
+
+function renderOverview() {
+  const studies = DATA.studies;
+  const sum = (key) => studies.reduce((total, study) => total + (study[key] || 0), 0);
+  const clear = sum("clear"), tested = sum("validated");
+  const table = el("table", null,
+    el("thead", null, el("tr", null,
+      el("th", { text: "Workspace" }),
+      el("th", { class: "n", text: "Ideas tried" }), el("th", { text: "Pick" }),
+      el("th", { class: "n", text: "Dev Sharpe" }), el("th", { class: "n", text: "Validation Sharpe" }),
+      el("th", { class: "n", text: "Baseline on validation" }), el("th", { class: "n", text: "p-value of the lead" }),
+      el("th", { text: "Lead over baseline" }), el("th", { text: "Audit" }))),
+    el("tbody", null, studies.map((study) => {
+      const pick = runOf(study, study.pick), base = runOf(study, study.baseline);
+      const p = pick && pick.lead.validation ? pick.lead.validation.p : null;
+      return el("tr", { class: "pickable", onclick: () => choose(study.id, study.pick) },
+        el("td", null, el("button", { class: "linkish", text: study.label }),
+          el("div", { class: "small", css: "margin-top:3px", text: [dataLine(study), study.models.join(", ")].filter(Boolean).join(" \u00b7 ") })),
+        el("td", { class: "n", text: String(study.tries) }),
+        el("td", { text: pick ? pick.id : "none yet" }),
+        el("td", { class: "n", text: pick ? num(sharpe(pick, "dev")) : "" }),
+        el("td", { class: "n", text: pick ? num(sharpe(pick, "validation")) : "" }),
+        el("td", { class: "n", text: base && base.results.validation ? num(sharpe(base, "validation")) : "" }),
+        el("td", { class: "n", text: p == null ? "" : num(p) }),
+        el("td", null, pick ? noiseChip(pick) : null),
+        el("td", null, pick ? verdictChip(pick) : null));
+    })));
+  return el("section", null,
+    el("h2", { text: "All research so far" }),
+    el("p", { class: "sub", text: "Every workspace side by side. The question for each: did the idea with the best model-selection score (dev) still beat the baseline on held-out data (validation)?" }),
+    el("div", { class: "tiles" },
+      tile("Workspaces", String(studies.length)),
+      tile("Ideas tried", String(sum("tries")), "scored on dev, baselines not counted"),
+      tile("Tested on held-out data", String(tested), "scored on validation, once each"),
+      tile("Beat the baseline significantly", String(clear), tested ? "of the " + tested + " tested on validation" : "nothing tested yet")),
+    el("div", { class: "card" },
+      el("h3", { text: "Model-selection score (dev) against held-out score (validation)" }),
+      el("p", { class: "sub", text: "Sharpe ratio after trading costs: return for the risk taken, higher is better, zero means nothing earned. A large drop from the hollow dot to the filled dot is overfitting to dev. An idea that generalises keeps its filled dot to the right of the baseline's filled dot." }),
+      el("div", { class: "legend" },
+        el("span", { class: "item" }, el("span", { class: "dot" }), "Dev: the score the idea was selected by"),
+        el("span", { class: "item" }, el("span", { class: "dot val" }), "Validation: the same idea on held-out data"),
+        el("span", { class: "item" }, el("span", { class: "dot grey" }), "Baseline, in grey")),
+      renderPairs(studies)),
+    el("div", { class: "card scroll" }, table,
+      el("p", { class: "note", css: "margin-top:8px", text: "The pick is the idea that was best on dev among those tested on validation. p-value of the lead: the chance of a lead at least this large from the variance of the returns alone, if the pick were in truth no better than the baseline. 0.05 or less is read as significant; above that the lead is within noise." })));
+}
+
+function dataLine(study) {
+  const d = study.dataset || {};
+  const bits = [];
+  if (study.demo) bits.push("simulated prices");
+  if (d.tickers) bits.push(d.list ? d.universe || "stocks" : d.tickers + " " + (d.universe || "tickers"));
+  else if (d.universe) bits.push(d.universe);
+  if (d.list) bits.push("a list that changes over time");
+  if (d.fundamentals) bits.push("with company financials");
+  return bits.join(", ") || "data not recorded by the session";
+}
+
+// ---- line charts ----
+function drops(values) {
+  let high = 1;
+  return values.map((v) => { if (v == null) return null; high = Math.max(high, v); return v / high - 1; });
+}
+let clips = 0;
+function linePanel(host, cfg) {
+  const W = Math.max(host.clientWidth, 260), H = cfg.height;
+  const longest = Math.max(0, ...cfg.lines.filter((line) => !line.faint).map((line) => line.name.length));
+  const m = { l: 48, r: cfg.endLabels ? 16 + longest * 7 : 12, t: 8, b: 22 };
+  const n = cfg.dates.length, pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const x = (i) => m.l + (n > 1 ? i / (n - 1) : 0.5) * pw;
+  const y = (v) => m.t + (cfg.hi - v) / (cfg.hi - cfg.lo) * ph;
+  const root = svg("svg", { class: "chart", viewBox: "0 0 " + W + " " + H, height: H, role: "img", tabindex: "0", "aria-label": cfg.label });
+  for (const tick of cfg.ticks) {
+    root.append(svg("line", { x1: m.l, x2: W - m.r, y1: y(tick), y2: y(tick), stroke: Math.abs(tick - cfg.base) < 1e-9 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }));
+    root.append(svg("text", { x: m.l - 6, y: y(tick) + 4, "text-anchor": "end" }, cfg.fmt(tick)));
+  }
+  // A label where each calendar year starts, where there is room for one. The
+  // first, partial year is named only if the next year starts far enough along.
+  const starts = [];
+  for (let i = 0; i < n; i++) if (i === 0 || cfg.dates[i - 1].slice(0, 4) !== cfg.dates[i].slice(0, 4)) starts.push(i);
+  let lastLabel = -1e9;
+  starts.forEach((i, k) => {
+    const px = x(i);
+    if (i > 0) root.append(svg("line", { x1: px, x2: px, y1: H - m.b, y2: H - m.b + 4, stroke: "var(--axis)" }));
+    if (i === 0 && k + 1 < starts.length && x(starts[k + 1]) - px < 54) return;
+    if (px - lastLabel < 40 || px > W - m.r - 14) return;
+    root.append(svg("text", { x: px, y: H - 5, "text-anchor": i === 0 ? "start" : "middle" }, cfg.dates[i].slice(0, 4)));
+    lastLabel = px;
+  });
+  const clip = "clip" + (++clips);
+  const frame = svg("clipPath", { id: clip });
+  frame.append(svg("rect", { x: m.l, y: m.t, width: pw, height: ph }));
+  root.append(frame);
+  const ends = [];
+  for (const line of cfg.lines) {
+    let d = "", pen = false, last = null;
+    line.values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += (pen ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1);
+      pen = true; last = i;
+    });
+    if (last == null) continue;
+    root.append(svg("path", { d, fill: "none", stroke: line.color, "stroke-width": line.faint ? 1 : 2, "stroke-linejoin": "round", "stroke-linecap": "round", opacity: line.faint ? 0.75 : 1, "clip-path": line.faint ? "url(#" + clip + ")" : null }));
+    if (!line.faint) ends.push({ line, px: x(last), py: y(line.values[last]) });
+  }
+  for (const end of ends) root.append(svg("circle", { cx: end.px, cy: end.py, r: 4, fill: end.line.color, stroke: "var(--surface)", "stroke-width": 2 }));
+  if (cfg.endLabels) {
+    // Names at the line ends, pushed apart just enough to stay readable.
+    const placed = ends.slice().sort((a, b) => a.py - b.py);
+    placed.forEach((end, i) => { end.ly = i ? Math.max(end.py, placed[i - 1].ly + 13) : end.py; });
+    for (let i = placed.length - 1; i >= 0; i--) {
+      const floor = i === placed.length - 1 ? H - m.b : placed[i + 1].ly - 13;
+      placed[i].ly = Math.min(placed[i].ly, floor);
+    }
+    for (const end of placed) root.append(svg("text", { class: "end", x: end.px + 8, y: end.ly + 4 }, end.line.name));
+  }
+  const cross = svg("line", { y1: m.t, y2: H - m.b, stroke: "var(--ink-2)", "stroke-width": 1, visibility: "hidden" });
+  root.append(cross);
+  const hit = svg("rect", { x: m.l, y: m.t, width: pw, height: ph, fill: "transparent" });
+  root.append(hit);
+  const indexAt = (clientX) => {
+    const box = root.getBoundingClientRect();
+    const px = (clientX - box.left) / box.width * W;
+    return Math.min(n - 1, Math.max(0, Math.round((px - m.l) / pw * (n - 1))));
+  };
+  let kept = n - 1;
+  hit.addEventListener("pointermove", (event) => { kept = indexAt(event.clientX); cfg.onHover(kept, event.clientX, event.clientY); });
+  hit.addEventListener("pointerleave", () => cfg.onHover(null));
+  root.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    kept = Math.min(n - 1, Math.max(0, kept + (event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 21 : 1)));
+    const box = root.getBoundingClientRect();
+    cfg.onHover(kept, box.left + x(kept) / W * box.width, box.top + 20);
+  });
+  root.addEventListener("focus", () => { const box = root.getBoundingClientRect(); cfg.onHover(kept, box.left + x(kept) / W * box.width, box.top + 20); });
+  root.addEventListener("blur", () => cfg.onHover(null));
+  host.append(root);
+  return { cross(i) { if (i == null) cross.setAttribute("visibility", "hidden"); else { cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible"); } } };
+}
+
+function showTip(study, split, lines, i, cx, cy) {
+  const tip = document.getElementById("tip");
+  if (i == null) { tip.style.display = "none"; return; }
+  tip.replaceChildren(el("div", { class: "when", text: study.axis[split][i] + " \u00b7 " + SPLIT_NAME[split].toLowerCase() }));
+  for (const line of lines) {
+    if (line.faint || line.values[i] == null) continue;
+    tip.append(el("div", { class: "line" },
+      el("span", { class: "key-line", css: "border-color:" + line.color }),
+      el("span", { text: line.name }), el("b", { text: money(line.values[i]) }),
+      el("span", { class: "dd", text: pct(line.fall[i]) })));
+  }
+  tip.style.display = "block";
+  const box = tip.getBoundingClientRect();
+  let left = cx + 16, top = cy + 12;
+  if (left + box.width > window.innerWidth - 8) left = cx - box.width - 16;
+  if (top + box.height > window.innerHeight - 8) top = window.innerHeight - box.height - 8;
+  tip.style.left = Math.max(8, left) + "px"; tip.style.top = Math.max(8, top) + "px";
+}
+
+function renderCharts(study) {
+  const picked = state.picked[study.id];
+  const splits = SPLITS.filter((split) => study.axis[split].length);
+  if (!splits.length) return el("div", { class: "empty", text: "No daily returns are stored for these runs, so there is no curve to draw. Runs scored by an early version of the program have none." });
+  const linesOf = (split) => {
+    const lines = [];
+    for (const run of study.runs) {
+      const values = study.growth[split][run.id];
+      if (!values) continue;
+      const shown = run.id === study.baseline || picked[run.id] != null;
+      if (!shown && !state.faint) continue;
+      lines.push({ id: run.id, name: run.id === study.baseline ? "baseline" : run.id, color: colorOf(study, run.id), faint: !shown, values, fall: drops(values) });
+    }
+    // Drawn in this order: the other tries at the back, the baseline, then the chosen runs.
+    return lines.sort((a, b) => (a.faint ? 0 : a.id === study.baseline ? 1 : 2) - (b.faint ? 0 : b.id === study.baseline ? 1 : 2));
+  };
+  const all = Object.fromEntries(splits.map((split) => [split, linesOf(split)]));
+  // The scale follows the baseline and the chosen runs. A faint line that leaves it is cut at the frame.
+  const bold = splits.flatMap((split) => all[split]).filter((line) => !line.faint);
+  const scaled = bold.length ? bold : splits.flatMap((split) => all[split]);
+  const growth = scaled.flatMap((line) => line.values).filter((v) => v != null);
+  const falls = scaled.flatMap((line) => line.fall).filter((v) => v != null);
+  const gStep = niceStep(Math.max(Math.max(1, ...growth) - Math.min(1, ...growth), 0.02), 4);
+  const gLo = Math.floor(Math.min(1, ...growth) / gStep + 1e-9) * gStep, gHi = Math.ceil(Math.max(1, ...growth) / gStep - 1e-9) * gStep;
+  const fStep = niceStep(Math.max(-Math.min(0, ...falls), 0.01), 3);
+  const fLo = Math.floor(Math.min(0, ...falls) / fStep + 1e-9) * fStep;
+  const named = new Set(bold.map((line) => line.id)).size <= 4;
+  const columns = splits.map((split) => Math.max(study.axis[split].length, 200) + "fr").join(" ");
+  const grid = el("div", { class: "panels", css: "grid-template-columns:" + columns });
+  const hosts = {};
+  splits.forEach((split) => {
+    const p = study.periods[split];
+    grid.append(el("div", { class: "panel-title" }, el("span", { class: "key p-" + split }),
+      SPLIT_NAME[split] + (p ? ", " + p[0] + " to " + p[1] : ""), el("span", { class: "note", text: "The " + SPLIT_NOTE[split] + "." })));
+  });
+  grid.append(el("div", { class: "row-title", text: "Growth of $1, after trading costs. Each period starts again at $1." }));
+  splits.forEach((split) => { hosts[split] = { growth: el("div"), fall: el("div") }; grid.append(hosts[split].growth); });
+  grid.append(el("div", { class: "row-title", text: "Drop from the highest point so far. The deepest point is the worst drop (max drawdown)." }));
+  splits.forEach((split) => grid.append(hosts[split].fall));
+  // Sizes are known only once the grid is on the page.
+  requestAnimationFrame(() => {
+    splits.forEach((split) => {
+      const lines = all[split], panels = [];
+      const onHover = (i, cx, cy) => { panels.forEach((panel) => panel.cross(i)); showTip(study, split, lines, i, cx, cy); };
+      panels.push(linePanel(hosts[split].growth, {
+        dates: study.axis[split], lines, lo: gLo, hi: gHi, ticks: ticksBetween(gLo, gHi, gStep), base: 1, fmt: money,
+        height: 260, endLabels: named, onHover,
+        label: "Growth of $1 on " + split + " for " + bold.filter((l) => all[split].includes(l)).map((l) => l.name).join(", ") + ". The table below has the numbers.",
+      }));
+      panels.push(linePanel(hosts[split].fall, {
+        dates: study.axis[split], lines: lines.map((line) => ({ ...line, values: line.fall })), lo: fLo, hi: 0,
+        ticks: ticksBetween(fLo, 0, fStep), base: 0, fmt: (v) => pct(v, 0), height: 130, endLabels: false, onHover,
+        label: "Drop from the highest point so far on " + split + ". The table below has the worst drop of every run.",
+      }));
+    });
+  });
+  return grid;
+}
+
+// ---- one workspace ----
+function renderLegend(study) {
+  const picked = state.picked[study.id];
+  const box = el("div", { class: "legend" });
+  if (study.baseline) box.append(el("span", { class: "item" }, el("span", { class: "key-line" }), "baseline (12-1 momentum)"));
+  for (const run of study.runs) {
+    if (picked[run.id] == null) continue;
+    box.append(el("span", { class: "picked" }, el("span", { class: "key-line", css: "border-color:" + colorOf(study, run.id) }),
+      run.id + (run.id === study.pick ? ", the pick" : ""),
+      el("button", { title: "Take " + run.id + " off the charts", "aria-label": "Take " + run.id + " off the charts", text: "\u00d7", onclick: () => toggle(study, run.id) })));
+  }
+  box.append(el("label", { class: "check" }, el("input", { type: "checkbox", checked: state.faint, onchange: (event) => { state.faint = event.target.checked; renderStudy(); } }),
+    el("span", { class: "key-line thin" }), "every other try, faintly"));
+  return box;
+}
+
+function miniBar(value, lo, hi, grey) {
+  if (value == null) return null;
+  const at = (v) => (v - lo) / (hi - lo) * 100;
+  const a = Math.min(at(0), at(value)), w = Math.abs(at(value) - at(0));
+  return el("span", { class: "minibar" + (grey ? " grey" : ""), "aria-hidden": "true" },
+    el("span", { class: "z", css: "left:" + at(0).toFixed(1) + "%" }),
+    el("span", { class: "b" + (value < 0 ? " neg" : ""), css: "left:" + a.toFixed(1) + "%;width:" + w.toFixed(1) + "%" }));
+}
+
+function renderRuns(study) {
+  const picked = state.picked[study.id];
+  const all = study.runs.map((run) => sharpe(run, "dev")).filter((v) => v != null);
+  const lo = Math.min(0, ...all), hi = Math.max(0.01, ...all);
+  const rows = study.runs.map((run) => {
+    const dev = run.results.dev, val = run.results.validation, lead = run.lead.dev;
+    const tags = [];
+    if (run.baseline) tags.push("baseline");
+    if (run.id === study.pick) tags.push("the pick");
+    if (run.rerun) tags.push("rerun of " + run.rerun.run);
+    const can = hasCurve(study, run.id) && !run.baseline;
+    const box = el("input", { type: "checkbox", checked: picked[run.id] != null || (run.baseline && hasCurve(study, run.id)), disabled: !can,
+      "aria-label": "Show " + run.id + " on the charts", onclick: (event) => event.stopPropagation(), onchange: () => toggle(study, run.id) });
+    let tested = el("span", { class: "small", text: run.baseline ? "" : "not tested" });
+    if (val) tested = val.valid ? num(val.sharpe) : el("span", { class: "small", text: "flagged" });
+    const problem = run.status === "failed" ? "failed: " + (run.error || "no reason recorded")
+      : run.status === "flagged" ? "flagged by the referee: " + (dev.flags.join("; ") || "no reason recorded")
+      : run.status === "not scored" ? "trained but never scored" : "";
+    return el("tr", { class: "pickable" + (state.focus[study.id] === run.id ? " on" : ""), onclick: () => { state.focus[study.id] = run.id; renderStudy(); } },
+      el("td", null, el("span", { class: "chip" }, box, picked[run.id] != null || run.baseline ? el("span", { class: "key-line", css: "border-color:" + colorOf(study, run.id) }) : null)),
+      el("td", null, el("button", { class: "plain", text: run.id, "aria-label": "Read about " + run.id }), tags.map((tag) => el("span", { class: "tag", text: tag }))),
+      el("td", null, el("div", { class: "idea", text: run.hypothesis || run.strategy }), el("div", { class: "small", text: problem || run.model + " on " + run.strategy })),
+      el("td", { class: "n" }, dev && dev.valid ? [miniBar(dev.sharpe, lo, hi, run.baseline), num(dev.sharpe)] : ""),
+      el("td", { class: "n", text: run.baseline ? "" : lead ? signed(lead.lead) : "" }),
+      el("td", { class: "n", text: dev && dev.valid ? pct(dev.cagr) : "" }),
+      el("td", { class: "n", text: dev && dev.valid ? pct(dev.max_drawdown) : "" }),
+      el("td", { class: "n" }, tested),
+      el("td", null, noiseChip(run)),
+      el("td", null, verdictChip(run)));
+  });
+  return el("div", { class: "card scroll" },
+    el("h3", { text: "Every run here, best on dev first" }),
+    el("p", { class: "sub", text: "Tick a run to draw it. Click a row to read about it below." }),
+    el("table", null,
+      el("thead", null, el("tr", null, el("th", { text: "Chart" }), el("th", { text: "Run" }), el("th", { text: "Idea, in the researcher's words" }),
+        el("th", { class: "n", text: "Dev Sharpe" }), el("th", { class: "n", text: "Lead over baseline" }), el("th", { class: "n", text: "Return a year" }),
+        el("th", { class: "n", text: "Worst drop" }), el("th", { class: "n", text: "Validation Sharpe" }),
+        el("th", { text: "Lead on validation" }), el("th", { text: "Audit" }))),
+      el("tbody", null, rows)));
+}
+
+function dropLine(drop) {
+  return pct(drop.depth) + ", from " + drop.from + " to " + drop.low + " (" + drop.days_down + " trading days), "
+    + (drop.back ? "back at the old high on " + drop.back : "not recovered by the end of the period");
+}
+
+function renderDetail(study) {
+  const run = runOf(study, state.focus[study.id]);
+  if (!run) return null;
+  const base = runOf(study, study.baseline);
+  const cell = (r, split, key, how) => { const res = r && r.results[split]; return res && res.valid ? how(res[key]) : ""; };
+  const metric = (label, key, how) => el("tr", null, el("td", { text: label }),
+    el("td", { class: "n", text: cell(run, "dev", key, how) }), el("td", { class: "n", text: cell(run, "validation", key, how) }),
+    run.baseline ? null : el("td", { class: "n", text: cell(base, "dev", key, how) }),
+    run.baseline ? null : el("td", { class: "n", text: cell(base, "validation", key, how) }));
+  const numbers = el("table", null,
+    el("thead", null, el("tr", null, el("th"), el("th", { class: "n", text: run.id + " on dev" }), el("th", { class: "n", text: "on validation" }),
+      run.baseline ? null : el("th", { class: "n", text: "Baseline on dev" }), run.baseline ? null : el("th", { class: "n", text: "on validation" }))),
+    el("tbody", null,
+      metric("Sharpe ratio", "sharpe", (v) => num(v)),
+      metric("Return a year", "cagr", (v) => pct(v)),
+      metric("Worst drop", "max_drawdown", (v) => pct(v)),
+      metric("Swings a year (volatility)", "annual_vol", (v) => pct(v)),
+      metric("Traded a year, times the capital", "turnover", (v) => num(v, 1)),
+      metric("Trading days scored", "n_days", (v) => v == null ? "n/a" : String(v))));
+  const left = el("div", null,
+    run.hypothesis ? [el("div", { class: "note", text: "The idea, as the researcher (an LLM) wrote it. Its reasoning, not a verified fact." }), el("div", { class: "quote", text: run.hypothesis })] : null,
+    el("p", { class: "note", text: "Model: " + run.model + " (" + run.settings + ")" + (run.label ? ". Label: " + run.label : "") + ". Code: " + run.strategy
+      + (run.features.length ? ". Inputs: " + run.features.join(", ") : "") + "." }),
+    run.rerun ? el("p", { class: "note", text: "This is " + run.rerun.run + " from " + run.rerun.workdir + ", trained again unchanged on this data." }) : null,
+    run.error ? el("p", { text: "It failed: " + run.error }) : null,
+    el("div", { class: "scroll" }, numbers));
+  const right = el("div");
+  for (const split of SPLITS) {
+    const lead = run.lead[split], list = run.drops[split];
+    if (!run.results[split]) continue;
+    right.append(el("h3", { text: SPLIT_NAME[split] }));
+    if (lead && lead.lead != null) right.append(el("p", null, "Lead over the baseline: " + signed(lead.lead) + " Sharpe"
+      + (lead.low != null ? " (likely between " + signed(lead.low) + " and " + signed(lead.high) + ")" : "") + ". "
+      + (lead.p != null ? "With no real edge, a lead this size would still turn up " + Math.round(lead.p * 100) + " times in 100 (p " + num(lead.p) + ")." : "")));
+    if (list && list.length) right.append(el("div", { class: "note", text: "Its deepest drops:" }), el("ul", { class: "plain" }, list.map((drop) => el("li", { text: dropLine(drop) }))));
+  }
+  if (run.noise) right.append(el("p", null, noiseChip(run), el("span", { class: "note", text: " " + run.noise.text + "." })));
+  if (run.verdict) {
+    right.append(el("h3", null, "Audit: ", verdictChip(run)));
+    if (run.audit) {
+      right.append(el("div", { class: "note", text: "Written by a second model (" + run.audit.model + ") that reviewed the code and results. Its judgement, not a proof." }),
+        el("ul", { class: "plain" }, Object.entries(run.audit.checks).map(([name, check]) => el("li", null, el("b", { text: name + ": " + (check.result || "n/a") + ". " }), check.why))),
+        el("p", { text: run.audit.summary }));
+    } else right.append(el("p", { class: "note", text: "No review by the auditor is on record for this run." }));
+  }
+  return el("div", { class: "card" }, el("h3", { text: run.id + (run.baseline ? ", the baseline" : run.id === study.pick ? ", the pick" : "") }), el("div", { class: "detail-grid" }, left, right));
+}
+
+function renderStudy() {
+  const study = DATA.studies.find((s) => s.id === state.study);
+  const host = document.getElementById("study");
+  const pick = runOf(study, study.pick), base = runOf(study, study.baseline);
+  const best = study.runs.find((run) => !run.baseline && run.rank != null);
+  const d = study.dataset || {};
+  const about = [dataLine(study), d.first ? "prices from " + d.first + (d.last ? " to " + d.last : "") : null,
+    study.models.length ? "researcher: " + study.models.join(", ") : null,
+    study.spent_usd != null ? "about $" + study.spent_usd.toFixed(2) + " spent" + (study.audit_usd ? " plus $" + study.audit_usd.toFixed(2) + " on the audit" : "") : null,
+    study.last ? "last run " + study.last.slice(0, 10) : null].filter(Boolean).join(" \u00b7 ");
+  const p = pick && pick.lead.validation ? pick.lead.validation.p : null;
+  const error = study.sharpe_error.validation || study.sharpe_error.dev;
+  host.replaceChildren();
+  fill(host, [
+    el("p", { class: "sub", text: about }),
+    study.goal ? el("p", { class: "note", text: "Goal given to the researcher: " + study.goal }) : null,
+    study.demo ? el("div", { class: "card banner", text: "Simulated prices. These numbers say nothing about real markets." }) : null,
+    el("div", { class: "card" }, el("b", { text: study.in_words })),
+    el("div", { class: "tiles" },
+      tile("Ideas tried", String(study.tries), study.failed ? study.failed + " more failed to run" : "all scored on dev"),
+      tile("Best model-selection score (dev)", best ? num(sharpe(best, "dev")) : "n/a", best ? "Sharpe of " + best.id + "; baseline " + num(sharpe(base, "dev")) : null),
+      tile("The pick on held-out data", pick ? num(sharpe(pick, "validation")) : "not tested", pick ? "validation Sharpe of " + pick.id : "nothing scored on validation"),
+      tile("Baseline on held-out data", base && base.results.validation ? num(sharpe(base, "validation")) : "n/a", "validation Sharpe of 12-1 momentum"),
+      tile("p-value of the lead", p == null ? "n/a" : num(p), p == null ? "no paired test on record"
+        : pick.noise && pick.noise.state === "behind" ? "the pick is not ahead of the baseline"
+        : p <= 0.05 ? "0.05 or less: significant" : "above 0.05: within noise")),
+    el("div", { class: "card" },
+      el("h3", { text: "How $1 would have grown, and the falls on the way" }),
+      SPLITS.some((split) => study.axis[split].length) ? renderLegend(study) : null,
+      renderCharts(study),
+      el("p", { class: "note", css: "margin-top:10px", text: "There is no stock index line (such as SPY). These strategies buy some stocks and bet against others in equal amounts, so they carry almost no market risk and are not like for like with an index fund. The yardsticks here are the baseline and $1 itself."
+        + (error ? " A Sharpe ratio measured over a period this long is uncertain by about " + num(error) + " either way, whatever the strategy." : "")
+        + (study.search && study.search.p != null && study.search.tries > 1 ? " Overfitting to dev: picking the best of " + study.search.tries + " tries by their dev score is like tuning hyperparameters on a validation set, so the winner's dev score is biased upward. If none of the tries had any real edge over the baseline, the best of them would still look as strong on dev as " + study.search.best + " does about " + Math.round(study.search.p * 100) + " times in 100." : "") })),
+    renderRuns(study),
+    renderDetail(study),
+    study.notes.length ? el("details", { class: "card" }, el("summary", { text: "The researcher's notes (" + study.notes.length + ")" }),
+      el("p", { class: "note", text: "Written by the LLM while it worked. Its reasoning, not verified results." }),
+      el("ul", { class: "plain" }, study.notes.map((note) => el("li", null, el("span", { class: "small sub", text: note.ts.replace("T", " ") + (note.run ? " (" + note.run + ") " : " ") }), note.text)))) : null]);
+  for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-pressed", String(button.dataset.study === study.id));
+}
+
+function toggle(study, id) {
+  const picked = state.picked[study.id];
+  if (picked[id] != null) delete picked[id];
+  else {
+    const slot = freeSlot(picked);
+    if (slot == null) { flash("Six runs at most can be drawn at once. Take one off first."); return; }
+    picked[id] = slot;
+  }
+  renderStudy();
+}
+function choose(studyId, runId) {
+  state.study = studyId;
+  if (runId) state.focus[studyId] = runId;
+  renderStudy();
+  document.getElementById("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderWords() {
+  const words = [
+    ["Baseline", "12-1 momentum: prefer the stocks that rose most over the past year, leaving out the latest month, and bet against those that fell most. A simple, well-known strategy. A new idea is only interesting if it beats this, because the baseline costs nothing to find."],
+    ["Sharpe ratio", "Return a year divided by how much the result swings. 0 means nothing was earned. 0.5 is modest, 1 is good, and above 2 in a backtest usually means a mistake. Over three or four years it is uncertain by about half a point either way, so small differences mean little."],
+    ["Growth of $1", "What $1 would have become by following the strategy through the period, after trading costs."],
+    ["Worst drop (max drawdown)", "The largest fall from a high point to a later low. It says how painful holding on would have been."],
+    ["Long-short", "Each strategy here buys the stocks it ranks highest and bets against the ones it ranks lowest, the same amount on each side. It earns the gap between the two, not the rise of the market. Returns of a few percent a year are normal for this, and it is why an index like the S&P 500 is not a fair comparison."],
+    ["Lead over baseline, and its p-value", "The lead is the idea's Sharpe ratio minus the baseline's. Daily returns are noisy, so a Sharpe ratio measured on a few years has a large variance. The p-value answers: if the idea were in truth no better than the baseline, how often would that variance alone give a lead at least this large? 0.05 or less (1 time in 20) is read as significant. 0.40 means it would happen 4 times in 10 with no real edge, so the lead is within noise."],
+    ["The pick", "The idea that was best on dev among those tested on validation. Its validation score is an unbiased estimate because it was selected before validation was looked at. Selecting the best by its validation score would overfit validation, the same way tuning on a test set does."],
+    ["Audit", "A second model reviews each tested idea for leaks of future data, for overfitting to dev, and for bugs. Together with the p-value of the lead that gives pass, caution or reject. Caution is the normal outcome for a weak result."],
+    ["Traded a year (turnover)", "How much is bought and sold in a year, as a multiple of the money invested. 12 means the whole portfolio is replaced about once a month. More trading means more costs."],
+  ];
+  return el("section", null, el("details", { class: "card", open: true }, el("summary", { text: "Words used on this page" }),
+    el("dl", { class: "words" }, words.map(([term, meaning]) => [el("dt", { text: term }), el("dd", { text: meaning })]))));
+}
+
+function start() {
+  const main = document.getElementById("main");
+  if (!DATA) { main.append(el("p", { text: "This is the page template. Run python -m agent.dashboard to fill it with your research." })); return; }
+  document.getElementById("written").textContent = "Written " + DATA.written + " from " + DATA.studies.length + " workspace(s). A local file: it is not uploaded anywhere.";
+  for (const study of DATA.studies) { state.picked[study.id] = defaultPicks(study); state.focus[study.id] = study.pick || (study.runs[0] && study.runs[0].id); }
+  const newest = DATA.studies.reduce((a, b) => ((b.last || "") >= (a.last || "") ? b : a));
+  state.study = newest.id;
+  const withPeriods = DATA.studies.slice().reverse().find((study) => study.periods && study.periods.dev) || newest;
+  fill(main, [
+    DATA.problems.length ? el("div", { class: "card banner" }, "Left out, could not be read: ", DATA.problems.join("; ")) : null,
+    renderPeriods(withPeriods),
+    renderOverview(),
+    el("section", { id: "detail" },
+      el("h2", { text: "One workspace in detail" }),
+      el("div", { class: "tabs", id: "tabs" }, DATA.studies.map((study) =>
+        el("button", { "data-study": study.id, "aria-pressed": "false", text: study.label, onclick: () => { state.study = study.id; renderStudy(); } }))),
+      el("div", { id: "study" })),
+    renderWords()]);
+  renderStudy();
+  let timer = null, width = window.innerWidth;
+  window.addEventListener("resize", () => {
+    if (window.innerWidth === width) return;
+    width = window.innerWidth; clearTimeout(timer); timer = setTimeout(renderStudy, 150);
+  });
+}
+function flash(text) {
+  const tip = document.getElementById("tip");
+  tip.replaceChildren(el("div", { text }));
+  tip.style.display = "block"; tip.style.left = "20px"; tip.style.top = "20px";
+  setTimeout(() => { tip.style.display = "none"; }, 2600);
+}
+start();
+})();
+</script>
+</body>
+</html>
