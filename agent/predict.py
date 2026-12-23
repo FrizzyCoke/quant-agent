@@ -52,7 +52,9 @@ The record
 ----------
 ``record.jsonl`` is only ever added to. Every line carries the fingerprint
 (SHA-256) of the line before it and of the picks file it stands for, so an
-edit, a removed day or a changed file shows up with ``--verify``. A day has
+edit, a day taken out of the middle or a changed file shows up with
+``--verify`` (days taken off the end do not: ``--status`` prints the
+fingerprint of the last line, to keep somewhere else). A day has
 one entry: the first that was saved. An entry saved after the close it was
 meant for says ``"on_time": false``, stays in the record, and takes no part
 in the books of later days. A day without an on-time entry is a day on

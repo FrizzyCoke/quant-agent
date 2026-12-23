@@ -258,6 +258,9 @@ python -m agent.predict --workdir runs/real1 --update              # every tradi
 python -m agent.predict --workdir runs/real1 --status              # or --verify
 ```
 
+(A workspace started with `--demo` has made-up prices that end in 2025: leave out `--update`
+and add `--as-of 2025-06-02` to say which day to pretend it is.)
+
 A backtest scores days that had already happened when the model was chosen. This command
 starts the one test that cannot have that flaw: each day it saves what the run you follow
 would hold next, before the close at which it would be traded, in a record that is only added
@@ -588,9 +591,10 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
 - Every read of the sealed file is recorded in `data/cache/test_access_log.jsonl`.
 - One command reads the sealed files without unsealing: `python -m agent.predict`, which needs
   the latest prices as inputs for tomorrow's prediction (`store.read_sealed_inputs`,
-  `loader.load_recent`). It scores nothing, and each of its reads is recorded in the same log
-  with the purpose "inputs for daily predictions; nothing is scored". Everything that scores
-  still goes through the seal.
+  `loader.load_recent`). It scores nothing, and each of its reads is recorded in the access log
+  of the cache it read (`data/live/cache/test_access_log.jsonl` after `--update`) with the
+  purpose "inputs for daily predictions; nothing is scored". Everything that scores still goes
+  through the seal, and a research session is not handed this door.
 - Every call to `evaluate` is appended to `data/cache/evaluation_log.jsonl` with the split, the
   time, the headline numbers and a fingerprint of the predictions:
 

@@ -1609,9 +1609,14 @@ In `<workdir>/predictions/`:
 | `record.jsonl` | One line per day, and one each time a run is chosen. Each line names the picks file and carries its fingerprint (SHA-256) and the fingerprint of the line before. |
 | `following.json`, `model/` | The run that is followed: its code, settings, trade rules and the data settings of its session, copied when you chose it. The daily command reads these, not the workspace, so later research cannot change what is followed. |
 
-The command prints the same summary, and exits with 0 (saved in time, or the
-day was already saved), 1 (saved, but late) or 2 (nothing saved, with the
-reason).
+The command prints the same summary. Its exit code is for a scheduled task
+to look at:
+
+| Code | Meaning |
+|---|---|
+| 0 | Saved in time. Also when the day was already saved and its close is still ahead. |
+| 1 | Something to look at: saved, but late; or nothing new to save because the prices hold no day after the last one saved, although that day's close has passed (the download is behind and a day is going missing); or `--verify` found a problem. |
+| 2 | Nothing saved, with the reason. |
 
 ### Timing
 
@@ -1622,7 +1627,9 @@ time, 13:00 on the three short days), and marks the entry `on_time` only if
 it was on disk before that close. So there are two good moments to run it:
 in the evening once Sharadar has the day's prices, or the next morning. Run
 after the close it was meant for, the entry is still saved, marked late, and
-left out of later books.
+left out of later books. Prices whose last day has not closed yet (a
+download during trading hours that already holds a row for today) are
+refused: a score from half a day is not what was tested.
 
 A day has one entry, the first. A day you miss is a day on which the book of
 the day before is kept. Whoever scores the record later has to read it the
@@ -1646,14 +1653,24 @@ Two other choices were possible, and both would follow something else than
 what was tested. Keeping the last validation model (fitted up to November
 2021) would leave it five years stale. Fitting up to yesterday every day
 would be a refit schedule no backtest of this project has measured. So the
-weights change every second January and on no other day.
+window a model is fitted on changes every second January and on no other
+day.
 
 The fit is repeated every day from the code and the prices (no fitted model
 is stored), so each run costs one training run's fit: minutes for a ridge
-or trees on 1,500 stocks, more for a neural net.
+or trees on 1,500 stocks, more for a neural net. Fitted again on the same
+rows it gives the same model: the seeds are fixed, and the order of the
+rows does not depend on which other stocks the download holds. What does
+move the fitted model a little between two days is the data itself: each
+download restates the adjusted history (dividends), and a stock can be
+added to or dropped from the list. The check below measures how much.
 
 - A **blend** fits each member and combines them with the members and
-  weights the harness chose for the time after dev.
+  weights the harness chose for the time after dev. Its smoothing is an
+  average over earlier days' scores. In the first weeks after a change of
+  model those days belong to the model before, so that one is fitted too and
+  scores them, as happens in a test. The walk starts cold on 1 January 2024,
+  as validation starts cold in 2020.
 - A run made by the **`trade_rules`** tool uses the scores of the run it is
   based on and its own rules.
 - The **book** is built by the referee's own rule code from the scores
@@ -1666,12 +1683,19 @@ or trees on 1,500 stocks, more for a neural net.
 When you choose a run, the command first checks itself: it makes the scores
 of the last day of validation by the same path and compares them with the
 scores the run stored when it was trained (rank correlation of at least
-0.98 over at least 90% of the stocks). Scores against scores, so it is no
-look at validation results. On the prices the run was trained on they are
-identical. On a later download, dividends paid since have rescaled the
-adjusted history a little, so a small difference is normal; a miss means the
-predictions would come from other data or another stock list than the test
-did, and nothing is followed. `--no-check` skips it.
+0.98, and at least 90% of the stocks of each side found on the other).
+Scores against scores, so it is no look at validation results. On the prices
+the run was trained on they are identical. On a later download, dividends
+paid since have rescaled the adjusted history a little, so a small
+difference is normal; a miss means the predictions would come from other
+data or another stock list than the test did, and nothing is followed.
+`--no-check` skips it. A run is followed only once the check has passed and
+its first scores exist; until then nothing is written.
+
+The data settings (stock list, which column groups) are those of the session
+that made the run, read from the research log. If the log no longer names
+that session, the settings of the workspace's last session are used and
+`following.json` says so (`settings_from`).
 
 ### The sealed test period
 
@@ -1683,9 +1707,12 @@ difference:
 
 - It reads them through a door of its own
   (`data.store.read_sealed_inputs`), which leaves the seal in place and
-  writes every read to the cache's `test_access_log.jsonl`. `load_prices`
-  and the referee refuse test dates exactly as before, and the command will
-  not start with `QUANT_UNSEAL_TEST` set.
+  writes every read to the `test_access_log.jsonl` of the cache it read
+  (`data/live/cache` after `--update`), with the purpose "inputs for daily
+  predictions; nothing is scored". `load_prices` and the referee refuse test
+  dates exactly as before, and the command will not start with
+  `QUANT_UNSEAL_TEST` set. Only this command is handed the door: a research
+  session's backend does not have it.
 - It never scores anything. The referee is not called. No return of a pick
   is computed, for today or for an earlier day. The training process
   reports how many rows it fitted on and nothing about how well.
@@ -1718,20 +1745,37 @@ away from the research cache:
 - `--live-dir` names another folder; `--data-dir` names a price cache you
   built yourself.
 - A workspace started with `--demo` uses the made-up prices and needs none
-  of this. They end in 2025, so `--as-of` says which day to pretend it is.
+  of this. They end in 2025, so `--as-of` has to say which day to pretend it
+  is; without it the command refuses, since every entry would be years late.
+
+`--update` stops with an error, and nothing is predicted, when the download
+or the build fails. When the build went through and the loader's own checks
+found something odd in the prices, the command says so and goes on.
 
 ### The record, and what it proves
 
 `--verify` reads the record from the first line: each line must carry the
-fingerprint of the one before, and each picks file must have the content its
-line names. A changed score, a removed day, a line put in or a file replaced
+fingerprint of the one before, each picks file must have the content its
+line names, and `following.json` and the model's code must be the ones the
+record noted when the run was chosen. A changed score, a day taken out of
+the middle, a line put in, a file replaced or a trade rule edited afterwards
 all show. The daily command runs the same check and adds nothing to a record
 that fails it.
 
-That guards against accidents and against fooling yourself. It is not proof
-for anyone else: whoever can write the folder can write all of it again.
-`--status` prints the fingerprint of the last line; mailing that to yourself
-now and then pins the record up to that day.
+One thing the chain cannot show is days taken off its **end**: a record
+that stops a week earlier is a whole record. `--status` prints the
+fingerprint of the last line; mailing that to yourself now and then pins the
+record up to that day, and is the only thing that does.
+
+So this guards against accidents and against fooling yourself. It is not
+proof for anyone else: whoever can write the folder can write all of it
+again.
+
+If the computer went down while a day was being written, `--verify` fails on
+the last line and names `--repair`. That takes off an unfinished last line,
+or a last entry whose picks file was not written whole, keeps what it took
+off in `record.removed-<time>.txt`, and notes the repair in the record. It
+touches nothing but the end, and the day can then be saved again.
 
 To follow another run, name it with `--run` and add `--switch`. The record
 keeps everything saved so far, notes the change, and the new model starts
@@ -1743,9 +1787,21 @@ from an empty book.
 - A run that reads the announcement scores cannot be followed yet: new
   announcements would have to be downloaded and scored every day.
 - The command warns and saves nothing when the last day in the prices has
-  fewer than 95% of the tradable stocks of the day before (a download that
-  caught the vendor mid-update), and when the prices end before the record
-  does.
+  fewer than 95% of the tradable stocks of the day before and more than two
+  are gone (a download that caught the vendor mid-update), and when the
+  prices end before the record does.
+- `action` compares in-or-out of the book: `hold` means the stock stays,
+  and its weight can still change (see `weight` and `previous_weight`). A
+  company that changes its ticker shows as a sale and a purchase, since the
+  book is kept by ticker.
+- A blend's fitted weights are followed as the log shows them, to four
+  decimals.
+- The working copy of the prices (`state/live/`) is deleted when the command
+  ends, however it ends, and at the start of the next run. If the process is
+  killed outright it stays until then.
+- A scorer of this record has to treat late and missing days as "book
+  unchanged", and has to allow for the fit moving slightly with each
+  download (above).
 - Not run so far: a real Sharadar download through `--update`, Windows, and
   real prices. The tests cover the made-up prices, including a workspace on
   a price cache on disk.
