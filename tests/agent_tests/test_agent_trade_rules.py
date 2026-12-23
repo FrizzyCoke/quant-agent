@@ -39,7 +39,14 @@ from agent.book import (
 from agent.budget import BudgetTracker
 from agent.config import BOOK_CHOICES, DEFAULT_BOOK, RESEARCH_TOOLS, AgentConfig, mcp_tool_name
 from agent.hooks import GuardPolicy
-from agent.library import attach, build_snapshot, dataset_line, file_workspace, settings_line
+from agent.library import (
+    attach,
+    build_snapshot,
+    dataset_line,
+    earlier_search,
+    file_workspace,
+    settings_line,
+)
 from agent.noise import expected_best_of, luck_allowance
 from agent.paired import lead_test, stored_returns, typical_lead_error
 from agent.prompts import kickoff_prompt, system_prompt
@@ -253,14 +260,27 @@ def test_two_sessions_with_different_books_can_share_a_backend(session, tmp_path
     assert record.validation["rules"] == STANDARD
 
 
-def test_a_buy_only_session_cannot_go_without_its_baseline(tmp_path):
+def test_a_buy_only_session_cannot_go_without_its_baseline(trained_config, tmp_path, capsys):
+    # Refused when the session is made, by which time the book is final.
     with pytest.raises(ValueError, match="cannot go without one"):
-        make_config(tmp_path, **SETTINGS, baseline=False)
-    with pytest.raises(ValueError, match="--book long_short"):
-        config_from(parse_args(["--goal", "g", "--no-baseline"]))
-    assert not config_from(
-        parse_args(["--goal", "g", "--no-baseline", "--book", "long_short"])
-    ).baseline
+        Session.create(make_config(tmp_path, **SETTINGS, baseline=False))
+    plain = config_from(parse_args(["--goal", "g", "--no-baseline", "--book", "long_short"]))
+    assert not plain.baseline and plain.book == "long_short"
+    Session.create(make_config(tmp_path / "ls", **LONG_SHORT, baseline=False))  # allowed
+
+    # A command that takes the book from the workspace: the buy-only one refuses...
+    shutil.copytree(trained_config.workdir, tmp_path / "ws")
+    data = ["--demo", "--tickers", ",".join(TICKERS), "--start", SETTINGS["start"]]
+    command = ["--workdir", str(tmp_path / "ws"), "--report-only", "--no-baseline", *data]
+    assert main(command) == 2
+    assert "a buy-only session is read against the market" in capsys.readouterr().err
+    # ...and a long-short workspace is not turned away for the default book.
+    other = Session.create(make_config(tmp_path / "old", **LONG_SHORT))
+    ensure_baseline(other)
+    signal(other, "m3")
+    assert (
+        main(["--workdir", str(other.config.workdir), "--report-only", "--no-baseline", *data]) == 0
+    )
 
 
 def test_a_buy_only_result_is_never_ranked_with_a_long_short_one(session, tmp_path):
@@ -619,31 +639,32 @@ def test_a_buy_only_run_next_to_the_market(session):
 
 
 def test_the_bar_luck_sets_is_measured_on_leads_in_a_buy_only_session(session):
+    signal(session, "m12")
     runs = session.log.runs()
     baseline = runs["r001"]
-    errors = [lead_test(session, runs[name], baseline, "dev")["se"] for name in ("r002", "r003")]
-    # One figure for the search: the middle one of the tries' errors, whichever run is asked about.
+    tries = ("r002", "r003", "r004")
+    errors = sorted(lead_test(session, runs[name], baseline, "dev")["se"] for name in tries)
+    assert errors[0] < errors[1] < errors[2]
+    # One error for the search: the middle one of the tries', whichever run is asked about.
     typical = typical_lead_error(session, list(runs.values()), baseline)
-    assert typical == pytest.approx(sum(errors) / 2)
-    assert typical_lead_error(session, [runs["r002"]], baseline) == pytest.approx(errors[0])
+    assert typical == pytest.approx(errors[1])
+    pair = [runs["r002"], runs["r003"]]
+    two = sorted(lead_test(session, run, baseline, "dev")["se"] for run in pair)
+    assert typical_lead_error(session, pair, baseline) == pytest.approx(sum(two) / 2)
     assert typical_lead_error(session, [baseline], baseline) is None
     assert typical_lead_error(session, list(runs.values()), None) is None
     days = int(runs["r002"].metric("n_days"))
-    plain = luck_allowance(3, days)
     paired = luck_allowance(3, days, typical)
     assert paired == pytest.approx(expected_best_of(3) * typical)
-    assert plain == pytest.approx(luck_allowance(3, days, None)) and paired < 0.8 * plain
+    assert paired < luck_allowance(3, days)  # below the day-count yardstick
+    # The researcher, the auditor and the count of earlier research: one figure for three tries.
     tools = ResearchTools(session)
-    for name in ("r002", "r003"):
+    for name in tries:
         body = text(call(tools.evaluate({"run_id": name})))
         assert f"a Sharpe lead of about {paired:.2f} over the market is what luck alone" in body
-    # The auditor's case file and the count of earlier research give the same figure.
-    assert build_case(session, runs["r002"]).search.dev_allowance == pytest.approx(
-        luck_allowance(2, days, typical)
-    )
-    assert build_case(session, runs["r003"]).search.dev_allowance == pytest.approx(
-        luck_allowance(2, days, typical)
-    )
+        assert build_case(session, runs[name]).search.dev_allowance == pytest.approx(paired)
+    attach(session)
+    assert earlier_search(session).allowance == pytest.approx(paired)
 
 
 def test_a_long_short_session_keeps_the_plain_yardstick(tmp_path):
@@ -651,8 +672,16 @@ def test_a_long_short_session_keeps_the_plain_yardstick(tmp_path):
     baseline = ensure_baseline(other)
     record = signal(other, "m3")
     assert typical_lead_error(other, [record], baseline) is None
-    body = text(call(ResearchTools(other).evaluate({"run_id": record.run_id})))
-    assert "over the baseline or over your other runs is what luck alone produces" in body
+    tools = ResearchTools(other)
+    # One try was not chosen from among anything: no allowance to speak of.
+    assert "is what luck alone produces" not in text(call(tools.evaluate({"run_id": "r002"})))
+    signal(other, "m12")
+    days = int(record.metric("n_days"))
+    body = text(call(tools.evaluate({"run_id": record.run_id})))
+    assert (
+        f"a Sharpe lead of about {luck_allowance(2, days):.2f} over the baseline or over your "
+        "other runs is what luck alone produces" in body
+    )
 
 
 # --- the shortlist, the auditor, the report, the library --------------------------------
@@ -862,7 +891,9 @@ def test_a_blend_in_a_buy_only_session_is_chosen_on_returns_over_the_market(sess
     assert info["best_member_early"] == pytest.approx(members[best][0], abs=1e-4)
     assert info["best_member_last"] == pytest.approx(members[best][1])
     assert info["blend_last"] == pytest.approx(made.metrics["periods"][-1]["sharpe"])
-    assert info["confirmed"] == (info["blend_last"] > info["best_member_last"])
+    ahead = info["blend_last"] > info["best_member_last"]
+    assert info["confirmed_as_made"] == before["confirmed"]
+    assert info["confirmed"] == (before["confirmed"] and ahead)
     assert confirmed(made) == info["confirmed"]
     # Not the blend's own figures, which were found under the standard rules.
     assert info["blend_last"] != pytest.approx(before["blend_last"])
@@ -873,7 +904,7 @@ def test_a_blend_in_a_buy_only_session_is_chosen_on_returns_over_the_market(sess
     said = "\n".join(blend_module.check_lines(made))
     assert f"This run trades the scores of the blend {blend.run_id} by other trade rules" in said
     assert "made again with every member's scores traded by this run's rules" in said
-    assert f"{info['best_member_last']:.2f} and the blend {info['blend_last']:.2f}" in said
+    assert f"{info['best_member_last']:.2f}" in said and f"{info['blend_last']:.2f}" in said
     assert "other trade rules" not in "\n".join(blend_module.check_lines(blend))
     with pytest.raises(RerunError, match="is a blend of other runs"):
         read_source(session.config.workdir, made.run_id)
@@ -881,6 +912,48 @@ def test_a_blend_in_a_buy_only_session_is_chosen_on_returns_over_the_market(sess
     # Every result of this buy-only session was made with a buy-only book.
     for record in session.log.runs().values():
         assert record.metrics["rules"]["side"] == "long_only", record.run_id
+
+
+def test_a_blend_that_was_not_confirmed_gets_no_second_go_under_other_rules(session):
+    recipe = parse_recipe({"members": ["r002", "r003"]}, MAX_SMOOTH_HALFLIFE)
+    blend = make_blend(session, recipe, "two lookbacks").record
+    tools = ResearchTools(session)
+
+    def traded(source, args):
+        made = call(tools.trade_rules({"run_id": source.run_id, **args, "hypothesis": "h"}))
+        assert "is_error" not in made, text(made)
+        return session.log.runs()[sorted(session.log.runs())[-1]], text(made)
+
+    def with_answer(run, answer):
+        """The same blend, had its check when it was made come out the other way."""
+        train = json.loads(json.dumps(run.train))
+        train["blend"]["confirmed"] = answer
+        events = [e for e in session.log.events() if e.get("run_id") == run.run_id]
+        entry = next(e for e in events if e["kind"] == "run")
+        fields = {k: v for k, v in entry.items() if k not in ("kind", "ts", "session")}
+        session.log.append("run", **{**fields, "train": train})
+        dev = next(e for e in events if e["kind"] == "eval")
+        session.log.append("eval", run_id=run.run_id, split="dev", metrics=dev["metrics"])
+        return session.log.runs()[run.run_id]
+
+    outcomes = {}
+    for position, answer in enumerate((True, False)):
+        source = with_answer(blend, answer)
+        assert confirmed(source) is answer
+        made, said = traded(source, {"hold": 0.3 + 0.1 * position})
+        info = made.blend
+        ahead = info["blend_last"] > info["best_member_last"]
+        assert info["confirmed_as_made"] is answer
+        # Both have to hold: ahead of the best member under these rules, and confirmed as made.
+        assert info["confirmed"] == (answer and ahead) and confirmed(made) == info["confirmed"]
+        # The tool's own answer says how the run stands, without waiting for evaluate.
+        assert f"This run trades the scores of the blend {blend.run_id}" in said
+        assert "Against its best member:" in said
+        if not answer:
+            assert "other trade rules do not give that check a second go" in said
+            assert made.run_id not in [r.run_id for r in contenders(session)[0]]
+        outcomes[answer] = ahead
+    assert set(outcomes) == {True, False}
 
 
 def test_a_blend_under_other_rules_that_cannot_be_checked_is_not_confirmed(session):

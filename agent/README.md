@@ -114,7 +114,7 @@ the scores, and a session has one of two kinds (`--book`, or `book` under
 | What is held | The best fifth of the ranking, bought. Nothing is sold short. | Every scored stock: the upper half bought, the lower half sold short. |
 | When a holding is sold | When it has left the best two fifths. | Every day the book is rebuilt in full. |
 | How much in each | The same amount. | More in the stocks ranked further from the middle. |
-| Capital in the market | All of it, all the time (a run's own `max_weight` too tight for the names it holds is the one thing that leaves cash). | As much short as long, so the book hardly moves with the market. |
+| Capital in the market | All of it: nothing is held back on a view of the market. (A run's own trade rules can leave some cash as a by-product: a `max_weight` too tight for the names held, a stock that left the list between two looks at the ranking, the slack of a `band`. The result says how much was invested.) | As much short as long, so the book hardly moves with the market. |
 | The bar to beat (the baseline) | **The market**: every stock on the list in equal amounts, put back to equal once a month, paying the same costs. | 12-1 momentum, traded the same long-short way. |
 
 Buy-only is the default because it is what an ordinary account can do: selling
@@ -140,9 +140,9 @@ not from the error of a Sharpe ratio on its own: buy-only books all carry the
 market, so their Sharpe ratios differ from each other by far less than those
 of unrelated strategies. One error stands for the whole search (the middle
 one of the tries' paired tests), so the researcher, the auditor and the count
-of earlier research are given the same figure. Where the report can redraw
-the tries' daily returns together it uses that instead, as in a long-short
-session.
+of earlier research work from the same error, each with the number of tries
+it counts. Where the report can redraw the tries' daily returns together it
+uses that instead, as in a long-short session.
 
 **What the bar is not.** It is not the S&P 500. That index puts most of its
 money in the largest companies; in years when those lead, it does better than
@@ -160,7 +160,9 @@ buy-only session in a new `--workdir`.
 
 What does cross from one book to the other is the count. In the library,
 runs made with the other kind of book are tries on the same years and are
-counted as such, and they are marked wherever they are shown, because a
+counted as such (the same code and settings tried under both books is one
+idea and counts once, like the same code on two stock lists), and they are
+marked wherever they are shown, because a
 Sharpe ratio with the market in it and one without are on different scales.
 A look at validation on the same prices counts as a look whichever book it
 was made with.
@@ -810,7 +812,10 @@ may be shortlisted rests on a comparison of two books, the blend's and its
 best member's, so for the new run that comparison is made again with every
 member's scores traded by the new rules. The comparison with the plain mean
 belongs to the scores and is kept as recorded. If a member's scores cannot be
-read, the new run is not confirmed.
+read, the new run is not confirmed. And a blend that was not confirmed when
+it was made stays off the shortlist under any rules: otherwise the check
+could be taken once per set of rules until it passed. Its best member can be
+traded by those rules itself.
 
 ### Trade rules
 

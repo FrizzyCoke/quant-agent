@@ -258,15 +258,6 @@ class AgentConfig:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
         if self.book not in BOOK_CHOICES:
             raise ValueError(f"book must be one of {BOOK_CHOICES}")
-        if self.book == "long_only" and not self.baseline:
-            # Everything a buy-only run is told and judged by (its lead, beta
-            # and alpha, the paired test, the bar for the shortlist) is
-            # measured against the market.
-            raise ValueError(
-                "a buy-only session is read against the market, which is its baseline, so it "
-                "cannot go without one: leave out --no-baseline (the market needs no "
-                "training), or use --book long_short"
-            )
         if not 0 < self.audit_budget_usd < math.inf:
             raise ValueError("audit_budget_usd must be positive and finite")
 

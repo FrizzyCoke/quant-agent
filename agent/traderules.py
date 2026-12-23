@@ -406,7 +406,8 @@ def book_lines(
         if summary.get("short_names") and tilt is not None and tilt > 0.02:
             invested += (
                 f", at the most {_pct(tilt)} more on one side than on the other (a bet on the "
-                "market's direction, from prices drifting between two looks at the ranking)"
+                "market's direction that the rules leave in: prices drifting between two "
+                "looks at the ranking, or a band that leaves positions off their targets)"
             )
         lines.append(
             f"Trade rules: {rules_text(book, record.trade_rules)}. {held}, {invested}, largest "

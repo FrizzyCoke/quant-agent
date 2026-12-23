@@ -140,11 +140,10 @@ def check_rules(rules: Any) -> dict[str, Any]:
             )
         if max_weight >= max(SIDE_BUDGETS[side]):
             max_weight = None  # as much as a whole side: no cap at all
-    every = given.get("rebalance_every", 1)
-    if isinstance(every, numbers.Real) and not isinstance(every, bool) and every == int(every):
-        every = int(every)  # 5.0, as JSON sometimes writes a whole number
-    else:
+    every = _number(given.get("rebalance_every", 1), "rebalance_every")
+    if every != int(every):
         raise ValueError("rebalance_every must be a whole number of trading days")
+    every = int(every)  # 5.0, as JSON sometimes writes a whole number
     if not 1 <= every <= MAX_REBALANCE_EVERY:
         raise ValueError(f"rebalance_every must be between 1 and {MAX_REBALANCE_EVERY}")
     band = _number(given.get("band", 0.0), "band")
@@ -294,9 +293,9 @@ def _one_side(
     places = int(wanted.sum())  # more than n_slots only when equal scores share the edge
     stay = held & eligible & (good > 1.0 - keep)
     if stay.sum() > places:
-        order = np.argsort(-np.where(stay, good, -np.inf), kind="stable")
-        stay = np.zeros(len(good), dtype=bool)
-        stay[order[:places]] = True
+        # More held names qualify than there are places: the best of them,
+        # equal scores together here too.
+        stay = _best(good, stay, places)
     members = stay | _best(good, wanted & ~stay, places - int(stay.sum()))
     if not members.any():
         return out
@@ -310,6 +309,13 @@ def _one_side(
         edge = 1.0 - keep
         raw = good - (edge if lowest > edge else lowest - 0.5 / n_scored)
     else:
+        # Distance of the score from its level at the edge of the wider share.
+        # Where a member stands at that level or below it (equal scores at
+        # the edge, or every stock held), from one step below the lowest
+        # member, a step being the members' range divided by their number.
+        lowest, highest = float(value[members].min()), float(value[members].max())
+        if lowest <= floor:
+            floor = lowest - (highest - lowest) / int(members.sum())
         raw = value - floor
     raw = np.where(members, np.nan_to_num(np.maximum(raw, 0.0)), 0.0)
     if not raw.sum() > 0:  # nothing tells the members apart
@@ -345,7 +351,8 @@ def build_book(
     * No leverage. The absolute weights never sum to more than 1: a book that
       has grown above that is cut back in proportion.
     * A long-short book has both sides or nothing, and at a look the two
-      sides are given the same amount.
+      sides are given the same amount (with a band, the same to within one
+      band of an average position on each side).
     * An empty book does not wait for its turn: the ranking is looked at on
       the first day that has scores again.
 
@@ -469,10 +476,10 @@ def _within_band(
     targets say. Without that, positions left alone below their targets
     would add up to idle cash, and in a long-short book to a tilt.
 
-    A side on which nothing needs trading is left as it is while its total is
-    within ``band`` average positions of what the targets say, and is put on
-    its targets otherwise (a name sold between two looks leaves cash that no
-    single position is far enough from its target to take up).
+    A side is never left more than ``band`` average positions short of what
+    the targets say. Where it would be (nothing on it needs trading, but a
+    name sold between two looks has left cash; or the cap keeps the traded
+    names from taking up what is left), the whole side is put on its targets.
     """
     typical = np.abs(target).sum() / np.count_nonzero(target)
     near = (
@@ -499,4 +506,7 @@ def _within_band(
         total = float(np.abs(new[side]).sum())
         if total > wanted * (1 + 1e-12):
             new[side] *= wanted / total
+        elif wanted - total > band * typical:
+            # The cap kept the traded names from taking up all that was left.
+            new[side] = target[side]
     return new

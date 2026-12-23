@@ -47,6 +47,16 @@ class Session:
 
     @classmethod
     def create(cls, config: AgentConfig, backend: Backend | None = None) -> Session:
+        if is_long_only(config.book) and not config.baseline:
+            # Everything a buy-only run is told and judged by (its lead, beta
+            # and alpha, the paired test, the bar for the shortlist) is
+            # measured against the market. Checked here and not in the
+            # config, whose book a command may still take from a workspace.
+            raise ValueError(
+                "a buy-only session is read against the market, which is its baseline, so it "
+                "cannot go without one: leave out --no-baseline (the market needs no "
+                "training), or use --book long_short"
+            )
         config.ensure_dirs()
         if backend is None:
             demo_cache = config.state_dir / "demo_cache" if config.demo else None

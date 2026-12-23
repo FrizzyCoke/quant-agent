@@ -293,7 +293,8 @@ def check_under_rules(session: Session, blend: RunRecord, rules: dict[str, Any])
 
     Whether a blend may take a place on the shortlist rests on a comparison
     of two books: the blend's and its best member's, on the last dev period.
-    Other rules make other books, so the comparison is made again, with every
+    Other rules make other books, so the comparison is made again (and the
+    run is confirmed only if the blend was confirmed too), with every
     member's stored scores traded by the same ``rules``: the member that did
     best under them before the last period, against the blend's scores under
     them on the last period. Never raises: a comparison that cannot be made
@@ -337,8 +338,15 @@ def check_under_rules(session: Session, blend: RunRecord, rules: dict[str, Any])
             "best_member": None if best is None else best[0],
             "best_member_early": None if best is None else round(best[1], 4),
             "best_member_last": None if best is None else best[2],
+            # The blend's own answer, under the standard rules, as it was recorded.
+            "confirmed_as_made": info.get("confirmed") is True,
+            # Both have to hold. A blend that was not ahead of its best member
+            # when it was made stays off the shortlist whatever rules are
+            # tried on it afterwards: otherwise the check could be taken again
+            # and again, once per set of rules, until it passes.
             "confirmed": bool(
-                best is not None
+                info.get("confirmed") is True
+                and best is not None
                 and best[2] is not None
                 and run_last is not None
                 and run_last > best[2]
@@ -720,6 +728,14 @@ def check_lines(record: RunRecord) -> list[str]:
         lines.append(
             f"Against its best member: NOT CONFIRMED, the comparison could not be made "
             f"({info['check_problem']}), so the run takes no place on the shortlist."
+        )
+    elif other_rules and not info.get("confirmed_as_made", True):
+        lines.append(
+            f"Against its best member: NOT CONFIRMED. The blend {record.based_on} was not "
+            "ahead of its best member when it was made, and other trade rules do not give "
+            f"that check a second go. Under this run's rules {best or 'no member'} made "
+            f"{_fmt(info.get('best_member_last'))} on {where} and this run "
+            f"{_fmt(info.get('blend_last'))}. The member can be traded by these rules itself."
         )
     elif best is None:
         lines.append("Against its best member: no member has a result on the earlier periods.")

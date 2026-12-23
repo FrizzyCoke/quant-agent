@@ -615,7 +615,8 @@ class ResearchTools:
         # measured far more sharply than a Sharpe ratio on its own. One figure
         # for the search, the same in the auditor's brief and the report.
         lead_error = typical_lead_error(session, order, baseline)
-        allowance = luck_allowance(len(order) + before, metrics.get("n_days"), lead_error)
+        tries = sum(1 for r in order if not r.baseline)  # as the auditor counts them
+        allowance = luck_allowance(tries + before, metrics.get("n_days"), lead_error)
         over = (
             "over the market"
             if lead_error is not None
@@ -695,6 +696,9 @@ class ResearchTools:
             f"Its rules: {rules_text(session.config.book, record.trade_rules)}.",
             *self._dev_lines(record, cached=outcome.reused),
         ]
+        if record.blend is not None:
+            # Made from a blend: how it stands against the members under these rules.
+            lines += check_lines(record)
         if not outcome.reused:
             lines.append(
                 "Other trade rules are a configuration like any other: this used a training "

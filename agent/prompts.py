@@ -138,11 +138,12 @@ fair test.
 # How a run is scored, for each kind of book. {standard} is the standard book in words.
 LONG_ONLY_SCORING = """evaluate runs the referee's backtest on dev. This is a buy-only session: \
 your scores are a ranking, and unless a run has trade rules of its own the book is this: \
-{standard}. Nothing is ever sold short and the capital is fully invested (only a max_weight too \
-tight for the number of names held leaves part of it in cash), so the book rises and falls with \
-the market whatever you do. A score dated t trades at the close of t+1, and every \
-trade pays a cost per dollar traded, so turnover is expensive: slower signals, or the \
-smooth_halflife option, reduce it.
+{standard}. Nothing is ever sold short and the capital is invested, never held back on a view of \
+the market (some cash appears only as a by-product of a run's own rules: a max_weight too tight \
+for the names held, a stock that left the list between two looks at the ranking, the slack of a \
+band), so the book rises and falls with the market whatever you do. A score dated t trades at \
+the close of t+1, and every trade pays a cost per dollar traded, so turnover is expensive: \
+slower signals, or the smooth_halflife option, reduce it.
 
 The bar is the market itself. The baseline run is {market}, put back to equal once a month and \
 paying the same costs: what the money would have made with no picking at all. Runs are ranked \
@@ -189,7 +190,7 @@ positions drift with their prices, and a stock that loses its score (it left the
 sold, the money waiting in cash until the next look.
 - band: leave a position alone while it is close to its target, instead of trading every \
 small difference. The stocks that are traded take up what the others leave, so the book stays \
-invested.
+invested to within one band of an average position.
 How to use it:
 - Find scores worth trading first. Rules cannot make money from a ranking that says nothing; \
 they decide how much of an edge survives costs and how concentrated the bet is.

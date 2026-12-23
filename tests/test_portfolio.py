@@ -97,7 +97,7 @@ def test_rules_left_out_are_the_plainest_book():
         ({"max_weight": 1.5}, "max_weight must be above 0"),
         ({"rebalance_every": 0}, "between 1 and"),
         ({"rebalance_every": 2.5}, "whole number"),
-        ({"rebalance_every": True}, "whole number"),
+        ({"rebalance_every": True}, "rebalance_every must be a number"),
         ({"rebalance_every": 500}, "between 1 and"),
         ({"band": -0.1}, "band must be between"),
         ({"band": 9}, "band must be between"),
@@ -106,6 +106,12 @@ def test_rules_left_out_are_the_plainest_book():
 def test_bad_rules_are_refused_with_a_reason(rules, message):
     with pytest.raises(ValueError, match=message):
         check_rules(rules)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 2.5, "weekly", True])
+def test_a_rebalance_interval_that_is_no_whole_number_is_refused_in_words(value):
+    with pytest.raises(ValueError, match="rebalance_every"):
+        check_rules({"rebalance_every": value})
 
 
 def test_rules_in_words():
@@ -243,6 +249,39 @@ def test_held_names_give_up_places_when_the_list_shrinks():
     assert weights.iloc[1].tolist() == [0.0, 1.0, 0.0, 0.0]
 
 
+def test_equal_scores_among_held_names_are_kept_or_dropped_together():
+    # A and D are held. Then C loses its score: three names, half of them is
+    # one place, and A and D, with the same score, both qualify to stay. They
+    # stay together, whichever of them comes first in the table.
+    scores = table({"A": [2, 0], "B": [1, 1], "C": [1, np.nan], "D": [2, 0]})
+    rules = {**LONG_ONLY, "hold": 0.5, "keep": 1.0}
+    weights = book(scores, rules)
+    assert weights.iloc[0].to_dict() == {"A": 0.5, "B": 0.0, "C": 0.0, "D": 0.5}
+    assert weights.iloc[1].to_dict() == {"A": 0.5, "B": 0.0, "C": 0.0, "D": 0.5}
+    turned = book(scores[list("DCBA")], rules)
+    assert turned.iloc[1].to_dict() == weights.iloc[1].to_dict()
+
+
+@pytest.mark.parametrize("rules", [
+    {"side": "long_only", "hold": 0.2, "keep": 0.4, "weighting": "equal"},
+    {"side": "long_only", "hold": 0.3, "keep": 0.6, "weighting": "score", "band": 0.5},
+    {"hold": 0.2, "keep": 0.4, "weighting": "rank", "rebalance_every": 3},
+    {"hold": 0.3, "weighting": "equal", "max_weight": 0.1, "band": 0.4},
+])  # fmt: skip
+def test_the_order_of_the_columns_never_decides_the_book(rules):
+    rng = np.random.default_rng(71)
+    for _ in range(12):
+        values = rng.integers(0, 5, size=(40, 14)).astype("float64")
+        values[rng.random(values.shape) < 0.15] = np.nan
+        names = [f"T{i:02d}" for i in range(14)]
+        scores = pd.DataFrame(values, index=pd.bdate_range("2021-03-01", periods=40), columns=names)
+        moves = random_moves(scores, seed=int(rng.integers(1_000_000)))
+        shuffled = list(rng.permutation(names))
+        straight = book(scores, rules, outcome=moves)
+        turned = book(scores[shuffled], rules, outcome=moves[shuffled])
+        pd.testing.assert_frame_equal(straight, turned[names], atol=1e-12)
+
+
 def test_no_score_means_no_position():
     scores = table({"A": [3, np.nan, 3], "B": [2, 2, 2], "C": [1, 1, 1]})
     weights = book(scores, {**LONG_ONLY, "hold": 0.34, "rebalance_every": 21})
@@ -377,6 +416,22 @@ def test_one_wild_score_does_not_take_the_whole_book():
     expected = above / above.sum()
     assert weights.to_numpy() == pytest.approx(expected.to_numpy())
     assert 0.9 < weights["WILD"] < 1.0 and (weights[["T16", "T17", "T18"]] > 0).all()
+
+
+def test_every_name_held_gets_something_under_score_weights():
+    # Four names share the score at the edge of the top third. By rank or by
+    # score, each of them gets a share, smaller than the name above them.
+    tied = table({"A": [9.0], "B": [5.0], "C": [5.0], "D": [5.0], "E": [5.0], "F": [1.0]})
+    for weighting in ("rank", "score"):
+        row = book(tied, {"side": "long_only", "hold": 0.34, "weighting": weighting}).iloc[0]
+        assert row.tolist() == pytest.approx([0.6, 0.1, 0.1, 0.1, 0.1, 0.0])
+    # Holding everything holds everything: the lowest score is one step
+    # (the range of 3 over 4 names) above where the distances are taken from.
+    every = table({"A": [4.0], "B": [3.0], "C": [2.0], "D": [1.0]})
+    row = book(every, {"side": "long_only", "hold": 1.0, "weighting": "score"}).iloc[0]
+    assert row.tolist() == pytest.approx([3.75 / 9, 2.75 / 9, 1.75 / 9, 0.75 / 9])
+    both = book(every, {"hold": 0.5, "weighting": "score"}).iloc[0]
+    assert (both != 0).all() and both.abs().sum() == pytest.approx(1.0)
 
 
 def test_score_weighting_falls_back_to_equal_when_scores_do_not_differ():
@@ -570,8 +625,39 @@ def test_band_leaves_no_more_than_a_band_of_cash_or_tilt():
             names = (weights != 0).sum(axis=1).min()
             slack = 2 * 0.6 * full / names  # a band of an average position, on each side
             assert summary["lowest_gross"] >= full - slack
-            assert summary["largest_tilt"] <= slack
             assert summary["gross"] > 0.99
+            if side == "long_short":
+                longs = weights.clip(lower=0).sum(axis=1)
+                shorts = -weights.clip(upper=0).sum(axis=1)
+                assert (longs - shorts).abs().max() == pytest.approx(summary["largest_tilt"])
+                assert 0 < summary["largest_tilt"] <= slack  # off balance, by a band at most
+
+
+def test_band_with_a_cap_does_not_let_cash_pile_up():
+    # Ten names at the cap of a tenth each. One of them rises 5% a day: it is
+    # cut back to the cap at every look, and what is cut has to go somewhere,
+    # although every other name is within the band of its target.
+    scores = table({f"T{i}": [float(10 - i)] * 30 for i in range(10)})
+    moves = flat(scores)
+    moves["T0"] = 0.05
+    rules = {**LONG_ONLY, "hold": 1.0, "max_weight": 0.1, "band": 0.5}
+    weights, summary = build_book(scores, moves, rules)
+    assert weights.max().max() <= 0.1 + 1e-9
+    # Never more than a band of an average position (0.5 x 0.1) in cash.
+    assert summary["lowest_gross"] >= 1.0 - 0.05 - 1e-9
+    assert weights.iloc[-1].sum() >= 0.95
+    # And the same with random books, for both kinds, with a cap just above an equal share.
+    drifting = random_scores(n_days=250, n_names=40, seed=81, missing=0.0).ewm(halflife=5).mean()
+    moved = random_moves(drifting, seed=82)
+    for side, cap, share in (("long_only", 0.13, 0.125), ("long_short", 0.065, 0.0625)):
+        rules = {"side": side, "hold": 0.2, "weighting": "equal", "max_weight": cap, "band": 0.5}
+        weights, summary = build_book(drifting, moved, rules)
+        assert weights.abs().max().max() <= cap + 1e-9
+        sides = 2 if side == "long_short" else 1
+        slack = 0.5 * share  # a band of an average position, for each side
+        assert summary["lowest_gross"] >= 1.0 - sides * slack - 1e-9, side
+        assert summary["largest_tilt"] <= 2 * slack + 1e-9, side
+        assert summary["gross"] > 0.98, side
 
 
 def test_band_puts_idle_cash_back_to_work():

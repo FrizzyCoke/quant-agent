@@ -26,7 +26,7 @@ from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
 from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
 from .noise import luck_allowance, sharpe_standard_error
-from .paired import best_of, lead_test, tries_tested
+from .paired import best_of, lead_test, tries_tested, typical_lead_error
 from .rerun import reruns_by_run
 from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
@@ -706,12 +706,21 @@ def _trust_section(
                 "one idea count as alike.)"
             )
         else:
-            luck = luck_allowance(len(tries), dev_days)
+            # In a buy-only session, the error of a lead over the market where
+            # some of the tries have a paired test (see agent/paired.py).
+            lead_error = typical_lead_error(session, tries, baseline)
+            luck = luck_allowance(len(tries), dev_days, lead_error)
+            scale = (
+                f"a lead over the market has a standard error of about {lead_error:.2f} "
+                "(buy-only books all move with the market, so far less than a Sharpe ratio "
+                "on its own)"
+                if lead_error is not None
+                else f"a Sharpe has a standard error of about {dev_error:.2f}"
+            )
             search = (
-                f"On that window ({dev_days} trading days) a Sharpe has a standard error of "
-                f"about {dev_error:.2f}, and the best of {len(tries)} tries with no real edge "
-                f"would still come out about {luck:.2f} above the typical one (less if the "
-                "tries are variations of one idea)."
+                f"On that window ({dev_days} trading days) {scale}, and the best of "
+                f"{len(tries)} tries with no real edge would still come out about {luck:.2f} "
+                "above the typical one (less if the tries are variations of one idea)."
             )
         before = earlier_search(session, dev_days)
         longer = (

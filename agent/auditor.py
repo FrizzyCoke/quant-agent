@@ -207,9 +207,11 @@ drives it.
 LONG_ONLY_BOOK = """\
 - This was a buy-only session. The referee turns the scores of day t into a book that trades at \
 the close of t+1 and pays a cost per dollar traded. Unless the case file says the run has trade \
-rules of its own, the book is this: {standard}. Nothing is sold short and the capital is fully \
-invested, except where a run's own max_weight is too tight for the number of names it holds (the \
-case file gives the share invested). "After costs" figures include the cost; turnover drives it.
+rules of its own, the book is this: {standard}. Nothing is sold short and the capital is invested, \
+never held back on a view of the market. A run's own rules can leave some cash as a by-product (a \
+max_weight too tight for the names held, a stock that left the list between two looks at the \
+ranking, the slack of a band): the case file gives the share invested. "After costs" figures \
+include the cost; turnover drives it.
 - The baseline is {market}, put back to equal once a month and paying the same costs. A buy-only \
 book rises and falls with the market, so its own Sharpe ratio is mostly the market's: what \
 counts is the lead over the baseline. The case file gives the run's beta (how much the book \
