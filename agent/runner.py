@@ -1107,7 +1107,9 @@ def hide_labels(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
         return prices
     prices = prices.copy()
     for position, name in enumerate(present):
-        values = prices[name].to_numpy(dtype="float64")
+        # A copy, always: a column that is float64 already is handed out as a
+        # view of the frame, which newer pandas makes read-only.
+        values = prices[name].to_numpy(dtype="float64", copy=True)
         known = ~np.isnan(values)
         codes = np.unique(values[known])
         shuffled = np.random.default_rng([seed, position + 1]).permutation(len(codes))

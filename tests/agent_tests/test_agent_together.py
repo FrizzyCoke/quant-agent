@@ -6,7 +6,8 @@ against the market, a search that keeps going over two rounds, company
 financials, events and announcement scores read by one strategy file, a model
 the researcher wrote itself, a blend, other trade rules for a model it already
 has, then the one look at validation and the audit, with the guards against
-look-ahead in force for every run. The researcher is a script
+look-ahead in force for every run, and afterwards the report on which inputs
+the chosen model uses. The researcher is a script
 (together_driver.py). No API key and no network. Set AGENT_SKIP_E2E=1 to skip.
 """
 
@@ -258,3 +259,75 @@ def test_the_report_holds_all_of_it_together(summary):
     (dataset,) = filed["datasets"].values()
     assert dataset["book"] == "long_only"
     assert dataset["fundamentals"] and dataset["events"] and dataset["announcements"]
+
+
+def test_the_ablation_takes_the_chosen_run_apart_and_touches_only_dev(summary):
+    """`python -m agent.ablation` on the finished workspace, as the person would run it."""
+    asked = summary["ablation"]
+    assert asked["exit"] == 0, asked["printed"]
+    result, runs = asked["result"], summary["runs"]
+    # It picked a run of the shortlist by itself, and made its scores again to the digit:
+    # whatever that run is (a model, a blend, a model of the researcher's own).
+    chosen = result["run_id"]
+    assert runs[chosen]["validated"] and not runs[chosen]["baseline"]
+    assert result["reproduced"] is True, result
+    assert result["control"]["book"]["rules"]["side"] == "long_only"
+    assert result["control"]["book"]["sharpe"] == pytest.approx(runs[chosen]["dev"]["sharpe"])
+    assert "buy-only" in result["rules"]
+    assert [row["part"] for row in result["rows"]] == ["fundamentals", "announcements"]
+    for row in result["rows"]:
+        # The strategy file reads both groups, so scrambling either moves the scores.
+        assert row["verdict"] in ("helps", "hurts", "mixed", "no clear effect"), row
+        assert row["traded"]["se"] and row["ranking"]["se"]
+        assert 0 < row["ranking"]["p_two_sided"] <= row["ranking"]["p_adjusted"] <= 1
+    # Dev and nothing else, after a search whose validation look is spent.
+    assert asked["looks"] and set(asked["looks"]) == {"dev"}
+    assert not any("validation" in name for name in asked["files"])
+    assert not any(name.startswith("data/") for name in asked["files"])  # scrambled copies gone
+    # No run was added or changed, and no event but the count of the variants.
+    assert asked["new_events"] == ["ablation", "ablation"]
+    assert asked["runs_after"] == {
+        run_id: [run["status"], run["dev"] is not None, run["validated"]]
+        for run_id, run in runs.items()
+    }
+    # The report names what it found; the research report and the library count the variants.
+    assert f"# Which input data helps: {chosen}" in asked["report"]
+    assert "language model that may know how these years turned out" in asked["report"]
+    assert "2 variant(s) were scored on dev" in asked["report"]
+    line = next(
+        text
+        for text in asked["research_report"].splitlines()
+        if text.startswith("- Input comparisons")
+    )
+    assert "scored 2 variant(s)" in line and "2 in this workspace on this data" in line
+    assert "Input comparisons" not in summary["report"]  # the one written before it
+    (filed,) = summary["library"]
+    assert filed["ablation_tries"] == {summary["data_tag"]: 2}
+    # What the next round here, or a session elsewhere with --recall, is shown
+    # was collected after it: nothing of it is there, in words or in figures.
+    view = summary["next_view"].lower()
+    for words in ("ablation", "scrambl", "input comparisons"):
+        assert words not in view, words
+
+    # Its figures, in the forms results are printed in, but for those that are
+    # also a dev figure of some run and would be found for that reason.
+    def forms(value) -> set[str]:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+            return set()
+        return {f"{abs(value):.3f}", f"{abs(value):.4f}"}
+
+    on_dev: set[str] = set()
+    for run in runs.values():
+        for value in (run["dev"] or {}).values():
+            on_dev |= forms(value)
+        for period in (run["dev"] or {}).get("periods") or []:
+            for value in period.values():
+                on_dev |= forms(value)
+    figures: set[str] = set()
+    for row in result["rows"]:
+        for measure in ("traded", "ranking"):
+            for name in ("without", "drop", "se"):
+                figures |= forms(row[measure][name])
+    assert len(figures) >= 12
+    leaked = sorted(figure for figure in figures - on_dev if figure in view)
+    assert leaked == [], leaked

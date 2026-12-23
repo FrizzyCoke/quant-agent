@@ -18,6 +18,7 @@ from referee.engine import performance
 from referee.significance import (
     MIN_DAYS,
     _block_days,
+    average_lead_test,
     best_lead_test,
     block_length,
     hac_lags,
@@ -394,3 +395,89 @@ def test_candidates_that_are_the_benchmark_are_left_out():
         best_lead_test({}, base)
     with pytest.raises(ValueError, match="same days"):
         best_lead_test({"late": other.shift(1, freq="B")}, base)
+
+
+# --- one strategy against the average of several others ----------------------------
+def test_against_a_single_other_it_is_the_paired_test():
+    rng = np.random.default_rng(20)
+    a, b = correlated_pair(rng, 900, 0.8, sharpe_a=1.0)
+    one, several = sharpe_lead_test(a, b), average_lead_test(a, [b])
+    for key in ("lead", "se", "tstat", "p_value", "ci_low", "ci_high", "sharpe", "n_days"):
+        assert several[key] == pytest.approx(one[key], rel=1e-12, abs=1e-12)
+    assert several["benchmark_sharpe"] == pytest.approx(one["benchmark_sharpe"])
+    assert several["leads"] == pytest.approx([one["lead"]])
+    assert several["n_others"] == 1
+    assert several["p_two_sided"] == pytest.approx(2 * min(one["p_value"], 1 - one["p_value"]))
+
+
+def test_the_lead_over_several_is_the_mean_of_the_leads_over_each():
+    rng = np.random.default_rng(21)
+    a = rng.normal(0.0005, 0.01, 800)
+    others = [0.7 * a + rng.normal(0.0, 0.006, 800) for _ in range(4)]
+    test = average_lead_test(a, others)
+    each = [sharpe_lead_test(a, other)["lead"] for other in others]
+    assert test["leads"] == pytest.approx(each)
+    assert test["lead"] == pytest.approx(np.mean(each))
+    assert test["n_others"] == 4
+    # Dated series are paired by their days, as in the test of one against one.
+    days = pd.bdate_range("2015-01-01", periods=800)
+    dated = average_lead_test(pd.Series(a, days), [pd.Series(o, days) for o in others])
+    assert dated["lead"] == pytest.approx(test["lead"])
+    with pytest.raises(ValueError, match="same days"):
+        average_lead_test(pd.Series(a, days), [pd.Series(others[0], days.shift(1))])
+
+
+def test_averaging_over_repeats_takes_out_the_luck_of_one_draw():
+    """Each repeat is the strategy plus noise of its own: the mean of five is known better."""
+    rng = np.random.default_rng(22)
+    n = 1000
+    a = rng.normal(0.0, 0.01, n)
+    others = [a + rng.normal(0.0, 0.004, n) for _ in range(5)]
+    one = average_lead_test(a, others[:1])["se"]
+    five = average_lead_test(a, others)["se"]
+    assert five < 0.6 * one  # about 1 / sqrt(5) of it
+
+
+@pytest.mark.parametrize("n_others", [1, 3])
+def test_equal_strategies_are_called_apart_about_one_time_in_twenty_either_way(n_others):
+    """The two-sided p-value means what it says when the repeats are as good as the strategy."""
+    rng = np.random.default_rng(23)
+    sims = 400
+    alarms = 0
+    for _ in range(sims):
+        base, _ = rough_pair(rng, 750, 0.0)
+        a = base + rng.normal(0.0, 0.004, 750)
+        others = [base + rng.normal(0.0, 0.004, 750) for _ in range(n_others)]
+        alarms += average_lead_test(a, others)["p_two_sided"] <= 0.05
+    # 5% of 400 is 20, give or take about 4.4 (one standard deviation).
+    assert 8 <= alarms <= 34
+
+
+def test_a_real_fall_is_found_by_the_average_test():
+    rng = np.random.default_rng(24)
+    n = 1000
+    signal = rng.normal(0.0008, 0.004, n)  # what the strategy has and the others lack
+    common = rng.normal(0.0, 0.01, n)
+    others = [common + rng.normal(0.0, 0.002, n) for _ in range(3)]
+    test = average_lead_test(common + signal, others)
+    assert test["lead"] > 0 and test["p_two_sided"] < 0.01
+    mirrored = average_lead_test(others[0], [common + signal])
+    assert mirrored["lead"] < 0 and mirrored["p_two_sided"] < 0.05 < mirrored["p_value"]
+
+
+def test_the_average_test_refuses_what_cannot_be_compared():
+    rng = np.random.default_rng(25)
+    a = rng.normal(0.0, 0.01, 300)
+    with pytest.raises(ValueError, match="nothing to compare"):
+        average_lead_test(a, [])
+    with pytest.raises(ValueError, match="the same"):
+        average_lead_test(a, [a, a.copy()])
+    with pytest.raises(ValueError, match="differ in length"):
+        average_lead_test(a, [a[:-1]])
+    with pytest.raises(ValueError, match="at least"):
+        average_lead_test(a[: MIN_DAYS - 1], [a[: MIN_DAYS - 1] * 2])
+    # One repeat that is the strategy itself is allowed: it counts as a lead of zero.
+    b = a + rng.normal(0.0, 0.003, 300)
+    mixed = average_lead_test(a, [a.copy(), b])
+    assert mixed["leads"][0] == pytest.approx(0.0, abs=1e-12)
+    assert mixed["lead"] == pytest.approx(sharpe_lead_test(a, b)["lead"] / 2)

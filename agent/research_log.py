@@ -51,6 +51,41 @@ def fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+# Kind of the log event that records one variant scored by the ablation report
+# (``agent/ablation.py``): a run trained again with one group of inputs
+# scrambled. It is not a run: it has no run id, no result in the log, and
+# nothing that reads runs sees it. It is on record only to be counted.
+ABLATION_EVENT = "ablation"
+
+
+def ablation_key(event: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """What tells one ablated variant from another, or None for any other event.
+
+    The data it was made on, the configuration it was made from, the inputs
+    that were scrambled and the random draw.
+    """
+    if event.get("kind") != ABLATION_EVENT or not event.get("data_tag"):
+        return None
+    return (
+        str(event["data_tag"]),
+        str(event.get("fingerprint") or event.get("run_id")),
+        str(event.get("part")),
+        str(event.get("draw")),
+    )
+
+
+def ablation_tries(events: list[dict[str, Any]]) -> dict[str, int]:
+    """How many ablated variants were scored on dev, by the tag of the data they were made on.
+
+    A variant that was recorded twice counts once (see ``ablation_key``).
+    """
+    seen = {key for key in map(ablation_key, events) if key is not None}
+    counts: dict[str, int] = {}
+    for tag, _, _, _ in seen:
+        counts[tag] = counts.get(tag, 0) + 1
+    return counts
+
+
 # What is kept of an "audit" event on the run it is about.
 AUDIT_FIELDS = ("status", "model", "checks", "summary", "error", "cost_usd", "tries", "ts")
 

@@ -29,7 +29,10 @@ failed if it did, and the notes the researcher wrote. It never holds a
 validation result, the shortlist, the auditor's review, or anything from a
 report: all of those were written with validation in view. The one thing it
 keeps about validation is a number per dataset, how many configurations were
-scored there, and that number goes to the human's report only.
+scored there, and that number goes to the human's report only. The same goes
+for the ablation report (``agent/ablation.py``): of the variants it scored on
+dev the library keeps how many there were per dataset, for the human's report
+and the auditor, and none of their results.
 
 So a run that was picked, scored on validation and found wanting looks, in
 the library, exactly like one that was picked and held up. That is on
@@ -86,6 +89,7 @@ from .rerun import reruns_by_run
 from .research_log import (
     ResearchLog,
     RunRecord,
+    ablation_tries,
     fingerprint,
     latest_baseline,
     on_data,
@@ -533,6 +537,10 @@ def build_snapshot(config: AgentConfig, session: Session | None = None) -> dict[
         "runs": entries,
         "notes": notes,
         "validation_looks": dict(looks),
+        # Variants the ablation report scored on dev, per dataset: a count, never a result.
+        "ablation_tries": {
+            tag: count for tag, count in ablation_tries(events).items() if tag in datasets
+        },
         "unplaced": unplaced,
     }
 
@@ -679,6 +687,8 @@ class Memory:
     notes: list[dict[str, Any]] = field(default_factory=list)
     # (workspace label, made on this session's data, configurations scored on validation)
     looks: list[tuple[str, bool, int]] = field(default_factory=list)
+    # (workspace label, variants the ablation report scored on dev there)
+    ablations: list[tuple[str, int]] = field(default_factory=list)
     withheld: int = 0  # runs on file that do not bear on this session
     _ideas: dict[str, str | None] = field(default_factory=dict, repr=False)
 
@@ -819,6 +829,11 @@ def read_memory(session: Session) -> Memory:
             if dataset is None or (mine and same) or not finite(count):
                 continue
             memory.looks.append((label, same_exam(data_tag, dataset), int(count)))
+        for data_tag, count in (snapshot.get("ablation_tries") or {}).items():
+            # This workspace's own, on its current data, are in its own log.
+            if bears(data_tag) is None or (mine and data_tag == tag) or not finite(count):
+                continue
+            memory.ablations.append((label, int(count)))
     memory.past.sort(key=lambda p: (str(p.run.get("ts", "")), p.label, p.run_id))
     memory.notes.sort(key=lambda n: str(n.get("ts", "")))
     return memory
@@ -853,10 +868,22 @@ class EarlierSearch:
     reruns: list[str]
     shown: bool  # whether a researcher in this workspace was shown the earlier research
     allowance: float | None  # Sharpe the best of all of them gets from luck alone
+    # Variants the ablation report scored on dev (agent/ablation.py): this
+    # workspace's on this data, and those of earlier research. They are not
+    # among ``here`` and ``earlier``: none of them could be picked. They are
+    # tries when the inputs of a search were chosen from such a report.
+    ablation_here: int = 0
+    ablation_earlier: int = 0
+    # ``allowance`` with those counted in as well.
+    allowance_with_ablation: float | None = None
 
     @property
     def total(self) -> int:
         return self.here + self.earlier
+
+    @property
+    def ablation(self) -> int:
+        return self.ablation_here + self.ablation_earlier
 
     @property
     def builds_on_it(self) -> bool:
@@ -914,6 +941,9 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
     earlier = len(before - mine)
     as_now = {p.idea for p in memory.scored() if not p.earlier_way}
     rerun = reruns_by_run(session.log)
+    lead_error = typical_lead_error(session, here, latest_baseline(runs))
+    ablation_here = ablation_here_count(session)
+    ablation_earlier = sum(count for _, count in memory.ablations)
     return EarlierSearch(
         here=len(here),
         earlier=earlier,
@@ -923,10 +953,18 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
         shown=was_shown(session),
         # In a buy-only session the error of a lead over the market, as
         # everywhere else that figure is given (see agent/paired.py).
-        allowance=luck_allowance(
-            len(here) + earlier, n_days, typical_lead_error(session, here, latest_baseline(runs))
+        allowance=luck_allowance(len(here) + earlier, n_days, lead_error),
+        ablation_here=ablation_here,
+        ablation_earlier=ablation_earlier,
+        allowance_with_ablation=luck_allowance(
+            len(here) + earlier + ablation_here + ablation_earlier, n_days, lead_error
         ),
     )
+
+
+def ablation_here_count(session: Session) -> int:
+    """Variants the ablation report scored on dev in this workspace, on this session's data."""
+    return ablation_tries(session.log.events()).get(session.data_tag(), 0)
 
 
 # --- showing it ----------------------------------------------------------------------

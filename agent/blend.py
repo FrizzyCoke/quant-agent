@@ -82,6 +82,8 @@ from .training import (
 # What is written in a blend's run directory next to its scores: the recipe
 # and who was in it when, for the human.
 BLEND_FILE = "blend.json"
+# The key of a period's weights as they were used, unrounded, in a blend's record.
+EXACT_WEIGHTS = "weights_exact"
 MIN_PERIODS = 2
 
 
@@ -553,6 +555,9 @@ def make_blend(session: Session, recipe: Recipe, hypothesis: str = "") -> TrainO
                     "start": p.start,
                     "end": p.end,
                     "weights": _rounded(weights),
+                    # In full, so that the blend can be made again to the digit
+                    # (agent/ablation.py). "weights" is what is shown.
+                    EXACT_WEIGHTS: {name: float(weight) for name, weight in weights.items()},
                 }
                 for p, weights in zip(session.dev_periods(), per_period, strict=True)
             ],

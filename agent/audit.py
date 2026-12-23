@@ -35,7 +35,7 @@ from . import periods
 from .blend import asked_for_text, check_lines, composition_lines
 from .book import baseline_label, rules_text
 from .isolated import is_off
-from .library import EarlierSearch, earlier_search
+from .library import EarlierSearch, ablation_here_count, earlier_search
 from .noise import luck_allowance, sharpe_standard_error
 from .paired import best_of, lead_needed, lead_test, tries_tested, typical_lead_error
 from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
@@ -381,6 +381,11 @@ class SearchRecord:
     lookahead_rejections: int = 0
     # The tries made before this workspace's, from the library (agent/library.py).
     earlier: EarlierSearch | None = None
+    # Variants the ablation report scored on dev in this workspace on this
+    # data (agent/ablation.py), and the luck figure with them counted in.
+    # Used when no library is attached; with one, ``earlier`` has both.
+    ablation_here: int = 0
+    ablation_allowance: float | None = None
 
 
 def search_record(session: Session, record: RunRecord) -> SearchRecord:
@@ -423,6 +428,10 @@ def search_record(session: Session, record: RunRecord) -> SearchRecord:
     if baseline is not None:
         found.baseline_similarity = prediction_similarity(session, record.run_id, baseline.run_id)
     found.earlier = earlier_search(session, int(record.metric("n_days") or 0))
+    found.ablation_here = ablation_here_count(session)
+    found.ablation_allowance = luck_allowance(
+        len(tries) + found.ablation_here, int(record.metric("n_days") or 0), lead_error
+    )
     return found
 
 
@@ -649,6 +658,39 @@ def _earlier_research_lines(search: SearchRecord, run_id: str) -> list[str]:
     ]
 
 
+def _ablation_lines(search: SearchRecord) -> list[str]:
+    """The variants the ablation report scored on dev, which no table here shows."""
+    earlier = search.earlier
+    if earlier is not None:
+        here, before = earlier.ablation_here, earlier.ablation_earlier
+        total = earlier.total + here + before
+        luck = earlier.allowance_with_ablation
+    else:
+        # No library attached: this workspace's own log still has its count.
+        here, before = search.ablation_here, 0
+        total = search.tries + here
+        luck = search.ablation_allowance
+    if not here + before:
+        return []
+    where = f"{here} in this workspace on this data"
+    if earlier is not None:
+        where += f", {before} in earlier research"
+    allowance = (
+        f", and the best of {total} with no edge lands about {luck:.2f} Sharpe above the "
+        "typical one"
+        if luck is not None
+        else ""
+    )
+    return [
+        f"- Input comparisons: {here + before} more configuration(s) were scored on dev by "
+        "the ablation report: a run trained again with one group of inputs scrambled, to see "
+        f"which inputs it leans on ({where}). None of them could be picked and no "
+        "researcher saw them, so they are not in the table below and not in the figures above. "
+        "They bear on this run if the person chose which inputs the session got from such a "
+        f"report, which the log cannot tell. Counted in, that is {total} tries{allowance}."
+    ]
+
+
 @dataclass
 class Case:
     """Everything the auditor is given about one run."""
@@ -850,6 +892,7 @@ def build_case(session: Session, record: RunRecord) -> Case:
     lines.append(f"- Validation: {noise.text}.")
     lines += _dev_noise_lines(search, record.run_id)
     lines += _earlier_research_lines(search, record.run_id)
+    lines += _ablation_lines(search)
 
     rank = f"{search.dev_rank} of {search.tries}" if search.dev_rank else "not ranked"
     lines += [
