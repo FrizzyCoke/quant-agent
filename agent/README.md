@@ -544,7 +544,7 @@ The defaults are the built-in ones. `settings.toml` can change each of them.
 | `--budget` | `2` | Hard cap on model spend, in US dollars. |
 | `--max-runs` | `20` | Hard cap on training runs. |
 | `--model` | `claude-haiku-5-5` | The researcher. Haiku is cheap enough to iterate on; try `claude-sonnet-5-6` or `claude-opus-5-6` to compare. |
-| `--rank-by` | `sharpe` | Metric that ranks configurations on dev and chooses the shortlist: `sharpe`, `ic` or `cagr`. |
+| `--rank-by` | `sharpe` | Metric that ranks configurations on dev and chooses the shortlist: `sharpe`, `ic` or `cagr`. `ic` only with `--book long_short`: the market a buy-only session is measured against has no IC, and a buy-only session refuses to start with it. |
 | `--shortlist` | `3` | How many configurations, the best on dev, are scored on validation when the session ends. `0` scores none. |
 | `--horizon` | `21` | Default label horizon in trading days (1 to 21). The agent can choose per run. |
 | `--workdir` | `agent_workspace` | Where the sandbox, log and report live. |
@@ -1476,8 +1476,17 @@ loud column has to lead by more than 6 (it comes out in the dozens). One more
 check trades the momentum scores by rules that use the rest of the rule code
 (weights by rank and by volatility, a look at the ranking once a week, a band)
 and must not lead the market either. The leads are taken before costs: a book
-that trades more than the market pays more, which is no sign of a fault. That
-is 15 checks with all three models and 13 with `--models ridge,lightgbm`.
+that trades more than the market pays more, which is no sign of a fault.
+
+Those books are made by the check itself, which hands the referee the rules
+by name. A research session hands them over from its own setting, and a
+session that lost them on the way would score its runs as the referee's
+default long-short book without anything being a day early. So one more check
+opens a buy-only session on the shuffled copy the way research opens one,
+lets it train its baseline and one run, and compares the daily returns it
+stored with the market and the standard book made here from the same scores.
+They are one calculation done twice and must agree on every day. That is 16
+checks with all three models and 14 with `--models ridge,lightgbm`.
 
 The rule code deserves the extra look because it is handed the return each
 position goes on to earn, so that a book can drift with prices between two
@@ -1533,20 +1542,23 @@ again; a fluke does not. A failure that repeats means research results are
 not to be trusted until it is understood: the report names the check, and the
 table above says what kind of fault each one is there for. The tests in
 `tests/agent_tests/test_agent_sanity.py` break the pipeline on purpose in
-twelve ways (the referee pays the signal day's return, trades a day early,
+fourteen ways (the referee pays the signal day's return, trades a day early,
 uses the stock list of two days later, or drops companies that are about to
 stop trading; a model is fitted on the days it is scored on, seen from the
 shuffled and from the planted side; a dev period is scored by the model of
 the period after it; scores are made from the next day's features; labels
 begin a day early; the guards are switched off; the trade rules choose what
 to hold by the return it will earn; the buy-only book holds the wrong end of
-the ranking) and check that the sanity check fails each time.
+the ranking; a buy-only session scores its runs by the long-short book; its
+baseline is not the market it is said to be) and check that the sanity check
+fails each time.
 
 Run it again whenever the loader, the runner, the training code or the
 referee changes. It takes the universe, tickers, start, label horizon and
 training timeout from `settings.toml`, like a research session, and
 `--universe`, `--tickers` and `--start` override them. The book is not taken
-from the settings: both kinds are checked every time.
+from the settings: the runs are scored long-short, traded again buy-only, and
+one buy-only session is opened, every time.
 
 **Time and memory.** The times above are for 500 stocks. On the default list
 of 1,500 expect about three times as long, and the memory of a training run on

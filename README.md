@@ -129,8 +129,7 @@ the file. A key written into `settings.toml` by mistake stops the run with a mes
    key for a few cents, and the numbers mean nothing:
 
    ```bash
-   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 \
-       --demo --workdir demo_workspace
+   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 --demo --workdir demo_workspace
    ```
 
    The first lines it prints say which settings file and which key it found.
@@ -162,8 +161,8 @@ last session used, so there is nothing to retype.
 
 The parts described in this file were built one after another, and each has a section of its
 own. This is the order that uses all of them, with a Sharadar subscription that has prices,
-fundamentals, events and insiders (the Bundle). The commands are the same in PowerShell; write
-`runs\first` for `runs/first`.
+fundamentals, events and insiders (the Bundle). The commands are the same in PowerShell, each
+on one line (`runs\first` works as well as `runs/first` there).
 
 ```bash
 pip install -e ".[dev,agent]"                 # add ,torch for neural nets of the agent's own
@@ -188,8 +187,7 @@ python -m data.edgar --build
 # 4. Is the pipeline sound on this data? It has to print PASSED before any result counts.
 python -m agent.sanity --models ridge,lightgbm
 # 5. Research. A new --workdir for every kind of data: with other columns it is another dataset.
-python -m agent.run --goal "beat holding the market after costs" --workdir runs/first \
-    --fundamentals --events --keep-going --total-runs 60
+python -m agent.run --goal "beat holding the market after costs" --workdir runs/first --fundamentals --events --keep-going --total-runs 60
 python -m agent.dashboard
 ```
 

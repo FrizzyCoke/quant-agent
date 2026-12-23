@@ -420,8 +420,9 @@ passes. A model that needs minutes for one fit will time out.{torch_rules}{shown
 def system_prompt(session: Session) -> str:
     cfg, splits = session.config, session.splits
     if cfg.shortlist:
+        when = "When the person ends the search" if cfg.keep_going else "When the session ends"
         shortlist_rule = (
-            f"When the session ends, the harness takes the best {cfg.shortlist} distinct "
+            f"{when}, the harness takes the best {cfg.shortlist} distinct "
             f"configurations by dev {cfg.rank_by} that beat the baseline, scores them on "
             "validation once, in the same way as on dev (the model fitted again before each "
             "validation period, on everything before it), and reports that to the human."
@@ -446,6 +447,12 @@ def system_prompt(session: Session) -> str:
     scoring_rules = scoring_rules_for(session)
     trade_rules = TRADE_RULES.format(
         held="bought, from the top" if is_long_only(cfg.book) else "held on each side"
+    )
+    # The market baseline of a buy-only session ranks nothing, so no run is like it.
+    alike_with = (
+        "the best run you have trained so far"
+        if is_long_only(cfg.book)
+        else "the baseline and with the best run so far"
     )
     return f"""You are a quantitative researcher working alone and unattended. Your job is to find \
 a cross-sectional equity signal that holds up out of sample, by running honest \
@@ -582,8 +589,8 @@ refute an idea either.
 Different models make different mistakes, and an average of several can be better than each of \
 them. That only holds when the members differ: runs that work for different reasons (other \
 features, another kind of model, another horizon) add more than variations of one model. \
-evaluate gives each run's daily rank correlation with the baseline and with the best run \
-so far, which is the nearest thing you have to how alike two of them are.
+evaluate gives each run's daily rank correlation with {alike_with}, \
+which is the nearest thing you have to how alike two of them are.
 
 blend takes a pool of {MIN_MEMBERS} to {MAX_MEMBERS} runs you have trained and gives back a new \
 run, scored on dev like any other. The recipe is yours: the members; whether all are kept or \
