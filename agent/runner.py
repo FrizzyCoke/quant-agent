@@ -37,14 +37,27 @@ What this process enforces:
   earlier history.
 * Features are re-computed on truncated history and compared. A feature whose
   past values change when the future is removed is rejected as look-ahead.
-  Each re-computation executes the strategy file afresh, so nothing cached in
-  the first pass can be handed back.
-* The finished scores go through the referee's own replay check
-  (``referee.lookahead``) as well, which covers the model and the smoothing.
+  The history is cut at two early days, at the end of the first window a
+  model is fitted on, and at days inside every scored period that are drawn
+  from a secret (``replay_cut_dates``), so code cannot know where to behave.
+* At each of those secret days the finished scores go through the referee's
+  own replay check (``referee.lookahead``) as well, which covers the model
+  and the smoothing.
 * Features are also re-computed on prices restated as if every ticker had
-  split its shares later on, and compared (``check_price_level``). The prices
-  are adjusted backwards, so how high a close stands is information from the
-  future that cutting the history short cannot show up.
+  split its shares later on, and compared (``check_price_level``), twice:
+  with factors that are powers of two, where nothing at all may move, and
+  with any factor, where the digits of a price are scrambled as well. The
+  prices are adjusted backwards, so how high a close stands is information
+  from the future that cutting the history short cannot show up.
+* Every one of those computations of the features, the first one included,
+  is done in a process of its own that ends when it has answered
+  (``agent/isolated.py``). Executing the strategy file afresh is not enough
+  to keep one pass from handing its answer to the next: code can leave
+  things on an object of a library, which outlives the file's own names.
+  The process that fits and scores never runs ``build_features`` at all.
+* A period is scored as soon as its model is fitted, before the next model
+  sees its window, so nothing a later fit was shown can reach the scores of
+  an earlier period.
 * Strategy code runs with restricted builtins, a limited import list, and an
   audit hook that blocks network, process creation, writes outside the run
   directory, and reads of the price cache, the repository and the home folder.
@@ -53,6 +66,7 @@ What this process enforces:
 from __future__ import annotations
 
 import builtins
+import importlib
 import inspect
 import itertools
 import json
@@ -64,11 +78,12 @@ import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
 
+from .isolated import BuildFailed
 from .modelspec import validate_params, with_defaults
 from .strategy_check import (
     ALLOWED_IMPORTS,
@@ -128,6 +143,24 @@ LABEL_COLUMNS = ("sector", "industry")
 PRICE_COLUMNS = ("open", "high", "low", "close")
 VOLUME_COLUMN = "volume"
 LEVEL_FACTOR_POWERS = (-3, -2, -1, 1, 2, 3)
+# Its second pass multiplies by any number, not a power of two, which changes
+# every digit: a ticker's factor is exp(u) or exp(-u), with u drawn evenly
+# from this range, so every ticker moves by at least a tenth and at most to
+# double or half.
+LEVEL_FACTOR_LOG_RANGE = (0.1, 0.7)
+# With such a factor honest features no longer come out the same to the last
+# bit. Two tickers with exactly the same return stop being tied in a ranking,
+# and a ratio over a window in which the price never moved is rounding noise
+# over rounding noise. So a feature is refused in the second pass only when
+# more than this share of its values move, and more than this many.
+LEVEL_MOVED_SHARE = 0.01
+LEVEL_MOVED_MIN = 10
+# How close two computations of one feature value must be to count as the
+# same (relative, absolute).
+SAME_RTOL, SAME_ATOL = 1e-6, 1e-10
+# Which numbers of the secret seed are used for what: the two restatements of
+# the price level and the days at which history is cut.
+EXACT_LEVEL_STREAM, ANY_LEVEL_STREAM, CUT_STREAM = 1, 2, 3
 
 _BLOCKED_EVENTS = frozenset(
     {
@@ -202,17 +235,26 @@ class SandboxGuard:
       the home folder) are refused except for Python's own install folders,
       which libraries need for lazy imports. Other processes' entries under
       /proc are refused. Everything else, such as system files, is readable.
+    * ``sealed`` locations can be neither read nor written, also when they
+      lie inside ``writable``: the copy of the price panel that the processes
+      building the features load (``agent/isolated.py``).
 
     Audit hooks cannot be removed once installed, so the guard stays on until
     the process exits.
     """
 
     def __init__(
-        self, writable: list[Path], protected: list[Path], private: list[Path] | None = None
+        self,
+        writable: list[Path],
+        protected: list[Path],
+        private: list[Path] | None = None,
+        *,
+        sealed: list[Path] | None = None,
     ) -> None:
         self.writable = [_real(p) for p in writable]
         self.protected = [_real(p) for p in protected]
         self.private = [_real(p) for p in private or []]
+        self.sealed = [_real(p) for p in sealed or []]
         self.python_dirs = python_install_dirs()
         self.active = False
 
@@ -242,8 +284,17 @@ class SandboxGuard:
         elif event in _PATH_WRITE_EVENTS:
             for arg in args[:2]:
                 path = _as_path(arg)
-                if path is not None and not _inside(path, self.writable):
+                if path is not None and (not _inside(path, self.writable) or self._sealed(path)):
                     raise PermissionError(f"sandbox: {event} outside the run directory is blocked")
+
+    def _sealed(self, path: Path) -> bool:
+        """Whether ``path`` is a sealed location, lies in one or holds one."""
+        return any(_inside(path, [root]) or _inside(root, [path]) for root in self.sealed)
+
+    def unseal(self, path: Path) -> None:
+        """Let the harness remove a sealed location when it is done with it."""
+        path = _real(path)
+        self.sealed = [root for root in self.sealed if root != path]
 
     def _check_open(self, args: tuple[Any, ...]) -> None:
         path = _as_path(args[0]) if args else None
@@ -254,6 +305,8 @@ class SandboxGuard:
         writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
             isinstance(flags, int) and bool(flags & _WRITE_FLAGS)
         )
+        if any(_inside(path, [root]) for root in self.sealed):
+            raise PermissionError("sandbox: that location is closed in strategy runs")
         if _inside(path, self.writable):
             return
         if writing:
@@ -366,15 +419,191 @@ def to_feature_frame(raw: Any, index: pd.MultiIndex) -> pd.DataFrame:
 
 
 def lookahead_cut_dates(days: pd.Index, fit_days: pd.Index, scored_days: pd.Index) -> list[Any]:
-    """Dates at which history is cut for the look-ahead check.
+    """The dates at which history is cut that anyone can work out.
 
     Two early ones, then the end of the window the model is fitted on (so
     nothing from the window it is scored on reaches the fit) and the middle
-    of the window that is scored.
+    of the window that is scored. A training run uses the first three and,
+    in place of the last, days drawn from a secret (``replay_cut_dates``).
     """
     cuts = [days[i] for i in LOOKAHEAD_EARLY_CUTS if i < len(days) - 1]
     cuts += [fit_days[-1], scored_days[len(scored_days) // 2]]
     return sorted(set(cuts))
+
+
+def fixed_cut_dates(days: pd.Index, fit_days: pd.Index) -> list[Any]:
+    """The cuts of a training run that do not depend on the secret.
+
+    Two early ones, which catch leaks that only touch the start of the
+    history, and the end of the first window a model is fitted on.
+    """
+    cuts = [days[i] for i in LOOKAHEAD_EARLY_CUTS if i < len(days) - 1]
+    if len(fit_days) and fit_days[-1] < days[-1]:
+        cuts.append(fit_days[-1])
+    return sorted(set(cuts))
+
+
+def replay_cut_dates(days: pd.Index, periods: list[Any], seed: int) -> list[Any]:
+    """Days inside the scored periods at which history is cut, drawn by ``seed``.
+
+    One day in every period, two when the phase is a single period. A look
+    ahead of a few days shows only in the days just before a cut, so code that
+    knew the cuts could be honest on those days and nowhere else. The seed
+    comes from a secret of the workspace and the text of the strategy file
+    (``agent.training.ticker_seed``): the same file is always cut on the same
+    days, which keeps a run repeatable, an edited file is cut on others, and
+    no file can know its days in advance. Every period gets one, so no period
+    can go unchecked. Never the last day of ``days``, where a cut would hide
+    nothing.
+
+    ``periods`` are the walk-forward periods (anything with ``start`` and
+    ``end``).
+    """
+    rng = np.random.default_rng([int(seed), CUT_STREAM])
+    per_period = 2 if len(periods) == 1 else 1
+    cuts: list[Any] = []
+    for period in periods:
+        inside = days[(days >= period.start) & (days <= period.end) & (days < days[-1])]
+        take = min(per_period, len(inside))
+        if take:
+            cuts += [inside[i] for i in rng.choice(len(inside), size=take, replace=False)]
+    return sorted(set(cuts))
+
+
+def moved_values(again: pd.Series, before: pd.Series) -> tuple[int, int]:
+    """How many values of a feature differ between two computations, and of how many.
+
+    A value that is missing both times is not counted. One that is missing
+    only once has moved.
+    """
+    a = again.to_numpy(dtype="float64")
+    b = before.to_numpy(dtype="float64")
+    same = np.isclose(a, b, rtol=SAME_RTOL, atol=SAME_ATOL, equal_nan=True)
+    counted = ~(np.isnan(a) & np.isnan(b))
+    return int((~same).sum()), int(counted.sum())
+
+
+def changed_features(again: pd.DataFrame, before: pd.DataFrame) -> list[str]:
+    """Names of the features with any value that differs between two computations.
+
+    Both frames must be on the same rows. A different set of columns is an
+    error of its own, raised by the caller.
+    """
+    return [col for col in again.columns if moved_values(again[col], before[col])[0]]
+
+
+def _same_columns(again: pd.DataFrame, features: pd.DataFrame, when: str) -> None:
+    if list(again.columns) != list(features.columns):
+        raise StrategyError(
+            f"build_features returned different columns {when}; "
+            "the set of features must not depend on the data"
+        )
+
+
+def compare_at_cut(again: pd.DataFrame, features: pd.DataFrame, cut: Any) -> None:
+    """Refuse features whose values up to ``cut`` differ from those built on history cut there.
+
+    ``again`` is on the rows up to the cut. ``features`` holds the first
+    computation on at least those rows.
+    """
+    _same_columns(again, features, "when given a shorter history")
+    leaking = changed_features(again, features.reindex(again.index))
+    if leaking:
+        raise StrategyError(
+            "Look-ahead detected: these features change for dates up to "
+            f"{pd.Timestamp(cut).date()} when later data is removed: {leaking[:10]}. "
+            "A feature dated t may only use data up to and including t. Common causes: "
+            "shift with a negative number, statistics over the whole history "
+            "(use rolling or expanding windows), or back-filling. "
+            "Randomness in build_features also triggers this."
+        )
+
+
+class InProcess:
+    """Builds the features in this process: the plain way.
+
+    The checks ask for the features of the full panel, of the panel cut at a
+    date, and of the panel with the price level restated. This class answers
+    by calling ``build`` here and now. A training run answers from processes
+    of their own instead (``agent.isolated.Isolated``, which has the same
+    three methods), because a ``build`` that runs twice in one process can
+    remember its first answer.
+    """
+
+    isolation = "off: the features are computed in the process that asks for them"
+    sealed: ClassVar[list[Path]] = []
+
+    def __init__(self, build: Any, prices: pd.DataFrame) -> None:
+        self.build = build
+        self.prices = prices
+
+    def _features(self, spec: dict[str, Any]) -> pd.DataFrame:
+        index, frame = panel_for(self.prices, spec)
+        return to_feature_frame(self.build(frame), index)
+
+    def full(self) -> pd.DataFrame:
+        return self._features({"kind": "full"})
+
+    def cut(self, date: Any) -> pd.DataFrame:
+        return self._features(cut_spec(date))
+
+    def restated(self, seed: int, exact: bool = True) -> pd.DataFrame:
+        return self._features(level_spec(seed, exact))
+
+    def close(self) -> None:
+        pass
+
+
+def panel_for(prices: pd.DataFrame, spec: dict[str, Any]) -> tuple[pd.Index, pd.DataFrame]:
+    """The panel one computation of the features is given, and the rows it must answer for.
+
+    ``spec`` says which: ``{"kind": "full"}``, the history up to a date
+    (``{"kind": "cut", "date": ...}``), or the full panel with every
+    ticker's price level restated (``{"kind": "restate", "seed": ...,
+    "exact": ...}``). The frame is a copy that strategy code may do with as it
+    likes. The index is returned apart from it, so that whatever the code
+    does to the frame it was given, its answer is lined up with the rows that
+    were asked for.
+    """
+    kind = spec.get("kind")
+    if kind == "full":
+        return prices.index, prices.copy()
+    if kind == "cut":
+        keep = prices.index.get_level_values("date") <= pd.Timestamp(spec["date"])
+        return prices.index[keep], prices[keep].copy()
+    if kind == "restate":
+        seed = int(spec["seed"])
+        if spec.get("exact", True):
+            return prices.index, restated_for_splits(prices, seed)
+        return prices.index, restated_by_any_factor(prices, seed)
+    raise ValueError(f"unknown kind of panel {kind!r}")
+
+
+def cut_spec(date: Any) -> dict[str, Any]:
+    """The request for the features of the history up to ``date``."""
+    return {"kind": "cut", "date": pd.Timestamp(date).isoformat()}
+
+
+def level_spec(seed: int, exact: bool) -> dict[str, Any]:
+    """The request for the features of the panel with the price level restated."""
+    return {"kind": "restate", "seed": int(seed), "exact": bool(exact)}
+
+
+def level_specs(seed: int) -> list[dict[str, Any]]:
+    """The two requests ``check_price_level(..., seed)`` makes."""
+    return [level_spec(level_seed(seed, exact), exact) for exact in (True, False)]
+
+
+def panel_index(prices: pd.DataFrame, spec: dict[str, Any]) -> pd.Index:
+    """The rows ``panel_for`` asks an answer for, without making the panel."""
+    if spec.get("kind") == "cut":
+        return prices.index[prices.index.get_level_values("date") <= pd.Timestamp(spec["date"])]
+    return prices.index
+
+
+def _rebuilder(build: Any, prices: pd.DataFrame) -> Any:
+    """``build`` as an object with ``full``, ``cut`` and ``restated``."""
+    return build if hasattr(build, "restated") else InProcess(build, prices)
 
 
 def check_no_lookahead(
@@ -385,38 +614,32 @@ def check_no_lookahead(
     If a feature only uses data up to each date, removing later dates cannot
     change any earlier value. Returns the number of cuts checked. This catches
     the common mistakes; it is a test at a handful of dates, not a proof.
+
+    ``build`` is the strategy's ``build_features``, or an object that builds
+    the features somewhere else (see ``InProcess``).
     """
+    rebuild = _rebuilder(build, prices)
     dates = prices.index.get_level_values("date")
+    first, last = dates.min(), dates.max()
     checked = 0
     for cut in cut_dates:
-        truncated = prices[dates <= cut]
-        if truncated.empty or len(truncated) == len(prices):
-            continue
-        again = to_feature_frame(build(truncated.copy()), truncated.index)
-        if list(again.columns) != list(features.columns):
-            raise StrategyError(
-                "build_features returned different columns when given a shorter history; "
-                "the set of features must not depend on the data"
-            )
-        full = features.reindex(again.index)
-        leaking = [
-            col
-            for col in again.columns
-            if not np.allclose(
-                again[col].to_numpy(), full[col].to_numpy(), rtol=1e-6, atol=1e-10, equal_nan=True
-            )
-        ]
-        if leaking:
-            raise StrategyError(
-                "Look-ahead detected: these features change for dates up to "
-                f"{pd.Timestamp(cut).date()} when later data is removed: {leaking[:10]}. "
-                "A feature dated t may only use data up to and including t. Common causes: "
-                "shift with a negative number, statistics over the whole history "
-                "(use rolling or expanding windows), or back-filling. "
-                "Randomness in build_features also triggers this."
-            )
+        if cut < first or cut >= last:
+            continue  # nothing left, or nothing hidden
+        compare_at_cut(rebuild.cut(cut), features, cut)
         checked += 1
     return checked
+
+
+def _restated(prices: pd.DataFrame, by_ticker: np.ndarray, codes: np.ndarray) -> pd.DataFrame:
+    """``prices`` with each ticker's prices times its factor and its volume divided by it."""
+    factor = by_ticker[codes]
+    restated = prices.copy()
+    for column in PRICE_COLUMNS:
+        if column in restated.columns:
+            restated[column] = restated[column].to_numpy(dtype="float64") * factor
+    if VOLUME_COLUMN in restated.columns:
+        restated[VOLUME_COLUMN] = restated[VOLUME_COLUMN].to_numpy(dtype="float64") / factor
+    return restated
 
 
 def restated_for_splits(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
@@ -432,14 +655,75 @@ def restated_for_splits(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
     tickers = prices.index.get_level_values("ticker")
     codes, names = pd.factorize(tickers, sort=True)
     powers = np.random.default_rng(seed).choice(LEVEL_FACTOR_POWERS, size=len(names))
-    factor = np.exp2(powers.astype("float64"))[codes]
-    restated = prices.copy()
-    for column in PRICE_COLUMNS:
-        if column in restated.columns:
-            restated[column] = restated[column].to_numpy(dtype="float64") * factor
-    if VOLUME_COLUMN in restated.columns:
-        restated[VOLUME_COLUMN] = restated[VOLUME_COLUMN].to_numpy(dtype="float64") / factor
-    return restated
+    return _restated(prices, np.exp2(powers.astype("float64")), codes)
+
+
+def restated_by_any_factor(prices: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """The panel with every ticker's prices multiplied by a number of its own.
+
+    Like ``restated_for_splits``, but the factor is not a power of two: it is
+    what a later dividend does to the earlier prices, or a split of three for
+    two. Such a factor changes every digit of a price, where a power of two
+    leaves them all standing. Each ticker's factor is exp(u) or exp(-u) with u
+    drawn evenly from ``LEVEL_FACTOR_LOG_RANGE`` by ``seed``. Volume is
+    divided by the same factor, so the dollars traded stay what they were, up
+    to rounding in the last digit.
+    """
+    tickers = prices.index.get_level_values("ticker")
+    codes, names = pd.factorize(tickers, sort=True)
+    rng = np.random.default_rng(seed)
+    low, high = LEVEL_FACTOR_LOG_RANGE
+    size = rng.uniform(low, high, size=len(names))
+    sign = rng.choice([-1.0, 1.0], size=len(names))
+    return _restated(prices, np.exp(sign * size), codes)
+
+
+LEVEL_HELP = (
+    "The prices here are adjusted backwards for every later split and dividend, so how high "
+    "a close stands, or how many shares trade, says what happened to the stock afterwards. "
+    "Using it is look-ahead. Build features from changes instead: returns and ratios of a "
+    "ticker's own prices or volumes (close / close.shift(n), high / low, volume / its "
+    "rolling mean). close * volume, the dollars traded, does not depend on splits and may "
+    "be used as a level. Randomness in build_features also triggers this."
+)
+
+
+def compare_exact_level(again: pd.DataFrame, features: pd.DataFrame) -> None:
+    """Refuse features that moved at all when prices were restated by powers of two."""
+    _same_columns(again, features, "when the price level of the tickers was changed")
+    moved = changed_features(again, features)
+    if moved:
+        raise StrategyError(
+            "Price level used: these features change when a ticker's whole price history is "
+            "restated as if its shares had been split at a later date (every price multiplied "
+            f"by a constant, volume divided by the same constant): {moved[:10]}. " + LEVEL_HELP
+        )
+
+
+def compare_any_level(again: pd.DataFrame, features: pd.DataFrame) -> None:
+    """Refuse features of which more than a small share moved under any factor.
+
+    After the first pass this is about the digits of a price. A feature that
+    passed the powers of two and fails here does not use how high a price
+    stands; it uses how the number is written.
+    """
+    _same_columns(again, features, "when the price level of the tickers was changed")
+    moved = []
+    for col in features.columns:
+        n_moved, n_counted = moved_values(again[col], features[col])
+        if n_moved > LEVEL_MOVED_MIN and n_moved > LEVEL_MOVED_SHARE * n_counted:
+            moved.append(f"{col} ({n_moved / n_counted:.0%} of its values)")
+    if moved:
+        raise StrategyError(
+            "Price level used: these features change when a ticker's whole price history is "
+            "multiplied by a constant that is not a power of two (volume divided by the same "
+            f"constant): {moved[:10]}. They did not change when the constant was a power of "
+            "two, so what they use is the digits of a price or of a volume: whether a price "
+            "falls on whole cents, whether a volume is a whole number of shares, a remainder, "
+            "a rounded value. A stock that pays a dividend or splits later has had all its "
+            "earlier prices multiplied by an odd factor, so those digits say what happens to "
+            "the stock afterwards. " + LEVEL_HELP
+        )
 
 
 def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, seed: int) -> None:
@@ -450,48 +734,51 @@ def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, 
     has no jump. The level of an adjusted close on day t therefore depends on
     the splits and dividends that came after t, and so says how the stock
     went on to do. (A stock that later split seven for one shows early prices
-    a seventh of what it traded at.) Volume carries later splits the same
-    way. Hiding the future does not show this up, because the price file was
-    adjusted before the harness ever saw it: the look-ahead check passes.
+    a seventh of what it traded at.) Volume carries later splits and
+    dividends the same way. Hiding the future does not show this up, because
+    the price file was adjusted before the harness ever saw it: the
+    look-ahead check passes.
 
-    So the features are built again on ``restated_for_splits(prices)`` and
-    must come out the same. What passes: anything made of a ticker's returns
-    or of ratios of its own prices or volumes, and close x volume, the
-    dollars traded, which a split leaves alone. What fails: a close or a
-    volume used as a level, on its own or ranked across tickers.
+    So the features are built again on prices restated by a constant per
+    ticker, and must come out the same. What passes: anything made of a
+    ticker's returns or of ratios of its own prices or volumes, and
+    close x volume, the dollars traded, which a restatement leaves alone.
+    What fails: a close or a volume used as a level, on its own or ranked
+    across tickers.
 
-    What it does not catch: a dividend scales earlier prices and leaves
-    volume alone, so close x volume of adjusted prices still understates the
-    dollars traded a little for stocks that paid dividends later. That is
-    small next to the spread of trading volume across stocks, and allowing
-    it keeps a measure of liquidity available.
+    There are two passes, because there are two ways to read the level.
+
+    * ``restated_for_splits``: every constant is a power of two. Multiplying
+      by one changes no digit of a floating-point number, so an honest
+      feature comes out the same to the last bit, and a feature is refused if
+      any value moves at all. This is the strict pass. It finds a level used
+      on a handful of rows, such as a rule about stocks under five dollars.
+    * ``restated_by_any_factor``: any constant. The first pass cannot see a
+      feature that reads the digits of a price instead of its size: a price
+      that has never been adjusted sits on whole cents, and one that has been
+      multiplied by a dividend factor does not, so "is this price a whole
+      number of cents" says whether a dividend or a split is still to come.
+      A power of two keeps that property; any other factor destroys it.
+      Here honest features are no longer the same to the last bit (see
+      ``LEVEL_MOVED_SHARE``), so a feature is refused only when more than a
+      small share of its values move.
+
+    Together: the future is in the one constant that each ticker's history
+    has been multiplied by. A feature that is the same whatever that constant
+    is cannot carry it.
+
+    ``build`` is the strategy's ``build_features``, or an object that builds
+    the features somewhere else (see ``InProcess``).
     """
-    again = to_feature_frame(build(restated_for_splits(prices, seed)), prices.index)
-    if list(again.columns) != list(features.columns):
-        raise StrategyError(
-            "build_features returned different columns when the price level of the tickers "
-            "was changed; the set of features must not depend on the data"
-        )
-    moved = [
-        col
-        for col in features.columns
-        if not np.allclose(
-            again[col].to_numpy(), features[col].to_numpy(), rtol=1e-6, atol=1e-10, equal_nan=True
-        )
-    ]
-    if moved:
-        raise StrategyError(
-            "Price level used: these features change when a ticker's whole price history is "
-            "restated as if its shares had been split at a later date (every price multiplied "
-            f"by a constant, volume divided by the same constant): {moved[:10]}. The prices "
-            "here are adjusted backwards for every later split and dividend, so how high a "
-            "close stands, or how many shares trade, says what happened to the stock "
-            "afterwards. Using it is look-ahead. Build features from changes instead: returns "
-            "and ratios of a ticker's own prices or volumes (close / close.shift(n), "
-            "high / low, volume / its rolling mean). close * volume, the dollars traded, does "
-            "not depend on splits and may be used as a level. Randomness in build_features "
-            "also triggers this."
-        )
+    rebuild = _rebuilder(build, prices)
+    compare_exact_level(rebuild.restated(level_seed(seed, exact=True), exact=True), features)
+    compare_any_level(rebuild.restated(level_seed(seed, exact=False), exact=False), features)
+
+
+def level_seed(seed: int, exact: bool) -> int:
+    """The seed of one of the two restatements, from the seed of the check."""
+    stream = EXACT_LEVEL_STREAM if exact else ANY_LEVEL_STREAM
+    return int(np.random.default_rng([int(seed), stream]).integers(0, 2**62))
 
 
 def wide_to_long(wide: pd.DataFrame, index: pd.MultiIndex, name: str) -> pd.Series:
@@ -831,6 +1118,25 @@ def seed_everything(seed: int) -> None:
         torch.manual_seed(seed)
 
 
+def import_for(source: str, n_threads: int) -> None:
+    """Import the heavy libraries a strategy file uses, before the sandbox goes on.
+
+    Their own start-up reads and writes files, which must not be mistaken for
+    the strategy's. A library that is not installed is left for the
+    strategy's own import to report, except PyTorch, which has a message of
+    its own.
+    """
+    wanted = imported_packages(source)
+    for name in ("scipy", "sklearn", "lightgbm"):
+        if name in wanted:
+            try:
+                importlib.import_module(name)
+            except ImportError:
+                pass
+    if "torch" in wanted:
+        warm_up_torch(n_threads)
+
+
 def warm_up_torch(n_threads: int) -> None:
     """Import PyTorch and let it finish starting up, before the sandbox goes on.
 
@@ -909,12 +1215,77 @@ def read_periods(job: dict[str, Any], phase: str) -> list[Stretch]:
     return periods
 
 
+def start_builds(
+    prices: pd.DataFrame,
+    source: str,
+    code: Any,
+    specs: list[dict[str, Any]],
+    job: dict[str, Any],
+) -> Any:
+    """The object that will compute the features for this run, each time it is asked.
+
+    A process of its own for every computation (``agent/isolated.py``),
+    started here, before any strategy code has run. ``job["isolation"]`` may
+    name how they are started (``fork`` or ``spawn``) or switch them off
+    (``off``); left out, the system decides. If they cannot be started, the
+    features are computed in this process, as they were before there were
+    workers, and the result of the run says so.
+    """
+    from . import isolated
+
+    mode = job.get("isolation") or isolated.default_mode()
+    if mode not in isolated.MODES:
+        raise ValueError(f"isolation must be one of {isolated.MODES}, got {mode!r}")
+
+    def build(frame: pd.DataFrame) -> Any:
+        # A fresh namespace every time, which keeps honest code from handing
+        # a cached table back. It does not stop code that means to.
+        return exec_strategy(code)["build_features"](frame)
+
+    why = "it was switched off"
+    if mode != "off":
+        try:
+            return isolated.Isolated(
+                prices,
+                source,
+                specs,
+                mode=mode,
+                out_dir=Path(job["out_dir"]),
+                protected=job.get("protected_dirs", []),
+                private=job.get("private_dirs", []),
+                n_jobs=int(job.get("n_jobs", 1)),
+                runner=sys.modules[__name__],
+            )
+        except isolated.Unavailable as exc:
+            why = f"separate processes could not be started here: {exc}"
+    in_process = InProcess(build, prices)
+    in_process.isolation = (
+        f"off ({why}). Every computation of the features ran in the process that fits and "
+        "scores, where code can keep its first answer and hand it back to the replays"
+    )
+    return in_process
+
+
 def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     """Fit one configuration and store its scores for one window.
 
     A training run is two of these, in two processes (see ``PHASES``). The
     first is all the researcher ever hears about.
     """
+    held: dict[str, Any] = {}
+    try:
+        return _run_job(job, ticker_seed, held)
+    finally:
+        rebuild, guard = held.get("rebuild"), held.get("guard")
+        if rebuild is not None:
+            if guard is not None:
+                for path in rebuild.sealed:
+                    guard.unseal(path)
+            rebuild.close()
+
+
+def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dict[str, Any]:
+    """``run_job``. Puts what must be cleaned up afterwards in ``held``."""
     out_dir = Path(job["out_dir"])
     splits = job["splits"]
     phase = job.get("phase", "dev")
@@ -943,6 +1314,36 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
             raise ValueError("a dev period ends after the end of train")
         prices = prices[prices.index.get_level_values("date") <= train_end]
     source = Path(job["strategy_path"]).read_text(encoding="utf-8")
+    code = compile_strategy(source)
+
+    dates = prices.index.get_level_values("date")
+    days = dates.unique().sort_values()
+    for period in periods:
+        n_fit = int(((days >= train_start) & (days <= period.fit_end)).sum())
+        n_scored = int(((days >= period.start) & (days <= period.end)).sum())
+        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < MIN_SCORED_DAYS:
+            raise RuntimeError(
+                f"not enough data for the period from {period.start.date()}: {n_fit} days to "
+                f"fit on, {n_scored} {phase} days"
+            )
+    first_fit_days = days[(days >= train_start) & (days <= periods[0].fit_end)]
+    scored_days = days[(days >= score_start) & (days <= score_end)]
+
+    # Where history will be cut. The days inside the scored periods are drawn
+    # from the secret seed. They are settled here because every computation
+    # of the features gets a process of its own, and those are all started
+    # now, before any strategy code has run: a process started later would
+    # carry whatever that code had left behind.
+    secret_cuts = replay_cut_dates(days, periods, ticker_seed)
+    fixed_cuts = [
+        cut
+        for cut in fixed_cut_dates(days, first_fit_days)
+        if days[0] <= cut < days[-1] and cut not in secret_cuts
+    ]
+    specs = [{"kind": "full"}, *(cut_spec(cut) for cut in [*fixed_cuts, *secret_cuts])]
+    if phase == "dev":
+        specs += level_specs(ticker_seed + 1)
+    rebuild = held["rebuild"] = start_builds(prices, source, code, specs, job)
 
     # Import everything heavy before the guard goes on, so the libraries' own
     # start-up file access is not mistaken for the strategy's.
@@ -958,46 +1359,26 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
     if "torch" in imported_packages(source):
         warm_up_torch(n_jobs)
 
-    guard = SandboxGuard(
+    guard = held["guard"] = SandboxGuard(
         writable=[out_dir],
         protected=[Path(p) for p in job.get("protected_dirs", [])],
         private=[Path(p) for p in job.get("private_dirs", [])],
+        sealed=list(rebuild.sealed),
     )
     guard.install()
 
-    code = compile_strategy(source)
-
-    def build(frame: pd.DataFrame) -> Any:
-        # A fresh namespace every time: nothing computed on the full history
-        # can be cached and handed back when history is cut for the checks.
-        return exec_strategy(code)["build_features"](frame)
-
     started = time.monotonic()
-    features = to_feature_frame(build(prices.copy()), prices.index)
+    features = rebuild.full()
     names = list(features.columns)
 
-    dates = prices.index.get_level_values("date")
-    days = dates.unique().sort_values()
-    for period in periods:
-        n_fit = int(((days >= train_start) & (days <= period.fit_end)).sum())
-        n_scored = int(((days >= period.start) & (days <= period.end)).sum())
-        if n_fit < MIN_FIT_WINDOW_DAYS or n_scored < MIN_SCORED_DAYS:
-            raise RuntimeError(
-                f"not enough data for the period from {period.start.date()}: {n_fit} days to "
-                f"fit on, {n_scored} {phase} days"
-            )
-    first_fit_days = days[(days >= train_start) & (days <= periods[0].fit_end)]
-    scored_days = days[(days >= score_start) & (days <= score_end)]
-
-    cuts = lookahead_cut_dates(days, first_fit_days, scored_days)
-    n_cuts = check_no_lookahead(build, prices, features, cuts)
+    n_cuts = check_no_lookahead(rebuild, prices, features, fixed_cuts)
     if phase == "dev":
         # A property of the code, not of the dates it is run on, so it is
         # tested once, where the researcher can be told. The validation phase
         # runs the same code.
-        check_price_level(build, prices, features, ticker_seed + 1)
-    # The checks compare everything the strategy computed. From here on only
-    # the rows of tradable days are used.
+        check_price_level(rebuild, prices, features, ticker_seed + 1)
+    # The checks above compare everything the strategy computed. From here on
+    # only the rows of tradable days are used.
     listed = on_the_list(prices)
     features = only_on_the_list(features, prices)
 
@@ -1125,11 +1506,18 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         scores = scores_from(estimator, rows)
         return scores[scores.index.get_level_values("date") >= period.start]
 
-    # One model per period, each fitted only on what came before its period.
+    # One model per period, each fitted only on what came before its period,
+    # and the period is scored before the next model is fitted. Fitting them
+    # all first would do for the built-in models. A model the researcher
+    # wrote is code, and code can leave what one fit was shown (the returns
+    # up to the last period) where the model of an earlier period finds it
+    # when it is asked for its scores. In this order, whatever is lying about
+    # when a period is scored was put there by fits on earlier data.
     estimators: list[Any] = []
     fits: list[dict[str, Any]] = []
+    parts: list[pd.Series] = []
     fitted: Fitted | None = None
-    for period in periods:
+    for period, warm in zip(periods, warm_from, strict=True):
         fit_started = time.monotonic()
         fitted = fit_model(period.fit_end)
         estimators.append(fitted.estimator)
@@ -1143,16 +1531,19 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
                 "fit_seconds": round(time.monotonic() - fit_started, 2),
             }
         )
+        parts.append(period_scores(fitted.estimator, period, warm, features))
     assert fitted is not None  # the fit of the last period, described below
 
     def all_scores(frame: pd.DataFrame) -> pd.Series:
-        parts = [
+        """The scores of every period, from its model, for the rows of ``frame``."""
+        again = [
             period_scores(estimator, period, warm, frame)
             for estimator, period, warm in zip(estimators, periods, warm_from, strict=True)
         ]
-        return pd.concat(parts).rename("score")
+        return pd.concat(again).rename("score")
 
-    scores = all_scores(features)
+    scores = pd.concat(parts).rename("score")
+    del parts
     if scores.notna().sum() == 0:
         raise StrategyError(f"the strategy produced no predictions in the {phase} window")
     scored_dates = scores.index.get_level_values("date")
@@ -1161,15 +1552,28 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         summary["pred_days"] = int(scored_dates[inside & scores.notna().to_numpy()].nunique())
 
     def make_predictions(history: pd.DataFrame) -> pd.Series:
-        """Features and scores from a price history: the unit the referee replays."""
-        rebuilt = to_feature_frame(build(history.copy()), history.index)
-        return all_scores(only_on_the_list(rebuilt, history))
+        """The scores from a price history: the unit the referee replays.
 
-    # Second, independent check, on the finished predictions: the referee
-    # replays the whole pipeline on prices cut inside the scored window.
+        For the full history they are the ones that will be stored. For a
+        history cut at one of the secret days, the features are computed
+        again from that history, in a process of their own, compared with
+        the first computation, and scored by the same models.
+        """
+        last = history.index.get_level_values("date").max()
+        if last >= days[-1]:
+            return scores
+        rebuilt = only_on_the_list(rebuild.cut(last), history)
+        compare_at_cut(rebuilt, features, last)
+        return all_scores(rebuilt)
+
+    # Second check, on the finished predictions, at the secret days: the
+    # referee replays the whole pipeline on prices cut inside every scored
+    # period. It is handed the rows and the stock list only; the prices
+    # themselves are with the processes that compute the features.
+    rows_only = prices[[UNIVERSE_COLUMN]] if listed is not None else prices[[]]
     try:
         replay = referee_replay_check(
-            make_predictions, prices, start=score_start, end=score_end, n_cuts=2
+            make_predictions, rows_only, start=score_start, end=score_end, cuts=secret_cuts
         )
     except ValueError as exc:
         raise StrategyError(
@@ -1208,8 +1612,11 @@ def run_job(job: dict[str, Any], ticker_seed: int = 0) -> dict[str, Any]:
         "n_train_rows": len(fitted.x_used),
         "n_train_days": int(fitted.x_used.index.get_level_values("date").nunique()),
         "lookahead_check": (
-            f"passed (features at {n_cuts} cut dates, finished scores at {len(replay['cuts'])})"
+            f"passed (features at {n_cuts + len(replay['cuts'])} cut dates; "
+            f"{len(replay['cuts'])} of them are days inside the scored periods drawn from a "
+            "secret, where the finished scores were replayed too)"
         ),
+        "isolation": rebuild.isolation,
         "train_ic": None if train_ic is None else round(train_ic, 5),
         "train_ic_days": ic_days,
         "importance": importance,
@@ -1260,6 +1667,15 @@ def main(argv: list[str]) -> int:
         result = run_job(job, ticker_seed)
     except StrategyError as exc:
         result = {"ok": False, "error_type": "rejected", "error": str(exc)}
+    except BuildFailed as exc:
+        # build_features raised in the process that ran it: reported as it
+        # would be had it been raised here.
+        result = {
+            "ok": False,
+            "error_type": exc.error_type,
+            "error": exc.error,
+            "traceback": exc.tail,
+        }
     except Exception as exc:
         tail = traceback.format_exc().strip().splitlines()[-12:]
         result = {
