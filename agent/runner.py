@@ -600,6 +600,34 @@ def spread_of(values: np.ndarray) -> float:
     return float(three_quarters - quarter) or float(high - low)
 
 
+def single_precision(values: np.ndarray) -> bool:
+    """Whether every value is one that a float32 can hold."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        return np.array_equal(values.astype("float32").astype("float64"), values, equal_nan=True)
+
+
+def single_precision_hint(features: pd.DataFrame) -> str:
+    """What to add to a refusal of the finished scores when rounding may be the cause.
+
+    The scores are compared to a thousand-millionth, and a feature worked out
+    in float32 repeats only to its seventh digit when its inputs change shape.
+    Columns of whole numbers (flags, counts) say nothing about precision.
+    """
+    names = []
+    for name in features.columns:
+        values = features[name].to_numpy(dtype="float64")
+        known = values[np.isfinite(values)]
+        if len(known) and (known != np.round(known)).any() and single_precision(known):
+            names.append(str(name))
+    if not names:
+        return ""
+    return (
+        f" Another possible cause: {names[:5]} hold single precision (float32) numbers, whose "
+        "rounding alone can change the scores this much. Compute them in float64 (in PyTorch, "
+        "dtype=torch.float64) and train again."
+    )
+
+
 def moved_values(
     again: pd.Series, before: pd.Series, rtol: float = SAME_RTOL, atol: float = SAME_ATOL
 ) -> tuple[int, int]:
@@ -621,9 +649,8 @@ def moved_values(
     same = np.isclose(a, b, rtol=rtol, atol=atol * typical, equal_nan=True)
     spread = spread_of(b)
     if spread > 0:
-        with np.errstate(invalid="ignore", over="ignore"):
-            single = np.array_equal(b.astype("float32").astype("float64"), b, equal_nan=True)
-            floor = FLOAT32_NOISE if single else FLOAT_NOISE
+        with np.errstate(invalid="ignore"):
+            floor = FLOAT32_NOISE if single_precision(b) else FLOAT_NOISE
             same &= ~(np.abs(a - b) > max(rtol * spread, floor * typical))
     counted = ~(np.isnan(a) & np.isnan(b))
     return int((~same).sum()), int(counted.sum())
@@ -1994,7 +2021,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
             "a second time on the fitted model, so a model that keeps anything from one call "
             "to the next (a running mean, a counter, a cache, random numbers drawn in predict) "
             "is refused here too. What the scores need from more than one day has to be "
-            "measured in fit and kept unchanged after it."
+            "measured in fit and kept unchanged after it." + single_precision_hint(features)
         )
 
     # Third check, on the finished scores as well: the same models on the
@@ -2009,9 +2036,12 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
             if off_list is not None:
                 values[off_list] = np.nan
             at_level[name] = values
-        compare_scores_at_level(
-            settle_near_ties(all_scores(at_level), usual_size), scores, usual_size
-        )
+        try:
+            compare_scores_at_level(
+                settle_near_ties(all_scores(at_level), usual_size), scores, usual_size
+            )
+        except StrategyError as exc:
+            raise StrategyError(f"{exc}{single_precision_hint(features)}") from exc
         del at_level
 
     # In-sample figures describe the last fit, which has the longest window.

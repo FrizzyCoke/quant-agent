@@ -1883,6 +1883,27 @@ def test_the_wider_floor_is_for_single_precision_numbers_only():
     assert runner.moved_values(rounded + 5e-6 * np.sign(other), rounded) == (4000, 4000)
 
 
+def test_a_refusal_that_rounding_may_have_caused_names_the_single_precision_features(session):
+    body = textwrap.dedent(SINGLE_PRECISION["gross return over the market's"]).strip("\n")
+    source = "import pandas as pd\n\ndef build_features(prices):\n" + textwrap.indent(body, "    ")
+    outcome = train(session, request(session, source, "single.py", model="ridge"))
+    if not outcome.ok:  # refusing it is on the safe side; not saying why would not be
+        assert "['f'] hold single precision" in outcome.message
+        assert "float64" in outcome.message
+    double = source.replace('.astype("float32")', "")
+    outcome = train(session, request(session, double, "double.py", model="ridge"))
+    assert outcome.ok, outcome.message
+
+
+def test_the_hint_about_single_precision_is_for_such_features_only():
+    x = np.random.default_rng(6).normal(size=300)
+    single = pd.Series(x).astype("float32").astype("float64")
+    table = pd.DataFrame({"double": x, "flag": (x > 0).astype(float), "none": np.nan})
+    assert runner.single_precision_hint(table) == ""
+    hint = runner.single_precision_hint(table.assign(single=single))
+    assert "['single'] hold single precision" in hint and "'flag'" not in hint
+
+
 # --- what a worker said before it went ------------------------------------------------
 # A worker that dies without an answer, asked by a runner whose own sandbox is
 # on: the folder the worker's standard error lies in is closed to the runner
