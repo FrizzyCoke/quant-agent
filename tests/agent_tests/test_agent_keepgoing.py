@@ -929,7 +929,7 @@ def test_the_report_says_where_the_search_stands(session):
     assert report_lines(session) == []
     start_round(session.log, "a")
     end_round(session.log, "a", runs=4, usd=1.25)
-    assert "Still running" in report_lines(session)[0]
+    assert "validation is scored when the search is finished" in report_lines(session)[0]
     assert "1 round(s) so far, 4 training run(s) and about $1.25" in report_lines(session)[0]
     session.log.append("search", event="pause", reason="stopped by the person")
     assert "Paused" in report_lines(session)[0] and "--finish" in report_lines(session)[0]
@@ -1555,6 +1555,87 @@ def test_a_paused_search_on_earlier_data_does_not_stand_in_the_way(tmp_path, rou
     assert not outcome.get("failed")
     state = so_far(session.log)
     assert state.on_other_data(session.data_tag())[0] == state.rounds == 1
+
+
+def test_finish_goes_by_the_rounds_and_not_by_a_later_session_on_other_data(
+    tmp_path, rounds, monkeypatch, capsys
+):
+    rounds(paused_after(real_tries([{"m24": 1.0}])))
+    config = search_config(tmp_path, baseline=True)
+    searched, _ = run_keep_going(config)
+
+    async def quiet(session, transport=None, console=None, stop=None):
+        session.log.append("session", event="start", data=driver.data_settings(session.config))
+        session.log.append("session", event="end", stop_reason="the agent finished")
+        return {"stop_reason": "the agent finished", "failed": False}
+
+    monkeypatch.setattr(driver, "run_session", quiet)
+    other, _ = driver.run_research(make_config(tmp_path, start="2014-01-01"))
+    assert other.data_tag() != searched.data_tag()
+    # What that session scored, if anything, is no finish of the search.
+    log = ResearchLog(config.log_path)
+    assert so_far(log).state == "paused"
+    before = {r.run_id for r in log.runs().values() if r.validated}
+
+    capsys.readouterr()
+    assert main(["--finish", "--workdir", str(config.workdir)]) == 0
+    assert "not finished by this" not in capsys.readouterr().out
+    state = so_far(ResearchLog(config.log_path))
+    assert state.state == "finished" and state.scored
+    runs = ResearchLog(config.log_path).runs()
+    newly = {run_id for run_id, r in runs.items() if r.validated} - before
+    assert newly and {runs[run_id].data_tag for run_id in newly} == {searched.data_tag()}
+
+
+def test_rounds_out_of_ideas_count_only_in_a_row(tmp_path, rounds):
+    def out_of_dollars(session, stop):
+        session.budget.record_reported_cost(session.config.budget_usd * 0.96)
+
+    # Between the two rounds that chose to stop lies one that could not work.
+    fake = rounds(tries(1), nothing, out_of_dollars, nothing, nothing)
+    session, _ = run_keep_going(search_config(tmp_path))
+    assert len(fake.sessions) == 5
+    assert so_far(session.log).state == "finished"
+
+
+def test_a_shortlist_scored_in_part_says_which_run_is_left_and_how_to_try_again(
+    tmp_path, rounds, monkeypatch, capsys
+):
+    from agent import shortlist
+
+    rounds(paused_after(real_tries([{"m24": 1.0}, {"m18": 1.0}])))
+    config = search_config(tmp_path, baseline=True)
+    session, _ = run_keep_going(config)
+    picked = [r.run_id for r in shortlist.pick_shortlist(session)]
+    assert len(picked) == 2
+    real = shortlist.validate_run
+
+    def in_use(session, run_id):
+        if run_id == picked[0]:
+            raise OSError("the file is in use")
+        return real(session, run_id)
+
+    monkeypatch.setattr(shortlist, "validate_run", in_use)
+    capsys.readouterr()
+    assert main(["--finish", "--workdir", str(config.workdir)]) == 0
+    out = capsys.readouterr().out
+    assert f"shortlist scored on validation: {picked[1]} (" in out
+    assert f"{picked[0]} could not be scored" in out and "--score-shortlist" in out
+
+    # The command it names scores the one that is left.
+    monkeypatch.setattr(shortlist, "validate_run", real)
+    assert main(["--score-shortlist", "--workdir", str(config.workdir)]) == 0
+    runs = ResearchLog(config.log_path).runs()
+    assert all(runs[run_id].validated for run_id in picked)
+    looks = [e["run_id"] for e in events(config, "eval") if e.get("split") == "validation"]
+    assert sorted(set(looks)) == sorted(looks)
+
+
+def test_the_report_says_where_a_search_stands_that_did_not_end(session):
+    start_round(session.log, "a")
+    assert "cut off in the middle of a round" in report_lines(session)[0]
+    end_round(session.log, "a", runs=1)
+    assert "Between two rounds" in report_lines(session)[0]
 
 
 def test_a_search_carried_on_after_a_finish_does_not_say_validation_is_untouched(tmp_path, rounds):

@@ -131,7 +131,7 @@ from .training import _run_phase, dev_job, isolation_setting, load_predictions, 
 FOLDER = "ablation"
 RESULT_FILE = "result.json"
 # A change in how a variant is made or scored that makes stored ones stale.
-VERSION = 1
+VERSION = 2
 
 CONTROL = "control"
 # The variant with every group scrambled at once.

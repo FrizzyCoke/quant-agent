@@ -527,7 +527,10 @@ of shares, says whether a dividend or a split is still to come, so remainders, r
 decimals of a price or a volume are rejected the same way. Use returns and \
 ratios of a ticker's own prices or volumes (close / close.shift(n), high / low, volume over its \
 rolling mean). close * volume, the dollars traded, is not changed by a split and may be used as \
-a level, for liquidity or as a rough measure of size.
+a level, for liquidity or as a rough measure of size. Compute features in float64, the type \
+the prices come in: float32 rounds a restated price in its seventh digit, so an honest \
+feature worked out in it (a difference of long averages, a tensor) can be taken for one that \
+moved. If a library needs float32, turn prices into returns or ratios first.
 - No fixed calendar dates. Code that names a point in history (a date or year in a string, \
 pd.Timestamp(2020, ...), .year) is rejected. Month, quarter, dayofweek and day are available, and \
 so is anything measured relative to each row.

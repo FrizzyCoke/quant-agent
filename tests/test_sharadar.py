@@ -987,3 +987,12 @@ def test_real_problems_are_still_problems_on_a_changing_list(built):
     thin = prices[(dates != day) | (prices.index.get_level_values("ticker") == "BIG0")]
     report = check_prices(thin)
     assert report["thin_dates"] == [day.date().isoformat()] and not report["ok"]
+
+
+def test_a_printed_command_quotes_a_folder_with_a_space_in_its_name(tmp_path):
+    spaced, plain = tmp_path / "Jo Doe" / "raw", tmp_path / "raw"
+    meta = {"start": sharadar.DEFAULT_START, "universe_size": 1500, "watchlist_size": 500}
+    assert f'--raw-dir "{spaced}"`' in sharadar.rebuild_command(meta, raw=spaced)
+    assert f"--raw-dir {plain}`" in sharadar.rebuild_command(meta, raw=plain)
+    assert "--raw-dir" not in sharadar.rebuild_command(meta, raw=sharadar.raw_dir())
+    assert "--raw-dir" not in sharadar.rebuild_command(meta)

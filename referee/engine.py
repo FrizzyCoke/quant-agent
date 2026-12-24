@@ -269,6 +269,14 @@ def period_results(daily: pd.DataFrame, daily_ic: pd.Series, periods) -> list[di
 
 
 # --- prices on days without a bar ------------------------------------------------
+# The longest run of missing bars, in trading days, that counts as a halt the
+# stock came back from: about a quarter. A longer one is a stock that left the
+# exchange (and came back years later, or a ticker used again by another
+# company). Nobody's order waited for that, and the whole move of those years
+# would otherwise be booked as one day's return.
+MAX_HALT_DAYS = 63
+
+
 def fill_prices(close: pd.DataFrame) -> pd.DataFrame:
     """The price an order for the close of each day is filled at, date x ticker.
 
@@ -288,12 +296,22 @@ def fill_prices(close: pd.DataFrame) -> pd.DataFrame:
 
     Where ``close`` has no later real price (the stock has stopped trading,
     or the hole is still open on the last day) the last known price stands
-    in, so the position earns zero from then on. Before a ticker's first
-    price there is none.
+    in, so the position earns zero from then on. The same goes for a hole of
+    more than ``MAX_HALT_DAYS`` days. Before a ticker's first price there is
+    none.
     """
     last_known = close.ffill()
-    ahead = close.bfill()
-    return ahead.where(ahead.notna(), last_known).where(last_known.notna())
+    has_bar = close.notna().to_numpy()
+    if has_bar.all():
+        return last_known
+    # For every cell the row of the last bar at or before it and of the next
+    # one at or after it. Their distance is the length of the hole.
+    n_days = len(close)
+    row = np.arange(n_days, dtype=np.int32)[:, None]
+    before = np.maximum.accumulate(np.where(has_bar, row, -1), axis=0)
+    after = np.minimum.accumulate(np.where(has_bar, row, n_days)[::-1], axis=0)[::-1]
+    came_back = (before >= 0) & (after < n_days) & (after - before - 1 <= MAX_HALT_DAYS)
+    return close.bfill().where(came_back, last_known)
 
 
 # --- the scoring function ------------------------------------------------------
@@ -531,7 +549,7 @@ def score_with_daily_returns(
         warnings.append(
             f"{n_stale} ticker-days had no price bar on the day of the trade or of the mark; "
             "they were priced at the next real close, or at the last known price where the "
-            "scored window has no later one"
+            f"scored window has none within {MAX_HALT_DAYS} days without a bar"
         )
     gross_return = (weights * outcome).sum(axis=1)
 

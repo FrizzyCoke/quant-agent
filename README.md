@@ -632,7 +632,8 @@ filled at the next real close, and the position is marked there too. Whoever hol
 going into the hole therefore earns the whole move across it, booked on the first day without a
 bar. A position asked for during the hole is opened at the price the stock comes back at and
 earns nothing of that move. Where there is no later price (the stock has stopped trading) the
-last known price is used. The same goes for a hole that is still open on the day the last
+last known price is used. So it is for a gap of more than 63 trading days, which is a stock that
+left the exchange and not a halt. The same goes for a hole that is still open on the day the last
 position of the scored window is marked: no price after that day is used, so a result never
 depends on what happened after its window. Zero or negative prices are treated as missing. Both
 cases are reported in `warnings`.

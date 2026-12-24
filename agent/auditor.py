@@ -380,10 +380,11 @@ know (two days when there is one period), and compared; at those secret days the
 scores were replayed too; the features were recomputed on prices restated as if every ticker's \
 shares had been split later (prices times a constant, volume divided by it), once with powers \
 of two, where no value may move, and once with any constant, where no more than a twentieth of \
-a feature's values may move; and a static check rejected literal dates and \
-years, file and network access, and imports beyond numpy, pandas, scipy, sklearn, lightgbm, \
-torch and a few standard modules. Do not spend your review repeating those. Look where they \
-cannot see:
+a feature's values may move; a feature that moved in any digit under the powers of two was also \
+handed to the finished model, whose scores may not change; and a static check \
+rejected literal dates and years, file and network access, and imports beyond numpy, pandas, \
+scipy, sklearn, lightgbm, torch and a few standard modules. Do not spend your review repeating \
+those. Look where they cannot see:
 
 - A position in history worked out without naming a date: counting rows or days from the start \
 of the data, cumulative counters, a switch at a hard-coded row number, thresholds on price or \

@@ -492,9 +492,16 @@ def _score_shortlist(
         )
         return None
     console.say(
-        f"[harness] shortlist scored on validation: {', '.join(done['shortlist'])} "
+        f"[harness] shortlist scored on validation: {', '.join(scored)} "
         f"({len(done['newly_scored'])} new look(s) at validation)"
     )
+    failed = [run_id for run_id in done["shortlist"] if run_id in done["errors"]]
+    if failed:
+        console.say(
+            f"[harness] {', '.join(failed)} could not be scored; the report says why. "
+            f"`python -m agent.run --workdir {shown(session.config.workdir)} --score-shortlist` "
+            "tries again, and scores nothing a second time"
+        )
     return {"scored": scored, "nothing": None}
 
 
@@ -674,7 +681,12 @@ def refuse_beside_an_unfinished_search(config: AgentConfig, what: str, instead: 
     state = unfinished_search(probe.log, probe.data_tag())
     if state is None:
         return
-    stands = f"paused ({state.reason})" if state.paused else "cut off in the middle of a round"
+    if state.paused:
+        stands = f"paused ({state.reason})"
+    elif state.open_round:
+        stands = "cut off in the middle of a round"
+    else:
+        stands = "cut off between two rounds, or before its shortlist was scored"
     where = shown(config.workdir)
     raise ValueError(
         f"{config.workdir} holds a search that keeps going and is not finished: "
@@ -929,10 +941,16 @@ def recorded_book(log: ResearchLog, run_id: str | None = None) -> str | None:
     return "long_short" if runs else None
 
 
-def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
-    """The data settings of the last session started in this workspace, or {}."""
+def recorded_data_settings(log: ResearchLog, rounds_only: bool = False) -> dict[str, Any]:
+    """The data settings of the last session started in this workspace, or {}.
+
+    ``rounds_only`` looks at the rounds of a search that keeps going and at
+    no other session.
+    """
     for event in reversed(log.events()):
         if event["kind"] == "session" and event.get("event") == "start":
+            if rounds_only and event.get("keep_going") is not True:
+                continue
             data = event.get("data")
             return data if isinstance(data, dict) else {}
     return {}
@@ -1048,12 +1066,19 @@ def use_recorded_data_settings(
     given on the command line against the record, both for the console.
     """
     taken: list[str] = []
-    book = recorded_book(ResearchLog(config.log_path))
+    log = ResearchLog(config.log_path)
+    # --finish is about the search. A session on other data may have run here
+    # since it was paused, and with that one's settings the command would
+    # score the wrong runs.
+    of_search = bool(args.finish) and unfinished_search(log) is not None
+    recorded = recorded_data_settings(log, rounds_only=of_search)
+    book = recorded.get("book") if of_search else None
+    if book not in BOOK_CHOICES:
+        book = recorded_book(log)
     if args.book is None and book is not None:
         if book != config.book:
             taken.append(f"book {book}")
         config.book = book
-    recorded = recorded_data_settings(ResearchLog(config.log_path))
     if not recorded:
         return taken, []  # a log from before sessions recorded this, or no session yet
     universe = recorded.get("universe")
@@ -1090,6 +1115,12 @@ def use_recorded_data_settings(
                 taken.append(f"with {spec.label}" if was else f"without {spec.label}")
             setattr(config, key, was)
     judged, differs = use_recorded_judging(config, args, recorded)
+    if args.score_shortlist and not ("rank_by" in recorded and "shortlist" in recorded):
+        # A look at validation cannot be taken back, so it is said what it goes by.
+        differs.append(
+            "the last session of this workspace is from before sessions recorded how they "
+            f"rank, so this uses --rank-by {config.rank_by} --shortlist {config.shortlist}"
+        )
     return taken + judged, differs
 
 
@@ -1507,6 +1538,11 @@ def main(argv: list[str] | None = None) -> int:
                         mark_finished(
                             session, "finished from the command line, without the agent", scoring
                         )
+                        if args.finish and unfinished_search(session.log) is not None:
+                            console.say(
+                                "[harness] note: the search in this workspace is not finished "
+                                "by this: its rounds ran on other data than what was scored now."
+                            )
                     elif unfinished_search(session.log) is not None:
                         console.say(
                             "[harness] the search in this workspace is not finished by this: "

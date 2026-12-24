@@ -1763,6 +1763,126 @@ def test_a_model_that_brings_the_far_digits_back_is_refused_by_the_replay(sessio
     assert not outcome.ok and "Look-ahead detected in the finished predictions" in outcome.message
 
 
+# --- a price level the comparison of the features takes for rounding -------------------
+# Stocks of one day differ by a sliver of their price level and by nothing
+# else, under something the whole market shares and that changes from day to
+# day. Measured over the panel the sliver is rounding.
+LEVEL_UNDER_A_FLAG = """
+import numpy as np
+import pandas as pd
+
+def build_features(prices):
+    close = prices["close"]
+    ret = close.groupby(level="ticker").pct_change()
+    flag = (ret.groupby(level="date").transform("mean") > 0).astype(float)
+    return pd.DataFrame({"f": 1.0 + flag + 2e-7 * np.log(close)})
+"""
+LEVEL_IN_FAR_DIGITS = """
+import numpy as np
+import pandas as pd
+
+def build_features(prices):
+    return pd.DataFrame({"f": 1.0 + 1e-11 * np.log(prices["close"])})
+"""
+
+
+@pytest.mark.parametrize("source", [LEVEL_UNDER_A_FLAG, LEVEL_IN_FAR_DIGITS], ids=["flag", "far"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"model": "signal"},
+        {"model": "ridge", "smooth_halflife": 3.0},
+        {"model": "lightgbm", "params": {"n_estimators": 20}},
+    ],
+    ids=["signal", "ridge", "lightgbm"],
+)
+def test_a_level_that_only_the_scores_show_is_refused(session, source, settings):
+    if source is LEVEL_UNDER_A_FLAG:
+        # The comparison of the features alone lets it by: this is what the
+        # replay of the scores is for.
+        panel = pd.read_parquet(session.prices_file())
+        fn = function_of(textwrap.dedent(source.split("(prices):\n")[1]))
+        features = runner.to_feature_frame(fn(panel.copy()), panel.index)
+        assert list(runner.check_price_level(fn, panel, features, 5)) == ["f"]
+    outcome = train(session, request(session, source, "sliver.py", **settings))
+    assert not outcome.ok
+    assert "Price level used" in outcome.message and "finished scores" in outcome.message
+
+
+def test_most_honest_features_have_nothing_to_score_again(cents):
+    returns = function_of(
+        'return (prices["close"].groupby(level="ticker").pct_change(20)).to_frame("f")'
+    )
+    features = runner.to_feature_frame(returns(cents.copy()), cents.index)
+    assert runner.check_price_level(returns, cents, features, 3) == {}
+    # A logarithm rounds in its last digit. The values on the restated prices
+    # are handed over, a row for every row, and the scores say it is nothing.
+    logs = function_of(
+        'return np.log(prices["close"]).groupby(level="ticker").diff(20).to_frame("f")'
+    )
+    features = runner.to_feature_frame(logs(cents.copy()), cents.index)
+    again = runner.check_price_level(logs, cents, features, 3)["f"]
+    assert len(again) == len(cents)
+    runner.compare_scores_at_level(pd.Series(again, cents.index), features["f"], 0.05)
+
+
+def test_a_few_scores_may_move_on_restated_prices_and_not_a_share_of_them():
+    rng = np.random.default_rng(2)
+    scores = scores_of({"2020-01-02": list(rng.normal(size=20_000))})
+    again = scores.copy()
+    again.iloc[:20] += 0.5  # a thousandth: values that sat on the split of a tree
+    runner.compare_scores_at_level(again, scores, 1.0)
+    again.iloc[:21] += 0.5
+    with pytest.raises(StrategyError, match=r"Price level used: 0\.1% of the finished scores"):
+        runner.compare_scores_at_level(again, scores, 1.0)
+    # A score there and not there has moved; one missing both times has not.
+    scores.iloc[:500] = np.nan
+    runner.compare_scores_at_level(scores.copy(), scores, 1.0)
+    again = scores.copy()
+    again.iloc[500:600] = np.nan
+    with pytest.raises(StrategyError, match="Price level used"):
+        runner.compare_scores_at_level(again, scores, 1.0)
+
+
+# Honest features in single precision. Next to a market average the rounding
+# of the seventh digit is no longer small against how far the values lie apart.
+SINGLE_PRECISION = {
+    "gross return over the market's": """
+        close = prices["close"].unstack("ticker")
+        gross = (close / close.shift(5)).astype("float32")
+        return gross.div(gross.mean(axis=1), axis=0).stack().reindex(prices.index).to_frame("f")
+    """,
+    "average gross return of the market": """
+        close = prices["close"].unstack("ticker")
+        gross = (close / close.shift(20)).astype("float32")
+        market = gross.mean(axis=1)
+        wide = pd.DataFrame({ticker: market for ticker in close.columns})
+        return wide.stack().reindex(prices.index).to_frame("f")
+    """,
+}
+
+
+@pytest.mark.parametrize("body", SINGLE_PRECISION.values(), ids=SINGLE_PRECISION.keys())
+def test_honest_features_in_single_precision_are_not_taken_for_look_ahead(cents, body):
+    fn = function_of(body)
+    features = runner.to_feature_frame(fn(cents.copy()), cents.index)
+    days = cents.index.get_level_values("date").unique()
+    runner.check_no_lookahead(fn, cents, features, [days[150], days[len(days) // 2], days[-30]])
+    for seed in (1, 2, 3):
+        runner.check_price_level(fn, cents, features, seed)
+
+
+def test_the_wider_floor_is_for_single_precision_numbers_only():
+    rng = np.random.default_rng(4)
+    x, other = rng.normal(size=4000), rng.normal(size=4000)
+    before = pd.Series(1 + 1e-4 * x)
+    after = before + 5e-7 * other
+    assert runner.moved_values(after, before)[0] > 3500
+    rounded = before.astype("float32").astype("float64")
+    assert runner.moved_values(rounded + 5e-7 * np.sign(other), rounded) == (0, 4000)
+    assert runner.moved_values(rounded + 5e-6 * np.sign(other), rounded) == (4000, 4000)
+
+
 # --- what a worker said before it went ------------------------------------------------
 # A worker that dies without an answer, asked by a runner whose own sandbox is
 # on: the folder the worker's standard error lies in is closed to the runner

@@ -1079,7 +1079,7 @@ def report_lines(session: Session) -> list[str]:
         text += (
             f"Paused {state.paused[:16].replace('T', ' ')} UTC: {state.reason}. "
             if state.paused
-            else "Still running when this was written. "
+            else f"{_not_ended(state)}. "
         )
         text += (
             f"{len(looked)} configuration(s) here were scored on validation before the rounds "
@@ -1095,10 +1095,16 @@ def report_lines(session: Session) -> list[str]:
         )
     else:
         text += (
-            "Still running when this was written: validation is scored when the search ends, "
-            "not before."
+            f"{_not_ended(state)}: validation is scored when the search is finished, not before."
         )
     return [text]
+
+
+def _not_ended(state: SearchSoFar) -> str:
+    """Where a search stands that is neither finished nor paused, for the report."""
+    if state.open_round:
+        return "Still running when this was written, or cut off in the middle of a round"
+    return "Between two rounds when this was written, or cut off there"
 
 
 def unfinished_search(log: ResearchLog, tag: str | None = None) -> SearchSoFar | None:
@@ -1123,8 +1129,9 @@ def mark_finished(session: Session, reason: str, scoring: dict[str, Any] | None 
     ``nothing``, see ``agent.run._score_shortlist``), which the report words
     the finish by.
     """
-    state = so_far(session.log)
-    if state.rounds and not state.finished:
+    # Only a search on the data that was scored. The look at one dataset does
+    # not finish a search whose rounds were all made on another.
+    if unfinished_search(session.log, session.data_tag()) is not None:
         session.log.append("search", event="finish", reason=reason, **(scoring or {}))
 
 
@@ -1415,7 +1422,10 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
                 elif chose_to and blocked is None:
                     dry, idle = dry + 1, 0  # it chose to stop without a run
                 else:
-                    idle += 1  # it ran out of budget or turns before its first run
+                    # It ran out of budget or turns before its first run. That
+                    # says nothing about ideas, so rounds that chose to stop
+                    # on either side of it are not two in a row.
+                    idle, dry = idle + 1, 0
                     idle_why = str(outcome.get("stop_reason"))
                     if chose_to:
                         idle_why = (

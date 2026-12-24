@@ -203,19 +203,27 @@ SAME_RTOL, SAME_ATOL = 1e-6, 1e-10
 # it two honest computations in float64 can differ: a rolling sum carries the
 # rounding of everything it has added and taken away, measured against the
 # size of what was summed, not against how much the results differ from each
-# other.
+# other. A feature worked out in single precision (PyTorch's default) carries
+# rounding a thousand million times larger, so it has a floor of its own.
 FLOAT_NOISE = 1e-9
-# What is left below that floor is dealt with on the scores. If a model makes
-# a look ahead larger, the scores change at the secret cuts by more than the
-# referee's replay allows (``referee.lookahead``: 1e-9 of a score's size) and
-# the run is refused. If it reaches the scores as small as it was, it must not
+FLOAT32_NOISE = 1e-6
+# What these allowances let through is dealt with on the finished scores,
+# which are worked out again at the secret cuts and on the restated prices
+# and compared to a thousand-millionth of their size (``referee.lookahead``
+# and ``compare_scores_at_level``). If a hidden thing changes the scores by
+# more, the run is refused. If it reaches them smaller than that, it must not
 # be able to order two stocks: scores of one day that are closer together
 # than this share of the day's largest score are stored as a tie
-# (``settle_near_ties``). It must stay above the referee's tolerance, with
-# room: a difference the referee cannot see must never be enough to rank on.
-# Ten times is that room. (A price level under the floor is another matter
-# when a model makes it larger: see ``check_price_level``.)
+# (``settle_near_ties``). It must stay above the tolerance of those
+# comparisons, with room: a difference they cannot see must never be enough
+# to rank on. Ten times is that room.
+SCORE_RTOL = 1e-9  # as the referee's replay has it
 SCORE_TIE_GAP = 1e-8
+# On restated prices an honest score may, very rarely, move: a logarithm
+# changes in its last digit when a price is doubled, and a value that sat on
+# the split of a tree lands on its other side. So a run is refused only when
+# more than this share of its scores move, and more than ``LEVEL_MOVED_MIN``.
+LEVEL_SCORES_SHARE = 0.001
 # Which numbers of the secret seed are used for what: the two restatements of
 # the price level and the days at which history is cut.
 EXACT_LEVEL_STREAM, ANY_LEVEL_STREAM, CUT_STREAM = 1, 2, 3
@@ -603,7 +611,9 @@ def moved_values(
     zero, in units of the typical size of the values of ``before``), and also
     when it differs by more than ``rtol`` of the spread of the values of
     ``before``, as long as that is more than ``FLOAT_NOISE`` of their typical
-    size. The second is what sees a change hidden under a constant.
+    size (``FLOAT32_NOISE`` for a feature whose values are all single
+    precision numbers). The second is what sees a change hidden under a
+    constant.
     """
     a = again.to_numpy(dtype="float64")
     b = before.to_numpy(dtype="float64")
@@ -611,8 +621,10 @@ def moved_values(
     same = np.isclose(a, b, rtol=rtol, atol=atol * typical, equal_nan=True)
     spread = spread_of(b)
     if spread > 0:
-        with np.errstate(invalid="ignore"):
-            same &= ~(np.abs(a - b) > max(rtol * spread, FLOAT_NOISE * typical))
+        with np.errstate(invalid="ignore", over="ignore"):
+            single = np.array_equal(b.astype("float32").astype("float64"), b, equal_nan=True)
+            floor = FLOAT32_NOISE if single else FLOAT_NOISE
+            same &= ~(np.abs(a - b) > max(rtol * spread, floor * typical))
     counted = ~(np.isnan(a) & np.isnan(b))
     return int((~same).sum()), int(counted.sum())
 
@@ -924,7 +936,38 @@ def compare_any_level(again: pd.DataFrame, features: pd.DataFrame) -> None:
         )
 
 
-def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, seed: int) -> None:
+def compare_scores_at_level(again: pd.Series, scores: pd.Series, usual_size: float) -> None:
+    """Refuse a run whose finished scores move when prices are restated by powers of two.
+
+    The comparison of the features allows for rounding, measured over the
+    whole panel. A level can stay inside that allowance and still be the only
+    thing that differs between the stocks of one day (a flag that is the same
+    for every stock, plus a millionth of the price), and a z-score within the
+    day or a tree brings it out. Here, on the scores, it shows. ``again`` are
+    the scores the same fitted models give for the restated features, settled
+    like ``scores``.
+    """
+    a = again.reindex(scores.index).to_numpy(dtype="float64")
+    b = scores.to_numpy(dtype="float64")
+    with np.errstate(invalid="ignore"):
+        close = np.abs(a - b) <= SCORE_RTOL * np.maximum(min(1.0, usual_size), np.abs(b))
+    missing = np.isnan(a) & np.isnan(b)
+    n_moved = int((~(close | missing)).sum())
+    if n_moved > LEVEL_MOVED_MIN and n_moved > LEVEL_SCORES_SHARE * int((~missing).sum()):
+        raise StrategyError(
+            f"Price level used: {n_moved / int((~missing).sum()):.1%} of the finished scores "
+            "change when each ticker's whole price history is multiplied by a constant (and "
+            "its volume divided by it), as a later split would do. The features themselves "
+            "moved by less than the check of the features can tell from rounding, and the "
+            "model made it large again: look for a price or a volume added to something much "
+            "larger. (A model whose predict does not give the same answer for the same rows "
+            "every time is refused here too.) " + LEVEL_HELP
+        )
+
+
+def check_price_level(
+    build: Any, prices: pd.DataFrame, features: pd.DataFrame, seed: int
+) -> dict[str, np.ndarray]:
     """Reject features that depend on how high a price stands or how many shares trade.
 
     The prices are adjusted backwards: when a stock splits, or pays a
@@ -969,19 +1012,27 @@ def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, 
     "The same" is up to rounding (``moved_values``): a millionth in the first
     pass and a thousandth in the second, of the value or of the feature's
     spread, and never less than ``FLOAT_NOISE`` of the feature's typical
-    size. A level written smaller than that under a constant
-    (``1 + 1e-13 * close``) is not seen here. Handed on as it is, it ranks
-    nothing (``settle_near_ties``). A model that makes it large again, a
-    scaler or a tree, is not caught: unlike the cuts, the restatements are
-    not replayed on the finished scores. The auditor is told what such a
-    feature looks like.
+    size. A level hidden inside that allowance is looked for on the finished
+    scores (``compare_scores_at_level``). For that this returns the features
+    that differ in any digit under the first pass, by name, with their values
+    on the restated prices, a row for every row of ``prices``. Most honest
+    features come out the same to the last bit, and then there is nothing to
+    return and nothing to score again.
 
     ``build`` is the strategy's ``build_features``, or an object that builds
     the features somewhere else (see ``InProcess``).
     """
     rebuild = _rebuilder(build, prices)
-    compare_exact_level(rebuild.restated(level_seed(seed, exact=True), exact=True), features)
+    exact = rebuild.restated(level_seed(seed, exact=True), exact=True)
+    compare_exact_level(exact, features)
+    differing = {}
+    for name in features.columns:
+        values = exact[name].to_numpy(dtype="float64")
+        if not np.array_equal(values, features[name].to_numpy(dtype="float64"), equal_nan=True):
+            differing[name] = values.copy()
+    del exact  # before the next table of the same size is made
     compare_any_level(rebuild.restated(level_seed(seed, exact=False), exact=False), features)
+    return differing
 
 
 def level_seed(seed: int, exact: bool) -> int:
@@ -1677,7 +1728,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         # than any the dev phase has. Refused in the validation phase, the run
         # has no validation scores and the reason goes to the human's report,
         # like every error of that phase: the researcher is told nothing.
-        check_price_level(rebuild, prices, features, ticker_seed + 1)
+        restated = check_price_level(rebuild, prices, features, ticker_seed + 1)
     # The checks above compare everything the strategy computed. From here on
     # only the rows of tradable days are used.
     listed = on_the_list(prices)
@@ -1945,6 +1996,23 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
             "is refused here too. What the scores need from more than one day has to be "
             "measured in fit and kept unchanged after it."
         )
+
+    # Third check, on the finished scores as well: the same models on the
+    # features of restated prices. Only the features that differ at all are
+    # exchanged; when none does, the scores cannot differ either.
+    if restated:
+        scored_from = (dates >= min(warm_from[0], score_start)) & (dates <= score_end)
+        at_level = features[scored_from].copy()
+        off_list = None if listed is None else ~listed[scored_from]
+        for name in list(restated):
+            values = restated.pop(name)[scored_from]
+            if off_list is not None:
+                values[off_list] = np.nan
+            at_level[name] = values
+        compare_scores_at_level(
+            settle_near_ties(all_scores(at_level), usual_size), scores, usual_size
+        )
+        del at_level
 
     # In-sample figures describe the last fit, which has the longest window.
     if model == "signal":

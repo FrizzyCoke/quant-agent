@@ -1236,6 +1236,16 @@ def _download_fundamentals(raw: Path) -> bool:
 OLDER_FILE_DAYS = 1.0
 
 
+def _raw_dir_flag(raw: Path | None) -> str:
+    """The --raw-dir a printed command needs, or "" for the default folder.
+
+    In quotes when the path has a space in it, as a Windows user folder may.
+    """
+    if raw is None or raw.resolve() == raw_dir().resolve():
+        return ""
+    return f' --raw-dir "{raw}"' if " " in str(raw) else f" --raw-dir {raw}"
+
+
 def older_file_notice(raw: Path, table: str, refresh: str) -> str | None:
     """What to say when the file of ``table`` was downloaded well before the price file.
 
@@ -1253,7 +1263,7 @@ def older_file_notice(raw: Path, table: str, refresh: str) -> str | None:
     if days <= OLDER_FILE_DAYS:
         return None
     age = "a day" if round(days) <= 1 else f"{round(days)} days"
-    folder = "" if raw.resolve() == raw_dir().resolve() else f" --raw-dir {raw}"
+    folder = _raw_dir_flag(raw)
     return (
         f"NOTE: the '{table}' file in {raw} was downloaded {age} before the price file, and "
         "not again since. What is built from it has nothing that was filed after that "
@@ -1273,7 +1283,7 @@ def is_sharadar_cache(directory: Path) -> bool:
     )
 
 
-def rebuild_command(meta: dict, insist: str = "") -> str:
+def rebuild_command(meta: dict, insist: str = "", raw: Path | None = None) -> str:
     """The command that builds everything again with the stock list the cache has.
 
     ``meta`` is the cache's meta.json, which records the start, the size and
@@ -1281,7 +1291,8 @@ def rebuild_command(meta: dict, insist: str = "") -> str:
     default list, which for a cache made with other values is another set of
     stocks. ``insist`` is the flag of the table that was being added
     (``--fundamentals``, ``--events``), so that the way out builds that table
-    too or says why not.
+    too or says why not. ``raw`` is the folder of the downloaded files, when
+    it is known.
     """
     flag = f" {insist}" if insist else ""
     # A cache that begins on another day than the default is another dataset.
@@ -1289,7 +1300,7 @@ def rebuild_command(meta: dict, insist: str = "") -> str:
     since = "" if start == DEFAULT_START else f" --start {start}"
     return (
         f"`python -m data.sharadar --skip-download{flag}{since} --size "
-        f"{meta.get('universe_size')} --watchlist {meta.get('watchlist_size')}`"
+        f"{meta.get('universe_size')} --watchlist {meta.get('watchlist_size')}{_raw_dir_flag(raw)}`"
     )
 
 
@@ -1372,7 +1383,7 @@ def rebuild_cached_prices(
             "were downloaded again, or changed, since the cache was built. What is added "
             "must line up with the prices row for row, so nothing was written.\n"
             "To build everything from the files you have now, with the list as it is in the "
-            f"cache: {rebuild_command(meta, insist)}. Financials and company events are built "
+            f"cache: {rebuild_command(meta, insist, raw)}. Financials and company events are built "
             "with the prices whenever their files are there. That gives a new dataset: "
             "results made on the old cache are kept, and ranked apart from new ones.",
             file=sys.stderr,

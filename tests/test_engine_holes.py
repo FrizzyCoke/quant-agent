@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from referee.engine import (
+    MAX_HALT_DAYS,
     fill_prices,
     long_short_weights,
     score_predictions,
@@ -144,6 +145,16 @@ def test_a_hole_that_runs_to_the_end_of_the_prices_is_marked_at_the_last_price()
     # Day 0 earns close 1 to close 2: +10%. After that there is no later price
     # to wait for, so A stays at 110, as a stock that has stopped trading does.
     assert daily["gross"].tolist() == pytest.approx([0.1, 0.0, 0.0, 0.0])
+
+
+def test_a_stock_that_comes_back_after_a_quarter_is_not_the_position_that_was_held():
+    for hole, back in ((MAX_HALT_DAYS, True), (MAX_HALT_DAYS + 1, False)):
+        close = table({"A": [10.0] * 5 + [np.nan] * hole + [30.0] * 5, "B": [5.0] * (hole + 10)})
+        filled = fill_prices(close)
+        assert (filled["A"].iloc[5 : 5 + hole] == (30.0 if back else 10.0)).all(), hole
+        # On days with a bar it is that day's price, whatever lies between.
+        assert (filled["A"].iloc[:5] == 10.0).all() and (filled["A"].iloc[5 + hole :] == 30.0).all()
+        assert (filled["B"] == 5.0).all()
 
 
 def test_a_hole_still_open_when_the_window_ends_is_treated_like_the_end_of_the_prices():
