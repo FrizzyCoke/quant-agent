@@ -822,7 +822,14 @@ def build_server(session: Session):
             "how readily the book is changed. Nothing is trained; the result is a new run "
             f"with a run_id of its own. A run starts with the standard rules "
             f"({rules_text(session.config.book, None)}). Settings you leave out keep their "
-            "standard value. Uses one training run from the budget and counts as a try.",
+            "standard value. Uses one training run from the budget and counts as a try."
+            + (
+                # Said where the tool is described, so that no call is spent finding out.
+                " NOT AVAILABLE IN THIS SESSION: it ranks by ic, which is a property of the "
+                "scores and the same under any trade rules, so the tool refuses every call."
+                if session.config.rank_by == "ic"
+                else ""
+            ),
             trade_rules_schema(session.config.book),
         )(tools.trade_rules),
         tool(

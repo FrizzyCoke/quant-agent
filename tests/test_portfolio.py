@@ -13,6 +13,7 @@ import pytest
 from referee.engine import long_short_weights, score_with_daily_returns
 from referee.evaluate import evaluate, read_log
 from referee.portfolio import (
+    MIN_MAX_WEIGHT,
     RULE_HELP,
     RULE_KEYS,
     VOL_CLIP,
@@ -106,6 +107,31 @@ def test_rules_left_out_are_the_plainest_book():
 def test_bad_rules_are_refused_with_a_reason(rules, message):
     with pytest.raises(ValueError, match=message):
         check_rules(rules)
+
+
+def test_the_smallest_cap_that_is_taken_still_gives_a_book_with_a_result():
+    """A cap of 1e-12 used to be accepted, and gave a book 3e-12 invested with no Sharpe ratio."""
+    assert MIN_MAX_WEIGHT == 1e-4
+    rules = {"side": "long_only", "hold": 0.2, "weighting": "equal"}
+    least = check_rules({**rules, "max_weight": MIN_MAX_WEIGHT}, to_trade=True)
+    assert least["max_weight"] == MIN_MAX_WEIGHT
+    # Refused where rules are asked for and where a book is built.
+    for cap in (1e-12, 0.00009):
+        with pytest.raises(ValueError, match=r"max_weight must be at least 0\.0001"):
+            check_rules({**rules, "max_weight": cap}, to_trade=True)
+    # A run that was made with such a cap before can still be read and described.
+    assert check_rules({**rules, "max_weight": 1e-12})["max_weight"] == 1e-12
+    assert "of the capital in one name" in describe_rules({**rules, "max_weight": 1e-12})
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2021-01-04", periods=60)
+    scores = pd.DataFrame(rng.normal(size=(60, 10)), index=days, columns=list("ABCDEFGHIJ"))
+    moves = pd.DataFrame(rng.normal(0, 0.01, size=(60, 10)), index=days, columns=scores.columns)
+    weights, summary = build_book(scores, moves, {**rules, "max_weight": MIN_MAX_WEIGHT})
+    # Two names at the cap each: the invested share is what the result is told with.
+    assert summary["gross"] == pytest.approx(2 * MIN_MAX_WEIGHT)
+    assert weights.abs().max().max() <= MIN_MAX_WEIGHT * (1 + 1e-9)
+    with pytest.raises(ValueError, match="leaves nearly all of the capital in cash"):
+        build_book(scores, moves, {**rules, "max_weight": 1e-12})
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("nan"), 2.5, "weekly", True])

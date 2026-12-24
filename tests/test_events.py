@@ -521,6 +521,64 @@ def test_outside_what_a_source_covers_its_columns_are_blank_not_zero(prices):
     assert not E.check_point_in_time(prices, filings, trades, both, max_tickers=None)["ok"]
 
 
+def test_a_file_that_ends_on_friday_covers_the_monday_after_and_no_later_day(prices):
+    """The row a prediction is made from after a weekend is not blank, and lacks nothing."""
+    # 2021-06-25 is a Friday. Each source ends with what was filed that day.
+    filings = filings_of(
+        SOURCE_BEGAN, ("AAA", "2021-06-25", E.FILING), ("AAA", "2021-06-25", "agreement")
+    )
+    trades = trades_of(TRADES_BEGAN, ("AAA", "2021-06-25", "ANN", 1, 500.0))
+    cover = E.Coverage(until=pd.Timestamp("2021-06-25"))
+    covers = {"filings_cover": cover, "trades_cover": cover}
+    panel, _ = E.build_panel(prices, filings, trades, **covers)
+    dated = [*E.FILING_COLUMNS, *E.TRADE_COLUMNS]
+
+    # Friday's filings reach Monday's row, under the rule of the day after.
+    assert at(panel, "2021-06-25", "AAA", "filings_90d") == 0
+    assert at(panel, "2021-06-28", "AAA", "filings_90d") == 1
+    assert at(panel, "2021-06-28", "AAA", "days_since_agreement") == 3
+    assert at(panel, "2021-06-28", "AAA", "insider_buy_usd_90d") == 500
+    assert at(panel, "2021-06-28", "BBB", "insider_buyers_90d") == 0
+    # Tuesday's row would need Monday's filings, which the sources do not have.
+    assert panel.loc[pd.Timestamp("2021-06-29") :, dated].isna().all().all()
+
+    # Up to Monday every row is the one sources that go on would have given,
+    # whatever they hold from Monday on: no covered row lacks a filing.
+    more = filings_of(("AAA", "2021-06-28", E.FILING), ("BBB", "2021-06-29", "takeover"))
+    later = trades_of(("BBB", "2021-06-28", "BOB", -1, 900.0))
+    whole, _ = E.build_panel(prices, pd.concat([filings, more]), pd.concat([trades, later]))
+    monday = pd.Timestamp("2021-06-28")
+    pd.testing.assert_frame_equal(panel.loc[:monday], whole.loc[:monday])
+    assert E.check_point_in_time(prices, filings, trades, panel, max_tickers=None, **covers)["ok"]
+
+
+@pytest.mark.parametrize(
+    "last_record, covered_up_to",
+    [
+        ("2021-06-24", "2021-06-25"),  # Thursday: Friday
+        ("2021-06-25", "2021-06-28"),  # Friday: Monday
+        ("2021-06-26", "2021-06-28"),  # a record dated on a Saturday: Monday still
+        ("2021-05-28", "2021-06-01"),  # the Friday before Memorial Day: Tuesday
+        # Companies file on Good Friday although the market is closed, so a file
+        # that ends on the Thursday does not cover the Monday after.
+        ("2021-04-01", "2021-04-02"),
+        # And nobody files on Columbus Day although the market is open, so the
+        # Tuesday after needs no day the file lacks.
+        ("2021-10-08", "2021-10-12"),
+        ("2021-12-23", "2021-12-27"),  # Christmas Day on a Saturday is kept on the Friday
+    ],
+)
+def test_a_source_covers_the_rows_up_to_the_next_day_companies_can_file(
+    prices, last_record, covered_up_to
+):
+    assert E.next_filing_day(last_record) == pd.Timestamp(covered_up_to)
+    cover = E.Coverage(until=pd.Timestamp(last_record))
+    panel, _ = E.build_panel(prices, filings_of(SOURCE_BEGAN), NO_TRADES, filings_cover=cover)
+    known = panel["filings_90d"].notna().groupby(level="date").all()
+    days = known.index
+    assert known[days <= covered_up_to].all() and not known[days > covered_up_to].any()
+
+
 def test_a_time_of_day_on_a_filing_does_not_count_the_day_twice(prices):
     stamps = [pd.Timestamp(text) for text in ("2019-12-02", "2021-06-01 08:30", "2021-06-01 17:45")]
     filings = pd.DataFrame({"ticker": ["EEE", "AAA", "AAA"], "filed": stamps, "kind": E.FILING})

@@ -1156,17 +1156,23 @@ def _parallel(work: Callable, jobs: list, workers: int, on_error: Callable | Non
     workers = max(1, int(workers))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending: set = set()
+        # Jobs that finish together are handed over in the order they were
+        # given out. Otherwise, when one of them failed, it is left to chance
+        # whether a later job's result is still kept, or an earlier one's lost.
+        turn: dict = {}
         queue = iter(jobs)
         try:
             for job in queue:
-                pending.add(pool.submit(work, job))
+                future = pool.submit(work, job)
+                turn[future] = len(turn)
+                pending.add(future)
                 if len(pending) >= workers * 2:
                     finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    for future in finished:
+                    for future in sorted(finished, key=turn.pop):
                         yield future.result()
             while pending:
                 finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in finished:
+                for future in sorted(finished, key=turn.pop):
                     yield future.result()
         except BaseException:
             # Also when the caller stops taking results (GeneratorExit).

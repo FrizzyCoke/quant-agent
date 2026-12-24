@@ -26,7 +26,7 @@ from agent import audit, isolated, report, runner, training
 from agent.demo_data import make_demo_prices
 from agent.strategy_check import StrategyError
 from agent.training import ISOLATION_ENV_VAR, TrainRequest, load_predictions, train
-from agent_tests.helpers import MOMENTUM, make_config, write_strategy
+from agent_tests.helpers import LOOKBACKS, MOMENTUM, make_config, write_strategy
 from referee.lookahead import check_no_lookahead as referee_check
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1423,3 +1423,617 @@ def test_a_model_cannot_use_what_a_later_fit_left_behind(tmp_path):
     # and the run is refused.
     assert not outcome.ok
     assert "Look-ahead detected in the finished predictions" in outcome.message
+
+
+# --- the price level, on rows the dev phase does not have -----------------------------
+# Momentum on every row the dev phase is given, and the close itself on later
+# rows. Which rows are later, the code tells by counting days from the start
+# of the panel: no date is written down, so the static check has no complaint.
+LEVEL_AFTER_DEV = source_of(
+    """
+    close = prices["close"]
+    by = close.groupby(level="ticker")
+    mom = by.shift(21) / by.shift(252) - 1
+    dates = prices.index.get_level_values("date")
+    late = np.asarray((dates - dates.min()).days) > 1850
+    return mom.where(~late, close).to_frame("f")
+    """
+)
+
+
+def test_a_price_level_used_only_after_dev_is_refused_in_the_phase_that_has_those_rows(session):
+    first, dev_end = pd.Timestamp(session.config.start), pd.Timestamp(session.splits.train_end)
+    assert (
+        (dev_end - first).days < 1850 < (pd.Timestamp(session.splits.validation_end) - first).days
+    )
+    outcome = train(
+        session,
+        request(session, LEVEL_AFTER_DEV, "late.py", model="signal", params={"zscore": False}),
+    )
+    # The dev phase is handed no such row. It passes, and truthfully.
+    assert outcome.ok and outcome.record.train["level_check"] == "passed"
+    # The validation phase has them, and makes the check itself.
+    refit = outcome.record.train["validation_fit"]
+    assert not refit["ok"] and "Price level used" in refit["error"]
+    run_dir = session.config.runs_dir / outcome.record.run_id
+    assert not (run_dir / runner.VALIDATION_PREDICTIONS).exists()
+    # Like every error of that phase, it is the human's to read, not the researcher's.
+    assert "Price level" not in outcome.message and "restated" not in outcome.message
+
+
+def test_both_phases_make_the_price_level_check_and_say_so(session):
+    import json
+
+    outcome = train(session, request(session))
+    assert outcome.ok and outcome.record.train["level_check"] == "passed"
+    run_dir = session.config.runs_dir / outcome.record.run_id
+    result = json.loads((run_dir / "validation_result.json").read_text(encoding="utf-8"))
+    assert result["ok"] and result["level_check"] == "passed"
+
+
+# --- what hides under a constant ------------------------------------------------------
+def test_a_change_under_a_constant_is_measured_against_how_far_apart_the_values_lie():
+    rng = np.random.default_rng(0)
+    x, other = rng.normal(size=4000), rng.normal(size=4000)
+    # The whole of x swapped for something else moves 1 + 1e-7 * x by a ten
+    # millionth of its size. Against the spread of the values it is everything.
+    moved, counted = runner.moved_values(pd.Series(1 + 1e-7 * other), pd.Series(1 + 1e-7 * x))
+    assert counted == 4000 and moved > 3900
+    # The same with a thousandth for the second price-level pass.
+    kind = (runner.LEVEL_ANY_RTOL, runner.LEVEL_ANY_ATOL)
+    moved, _ = runner.moved_values(pd.Series(5 + 1e-5 * other), pd.Series(5 + 1e-5 * x), *kind)
+    assert moved > 3900
+    # Honest rounding, far below the spread, has not moved: against the
+    # value's own size, as before, and against the spread.
+    for honest in (x, 1 + 0.01 * x, 1 + 1e-7 * x, 300 + x):
+        again = honest * (1 + 1e-13 * other)
+        assert runner.moved_values(pd.Series(again), pd.Series(honest)) == (0, 4000)
+    # Under the floor nothing is seen (two honest computations differ there
+    # too). That is left to the scores: see the tests of the near ties below.
+    below = runner.moved_values(pd.Series(1 + 1e-11 * other), pd.Series(1 + 1e-11 * x))
+    assert below == (0, 4000) and runner.FLOAT_NOISE == 1e-9
+
+
+def test_the_spread_of_a_feature_is_its_middle_half_or_else_nearly_all_of_it():
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=10_000)
+    assert runner.spread_of(x) == pytest.approx(1.349, abs=0.05)
+    assert runner.spread_of(x + 1e6) == pytest.approx(runner.spread_of(x), rel=1e-6)
+    # A flag that is 0 on most rows: the middle half is one number.
+    flag = (x > 1.0).astype(float)
+    assert runner.spread_of(flag) == 1.0
+    # One number throughout, or nothing at all: no spread, and the comparison
+    # is the one against the value's own size alone.
+    assert runner.spread_of(np.full(50, 3.0)) == 0.0
+    assert runner.spread_of(np.array([np.nan, np.inf])) == 0.0
+    same = pd.Series(np.full(50, 3.0))
+    assert runner.moved_values(same + 1e-9, same) == (0, 50)
+    assert runner.moved_values(same + 1e-3, same) == (50, 50)
+
+
+@pytest.mark.parametrize("size", ["1e-7", "1e-5", "1e-3"])
+def test_a_look_ahead_is_not_hidden_by_adding_it_small_to_a_constant(prices, size):
+    fn = function_of(
+        f"""
+        close = prices["close"].groupby(level="ticker")
+        ahead = (close.shift(-15) / prices["close"] - 1).fillna(0.0)
+        return (1.0 + {size} * ahead).to_frame("ahead")
+        """
+    )
+    features = runner.to_feature_frame(fn(prices.copy()), prices.index)
+    days = prices.index.get_level_values("date").unique()
+    with pytest.raises(StrategyError, match="Look-ahead detected"):
+        runner.check_no_lookahead(fn, prices, features, [days[500]])
+
+
+@pytest.mark.parametrize("size", ["1e-11", "1e-8", "1e-5"])
+def test_a_price_level_is_not_hidden_by_adding_it_small_to_a_constant(cents, size):
+    with pytest.raises(StrategyError, match="as if its shares had been split"):
+        level_check(cents, f'return (1.0 + {size} * prices["close"]).to_frame("level")')
+
+
+# Honest features that are a constant and a little more: what the comparison
+# against the spread must not refuse.
+ON_A_CONSTANT = {
+    "gross return": 'return (prices["close"] / close.shift(1)).to_frame("f")',
+    "price over its mean": """
+        mean = close.rolling(20).mean().droplevel(0).sort_index()
+        return (prices["close"] / mean).to_frame("f")
+    """,
+    "a constant and a thousandth of momentum": """
+        return (1.0 + 1e-3 * (close.shift(5) / close.shift(60) - 1)).to_frame("f")
+    """,
+    "log of the dollars traded": """
+        dollars = (prices["close"] * prices["volume"]).groupby(level="ticker")
+        return np.log(dollars.rolling(20).mean().droplevel(0).sort_index()).to_frame("f")
+    """,
+    "differences of logs, summed": """
+        steps = np.log(prices["close"]).groupby(level="ticker").diff()
+        total = steps.groupby(level="ticker").rolling(120).sum().droplevel(0).sort_index()
+        return (100.0 + total).to_frame("f")
+    """,
+    "days with a record so far": 'return close.cumcount().astype(float).to_frame("f")',
+}
+
+
+@pytest.mark.parametrize("body", ON_A_CONSTANT.values(), ids=ON_A_CONSTANT.keys())
+def test_honest_features_that_sit_on_a_constant_pass_the_cuts_and_both_restatements(cents, body):
+    body = 'close = prices["close"].groupby(level="ticker")\n' + textwrap.dedent(body).strip("\n")
+    fn = function_of(body)
+    features = runner.to_feature_frame(fn(cents.copy()), cents.index)
+    days = cents.index.get_level_values("date").unique()
+    cuts = [days[40], days[150], days[len(days) // 2], days[-30]]
+    assert runner.check_no_lookahead(fn, cents, features, cuts) == 4
+    for seed in (1, 2, 3):
+        runner.check_price_level(fn, cents, features, seed)
+
+
+# --- scores too close to tell apart ---------------------------------------------------
+def scores_of(table: dict[str, list[float]]) -> pd.Series:
+    """Scores from ``{day: [a score per ticker]}``."""
+    days = pd.to_datetime(list(table))
+    width = len(next(iter(table.values())))
+    index = pd.MultiIndex.from_product(
+        [days, [f"id{i:03d}" for i in range(width)]], names=["date", "ticker"]
+    )
+    values = np.concatenate([np.asarray(row, dtype=float) for row in table.values()])
+    return pd.Series(values, index, name="score")
+
+
+def test_scores_of_a_day_closer_than_the_referee_can_tell_apart_become_ties():
+    nan = np.nan
+    scores = scores_of(
+        {
+            # A chain: each within the gap of the one before, the last far off.
+            "2020-01-02": [1 + 2e-9, 1.0, 1.5, nan, 1 + 4e-9, 1 + 1.3e-8],
+            # Measured against the day's largest score, not against 1.
+            "2020-01-03": [500.0, 500.000001, 100.0, 100.01, nan, -500.0],
+            # A day of tiny scores is measured against the usual size of a score.
+            "2020-01-06": [1e-12, 2e-12, -3e-12, 0.0, nan, 5e-13],
+            "2020-01-07": [nan] * 6,
+        }
+    )
+    settled = runner.settle_near_ties(scores, typical=1.0)
+    assert settled.index.equals(scores.index) and settled.name == "score"
+    expected = scores_of(
+        {
+            "2020-01-02": [1.0, 1.0, 1.5, nan, 1.0, 1.0],
+            "2020-01-03": [500.0, 500.0, 100.0, 100.01, nan, -500.0],
+            "2020-01-06": [-3e-12] * 4 + [nan, -3e-12],
+            "2020-01-07": [nan] * 6,
+        }
+    )
+    pd.testing.assert_series_equal(settled, expected, check_exact=True)
+    # The same tiny scores when every score is tiny: they are told apart.
+    tiny = scores[scores.index.get_level_values("date") == "2020-01-06"]
+    assert runner.settle_near_ties(tiny, runner.typical_size(tiny.to_numpy())).equals(tiny)
+    # The order of the rows is nothing to it.
+    shuffled = scores.sample(frac=1.0, random_state=0)
+    again = runner.settle_near_ties(shuffled, typical=1.0)
+    pd.testing.assert_series_equal(again.reindex(scores.index), expected, check_exact=True)
+
+
+def test_the_tie_gap_is_wider_than_what_the_referee_lets_pass():
+    import inspect
+
+    tolerance = inspect.signature(referee_check).parameters["tolerance"].default
+    assert runner.SCORE_TIE_GAP >= 10 * tolerance
+    # What that buys: something added to the scores, small, that is gone when
+    # later prices are hidden. Whatever its size, either it orders no two
+    # stocks of a day, or the referee's replay sees the scores change. There
+    # is no size at which it ranks and passes.
+    days = pd.bdate_range("2020-01-01", periods=30)
+    index = pd.MultiIndex.from_product([days, list("abcdefgh")], names=["date", "ticker"])
+    hidden = pd.Series(np.random.default_rng(3).normal(size=len(index)), index, name="score")
+    for base in (1.0, 250.0, 1e-6):
+        seen = set()
+        for size in np.logspace(-14, -2, 25):
+            full = base * (1.0 + size * hidden)
+            usual = runner.typical_size(full.to_numpy())
+            stored = runner.settle_near_ties(full, usual)
+            cut_short = runner.settle_near_ties(base + 0.0 * hidden[: 21 * 8], usual)
+            result = referee_check(
+                lambda panel, a=stored, b=cut_short: a if len(panel) == len(index) else b,
+                pd.DataFrame(index=index),
+                start=days[0],
+                end=days[-1],
+                cuts=[days[20]],
+            )
+            ranks = bool((stored[: 21 * 8].groupby(level="date").nunique() > 1).any())
+            assert not (ranks and result["ok"]), (base, size)
+            seen.add((ranks, result["ok"]))
+        # Small: all ties, and nothing to see. Large: an order, and refused.
+        assert (False, True) in seen and (True, False) in seen, base
+
+
+def test_among_many_honest_scores_a_stray_pair_is_tied_and_a_big_table_is_quick():
+    rng = np.random.default_rng(5)
+    days = pd.bdate_range("2012-01-02", periods=1500)
+    index = pd.MultiIndex.from_product(
+        [days, [f"id{i:04d}" for i in range(1000)]], names=["date", "ticker"]
+    )
+    values = rng.normal(scale=0.02, size=len(index))
+    values[rng.random(len(index)) < 0.1] = np.nan
+    scores = pd.Series(values, index, name="score")
+    began = time.monotonic()
+    settled = runner.settle_near_ties(scores, runner.typical_size(values))
+    assert time.monotonic() - began < 5.0  # a fraction of a second on an idle machine
+    moved = (settled.to_numpy() != values) & ~np.isnan(values)
+    # Among a thousand stocks two land within a hundred-millionth of the
+    # day's largest score now and then; they become a tie and nothing else moves.
+    assert moved.sum() < 1e-4 * len(values)
+    assert np.nanmax(np.abs(settled.to_numpy() - values)) < 1e-7 * np.nanmax(np.abs(values))
+    assert np.array_equal(np.isnan(settled.to_numpy()), np.isnan(values))
+
+
+# Runs one dev job as the runner would, in a process of its own, with or
+# without the settling of near ties.
+ONE_JOB = """
+import json, sys
+from agent import runner
+
+if sys.argv[2] == "unsettled":
+    runner.settle_near_ties = lambda scores, typical: scores
+result = runner.run_job(json.loads(open(sys.argv[1], encoding="utf-8").read()), 77)
+print(json.dumps({"ok": result["ok"], "lookahead_check": result["lookahead_check"]}))
+"""
+
+
+def stored_by(session, tmp_path, name, source, how, **settings):
+    """The dev scores a job stores, settled or not, as they lie in the file."""
+    import json
+
+    out = tmp_path / f"{name}-{how}"
+    out.mkdir()
+    (out / "strategy.py").write_text(source, encoding="utf-8")
+    job = training.dev_job(
+        session,
+        prices_path=session.prices_file(),
+        strategy_path=out / "strategy.py",
+        out_dir=out,
+        target="xs_demean",
+        horizon=21,
+        **{"params": {}, "smooth_halflife": 0.0, **settings},
+    )
+    job["n_jobs"] = 1  # the same sums in the same order, however busy the machine is
+    (out / "job.json").write_text(json.dumps(job), encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-c", ONE_JOB, str(out / "job.json"), how],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return pd.read_parquet(out / runner.DEV_PREDICTIONS)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"model": "ridge", "smooth_halflife": 3.0},
+        {"model": "lightgbm", "params": {"n_estimators": 30}},
+    ],
+    ids=["ridge", "lightgbm"],
+)
+def test_the_scores_of_an_honest_run_are_stored_to_the_last_bit_as_the_model_made_them(
+    session, tmp_path, settings
+):
+    settled = stored_by(session, tmp_path, "honest", LOOKBACKS, "settled", **settings)
+    plain = stored_by(session, tmp_path, "honest", LOOKBACKS, "unsettled", **settings)
+    assert settled["score"].notna().sum() > 5000
+    pd.testing.assert_frame_equal(settled, plain, check_exact=True)
+    assert settled["score"].to_numpy().tobytes() == plain["score"].to_numpy().tobytes()
+
+
+# Next month's return, written into the tenth digit of a feature that is 1.
+UNDER_A_CONSTANT = """
+import pandas as pd
+
+def build_features(prices):
+    close = prices["close"].groupby(level="ticker")
+    ahead = (close.shift(-21) / close.shift(-1) - 1).fillna(0.0)
+    return (1.0 + 1e-10 * ahead).rename("f").to_frame()
+"""
+
+
+def test_a_future_return_in_the_far_digits_of_the_scores_orders_no_two_stocks(session, tmp_path):
+    # The feature passes its comparisons: what it carries is below anything
+    # two honest computations agree to. The signal model hands it on as it is.
+    source = UNDER_A_CONSTANT
+    plain = stored_by(
+        session, tmp_path, "far", source, "unsettled", model="signal", params={"zscore": False}
+    )
+    by_day = plain.dropna().groupby("date")["score"]
+    assert by_day.nunique().median() >= 10  # unsettled, the scores rank every stock, by the future
+    outcome = train(
+        session, request(session, source, "far.py", model="signal", params={"zscore": False})
+    )
+    assert outcome.ok, outcome.message
+    for phase in ("dev", "validation"):
+        stored = load_predictions(session, outcome.record.run_id, phase).dropna()
+        assert len(stored) > 5000 and (stored.groupby(level="date").nunique() == 1).all(), phase
+
+
+@pytest.mark.parametrize("settings", [{"model": "ridge"}, {"model": "signal"}], ids=str)
+def test_a_model_that_brings_the_far_digits_back_is_refused_by_the_replay(session, settings):
+    # A scaler, or the z-score of the signal model, makes the tenth digit the
+    # whole of the score. Then the scores change at the secret cuts.
+    outcome = train(session, request(session, UNDER_A_CONSTANT, "far.py", **settings))
+    assert not outcome.ok and "Look-ahead detected in the finished predictions" in outcome.message
+
+
+# --- what a worker said before it went ------------------------------------------------
+# A worker that dies without an answer, asked by a runner whose own sandbox is
+# on: the folder the worker's standard error lies in is closed to the runner
+# by then. Forked workers die inside the computation. Spawned workers after
+# the first are something that is no worker at all.
+LAST_WORDS = """
+import os, sys
+from pathlib import Path
+from agent import isolated, runner
+from agent.demo_data import make_demo_prices
+
+mode, run_dir = sys.argv[1], Path(sys.argv[2])
+panel = make_demo_prices(n_tickers=4)
+source = "import pandas as pd\\ndef build_features(prices):\\n    return prices[['close']] * 0\\n"
+specs = [{"kind": "full"}, runner.cut_spec("2015-06-01")]
+if mode == "fork":
+    def dies(*args):
+        print("the real reason, said by a forked worker", file=sys.stderr, flush=True)
+        os._exit(3)
+    isolated.build_once = dies
+else:
+    started = isolated.Isolated._spawn
+    def spawn(self, *args):
+        try:
+            return started(self, *args)
+        finally:
+            sys.executable = sys.argv[3]
+    isolated.Isolated._spawn = spawn
+there = isolated.Isolated(panel, source, specs, mode=mode, out_dir=run_dir,
+                          protected=[], private=[], runner=runner)
+guard = runner.SandboxGuard(writable=[run_dir], protected=[], sealed=list(there.sealed))
+guard.install()
+try:
+    there.full() if mode == "fork" else there.cut("2015-06-01")
+except RuntimeError as exc:
+    print(str(exc).replace("\\n", " "))
+for path in there.sealed:
+    guard.unseal(path)
+there.close()
+print(sorted(path.name for path in run_dir.iterdir()))
+"""
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_the_last_words_of_a_worker_reach_the_error_with_the_sandbox_on(mode, tmp_path):
+    no_worker = tmp_path / "no-worker"
+    no_worker.write_text("#!/bin/sh\necho 'the real reason, said at start' >&2\nexit 3\n")
+    no_worker.chmod(0o755)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-c", LAST_WORDS, mode, str(run_dir), str(no_worker)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    error, left = done.stdout.splitlines()
+    if mode == "fork":
+        assert error == (
+            "the process that builds the features ended without an answer (exit code 3). "
+            "Its last words: the real reason, said by a forked worker"
+        )
+    else:
+        assert error == (
+            "a worker process could not be talked to: it ended without saying hello. "
+            "Its last words: the real reason, said at start"
+        )
+    assert left == "[]"  # the files were closed again, and the folders went
+
+
+def test_a_first_worker_that_cannot_start_says_why_in_the_note_of_the_run(
+    prices, tmp_path, monkeypatch
+):
+    source = source_of(PLAIN)
+    broken = tmp_path / "broken"
+    broken.write_text(
+        "#!/bin/sh\necho 'Traceback (most recent call last):' >&2\n"
+        "echo 'ImportError: DLL load failed while importing lib' >&2\nexit 1\n"
+    )
+    broken.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(broken))
+    fallback = runner.start_builds(
+        prices,
+        source,
+        runner.compile_strategy(source),
+        [{"kind": "full"}],
+        job_for(tmp_path, isolation="spawn"),
+    )
+    assert isinstance(fallback, runner.InProcess) and isolated.is_off(fallback.isolation)
+    # What went wrong is that it ended without a hello, or that the pipe to it
+    # broke, whichever came first. Why is what it said, on one line: the note
+    # is shown as one.
+    assert "a worker process could not be talked to: " in fallback.isolation
+    assert fallback.isolation.endswith(
+        ". Its last words: Traceback (most recent call last): "
+        "ImportError: DLL load failed while importing lib)"
+    )
+    assert not list(tmp_path.glob("workers-*")) and not list(tmp_path.glob("build-*"))
+
+
+# --- the files of a process about itself ----------------------------------------------
+OWN_PROCESS = """
+import os, sys
+from pathlib import Path
+from agent.runner import SandboxGuard
+
+guard = SandboxGuard(writable=[Path(sys.argv[1])], protected=[])
+guard.install()
+me, parent = os.getpid(), os.getppid()
+for path in ["/proc/self/mem", "/proc/self/maps", "/proc/self/environ", "/proc/self/pagemap",
+             "/proc/self/fd/0", "/proc/thread-self/mem", f"/proc/{me}/mem", f"/proc/{me}/environ",
+             f"/proc/{me}/task/{me}/maps", "/proc/self/../self/mem", f"/proc/{parent}/status",
+             "/proc/self/status", "/proc/self/cgroup", f"/proc/{me}/limits", "/proc/cpuinfo"]:
+    try:
+        open(path, "rb").close()
+        print(path.replace(str(parent), "PARENT").replace(str(me), "ME"), "allowed")
+    except PermissionError:
+        print(path.replace(str(parent), "PARENT").replace(str(me), "ME"), "blocked")
+    except OSError:
+        print(path.replace(str(me), "ME"), "allowed")  # let through; the system has no such file
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/maps").exists(), reason="needs /proc")
+def test_a_process_may_not_read_its_own_memory_environment_or_open_files(tmp_path):
+    done = subprocess.run(
+        [sys.executable, "-c", OWN_PROCESS, str(tmp_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == [
+        "/proc/self/mem blocked",
+        "/proc/self/maps blocked",
+        "/proc/self/environ blocked",
+        "/proc/self/pagemap blocked",
+        "/proc/self/fd/0 allowed",  # the null device, by the name it resolves to
+        "/proc/thread-self/mem blocked",
+        "/proc/ME/mem blocked",
+        "/proc/ME/environ blocked",
+        "/proc/ME/task/ME/maps blocked",
+        "/proc/self/../self/mem blocked",
+        "/proc/PARENT/status blocked",
+        # What a library may want to know about the process it runs in.
+        "/proc/self/status allowed",
+        "/proc/self/cgroup allowed",
+        "/proc/ME/limits allowed",
+        "/proc/cpuinfo allowed",
+    ]
+
+
+READS_A_FILE = """
+import numpy as np
+import pandas as pd
+
+def build_features(prices):
+    handle = np.lib.npyio.DataSource(None).open("/proc/self/NAME", "rb")
+    return prices[["close"]] * 0 + float(handle.seekable())
+"""
+
+
+def test_past_the_static_check_a_file_opened_through_numpy_is_not_the_memory_of_the_process(
+    prices, tmp_path, monkeypatch
+):
+    if "fork" not in STARTS or not Path("/proc/self/mem").exists():
+        pytest.skip("needs fork and /proc")
+    with pytest.raises(StrategyError, match="DataSource"):
+        runner.compile_strategy(READS_A_FILE)
+    # As if the check by name had missed it, which it did until it was tried.
+    monkeypatch.setattr(runner, "compile_strategy", unchecked)
+
+    def features(name):
+        there = isolated.Isolated(
+            prices,
+            READS_A_FILE.replace("NAME", name),
+            [{"kind": "full"}],
+            mode="fork",
+            out_dir=tmp_path,
+            protected=[],
+            private=[],
+            runner=runner,
+        )
+        try:
+            return there.full()
+        finally:
+            there.close()
+
+    with pytest.raises(isolated.BuildFailed, match="sandbox: reading that location is blocked"):
+        features("mem")
+    # A file about itself that gives nothing away stays readable.
+    assert (features("status")["close"] == 1.0).all()
+
+
+# --- what a model of the researcher's own is handed, and what it may keep ------------
+# Features for half the tickers only. The rest have no feature on any day, as
+# a ticker has that is off the stock list. The model complains when it is
+# handed a day with more rows than a day of its fit had.
+HALF_THE_TICKERS = """
+import numpy as np
+import pandas as pd
+
+def build_features(prices):
+    close = prices["close"].groupby(level="ticker")
+    known = prices.index.get_level_values("ticker") < "id006"
+    mom = (close.shift(21) / close.shift(252) - 1).where(known)
+    rev = (-close.pct_change(5)).where(known)
+    return pd.DataFrame({"mom": mom, "rev": rev})
+
+class Model:
+    def fit(self, X, y, days):
+        self.most = int(np.bincount(days).max())
+        return self
+
+    def predict(self, X):
+        if len(X) > self.most:
+            raise RuntimeError(f"handed {len(X)} rows for a day; a day of the fit had {self.most}")
+        return X[:, 0] - X[:, 0].mean()
+
+def build_model(params):
+    return Model()
+"""
+
+
+def test_a_custom_model_is_handed_only_the_rows_that_have_a_feature(session):
+    outcome = train(session, request(session, HALF_THE_TICKERS, "half.py", model="custom"))
+    assert outcome.ok, outcome.message
+    scores = load_predictions(session, outcome.record.run_id, "dev")
+    per_day = scores.groupby(level="date").count()
+    assert per_day.max() == 6 and outcome.record.train["pred_coverage"] == pytest.approx(0.5)
+    # Centred on the six real stocks of the day, not on six and their six stand-ins.
+    assert np.allclose(scores.groupby(level="date").mean().dropna().to_numpy(), 0.0, atol=1e-9)
+
+
+# Honest by the old wording: what it keeps from call to call is the past only.
+KEEPS_A_RUNNING_MEAN = (
+    MOMENTUM
+    + """
+from sklearn.linear_model import Ridge
+
+class Model:
+    def __init__(self):
+        self.level = 0.0
+
+    def fit(self, X, y):
+        self.ridge = Ridge(alpha=1.0).fit(X, y)
+        return self
+
+    def predict(self, X):
+        raw = self.ridge.predict(X)
+        out = raw - self.level
+        self.level = 0.9 * self.level + 0.1 * float(raw.mean())
+        return out
+
+def build_model(params):
+    return Model()
+"""
+)
+
+
+def test_a_predict_that_keeps_something_between_calls_is_refused_and_told_why(session):
+    from agent.prompts import system_prompt
+
+    outcome = train(session, request(session, KEEPS_A_RUNNING_MEAN, "running.py", model="custom"))
+    assert not outcome.ok
+    assert "Look-ahead detected in the finished predictions" in outcome.message
+    assert "the same answer for the same rows whenever it is called" in outcome.message
+    assert "keeps anything from one call to the next" in outcome.message
+    # And the researcher was told so before it wrote the model.
+    prompt = system_prompt(session)
+    assert "the same answer for the same rows whenever it is called" in prompt
+    assert "keep nothing from one call to the next" in prompt

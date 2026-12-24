@@ -17,7 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 # scipy and quantstats are only used by tests that cross-check the referee's numbers.
-dev = ["pytest>=8", "ruff>=0.6", "scipy>=1.11", "quantstats>=0.0.86"]
+# pytest-xdist runs the tests on several cores at once (python -m pytest tests -n 4).
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.6", "scipy>=1.11", "quantstats>=0.0.86"]
 # What the research agent (agent/) needs on top of the data layer and referee.
 # claude-agent-sdk bundles the Claude Code binary that runs the agent loop.
 agent = [

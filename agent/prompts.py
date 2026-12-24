@@ -404,9 +404,12 @@ given days: for each row the number of its day, counted from 0 at the start of t
 rows of one day share a number and later days have larger ones. A loss that works within the day \
 (correlation or ranking across the day's stocks) needs that, and so does holding out days.
   - predict(X) returns one score per row. The harness calls it once for each day, in date \
-order, with the rows of that day only, so whatever it works out across its rows is across the \
-stocks of one day. What the scores need from more than a day (a scale, a mean) has to be measured \
-in fit and kept.
+order, with the rows of that day only (the stocks that have at least one feature that day), so \
+whatever it works out across its rows is across the stocks of one day. It must give the same \
+answer for the same rows whenever it is called, and keep nothing from one call to the next: no \
+running mean, no counter, no cache, no random draw. The look-ahead check calls predict again on \
+the fitted model and refuses the run if any score comes out different. What the scores need from \
+more than a day (a scale, a mean) has to be measured in fit and left unchanged after it.
   - To stop early or to tune itself, a model holds out the LAST days of its window, with a gap \
 at least as long as the label horizon before them. Never random rows (early_stopping=True in \
 sklearn does that): neighbouring rows share days and overlapping labels, so a random holdout \

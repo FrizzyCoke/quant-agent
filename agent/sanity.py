@@ -1716,6 +1716,11 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on.
+    from data.edgar import plain_output
+
+    plain_output()
     models = tuple(m.strip() for m in args.models.split(",") if m.strip())
     unknown = sorted(set(models) - set(MODEL_CHOICES))
     if unknown:

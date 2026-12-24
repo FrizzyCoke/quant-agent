@@ -10,6 +10,7 @@ attract many records, the same person filing again exactly a window later.
 
 from __future__ import annotations
 
+import datetime
 import itertools
 import math
 
@@ -21,10 +22,30 @@ from data import events as E
 
 OTHER_KINDS = [kind for kind in E.EVENT_KINDS if kind != E.EARNINGS]
 NAN = math.nan
+# The federal holidays of the years the random tables lie in, on the days they were
+# observed, copied from the government's own list: the SEC takes no filings on them.
+FEDERAL_HOLIDAYS = {
+    datetime.date.fromisoformat(day)
+    for day in (
+        "2020-01-01 2020-01-20 2020-02-17 2020-05-25 2020-07-03 2020-09-07 2020-10-12 "
+        "2020-11-11 2020-11-26 2020-12-25 2021-01-01 2021-01-18 2021-02-15 2021-05-31 "
+        "2021-06-18 2021-07-05 2021-09-06 2021-10-11 2021-11-11 2021-11-25 2021-12-24 "
+        "2021-12-31"
+    ).split()
+}
 
 
 def ordinal(stamp) -> int:
     return pd.Timestamp(stamp).normalize().toordinal()
+
+
+def next_filing_day(day: int) -> int:
+    """The first day after ``day`` that is neither a weekend nor a federal holiday."""
+    while True:
+        day += 1
+        date = datetime.date.fromordinal(day)
+        if date.weekday() < 5 and date not in FEDERAL_HOLIDAYS:
+            return day
 
 
 def reference(prices, filings, trades, groups=None, filings_cover=None, trades_cover=None):
@@ -107,7 +128,10 @@ def reference(prices, filings, trades, groups=None, filings_cover=None, trades_c
             return False
         if cover.tickers is not None and ticker not in cover.tickers:
             return True
-        return cover.until is not None and day > ordinal(cover.until) + 1
+        # The source has every filing up to ``until``. A row counts the filings
+        # made before its day, so it lacks none while no day with filings lies
+        # between the two.
+        return cover.until is not None and day > next_filing_day(ordinal(cover.until))
 
     out: dict[str, list[float]] = {name: [] for name in E.COLUMNS}
     for day, ticker in rows:

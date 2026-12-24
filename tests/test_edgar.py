@@ -14,6 +14,7 @@ import random
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -782,6 +783,30 @@ def test_jobs_under_way_are_told_to_give_up_before_they_are_waited_for():
     halted.clear()
     assert sorted(edgar._parallel(lambda job: job, list(range(8)), 2, halted.set)) == list(range(8))
     assert not halted.is_set()
+
+
+def test_jobs_that_finish_together_are_handed_over_in_the_order_they_were_given(monkeypatch):
+    """On a busy machine a failed job and the next one are both done when the results are read."""
+    waited = edgar.wait
+
+    def held_up(pending, return_when):
+        time.sleep(0.02)  # the thread has time to finish everything it was given
+        return waited(pending, return_when=return_when)
+
+    monkeypatch.setattr(edgar, "wait", held_up)
+
+    def work(job: int) -> int:
+        if job == failing:
+            raise ValueError(job)
+        return job
+
+    for failing in range(3, 11):
+        got = []
+        with pytest.raises(ValueError):
+            for result in edgar._parallel(work, list(range(14)), 1):
+                got.append(result)
+        # Everything before the failure and nothing after it.
+        assert got == list(range(failing))
 
 
 def test_a_refusal_by_the_sec_stops_the_download(archive):

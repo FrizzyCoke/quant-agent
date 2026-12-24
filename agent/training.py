@@ -55,18 +55,56 @@ PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 # whether those processes are behind a problem, and "off" gives up a guard.
 ISOLATION_ENV_VAR = "QUANT_AGENT_ISOLATION"
 
-# The strategy subprocess gets a minimal environment: no API keys.
+# The strategy subprocess gets a minimal environment: no API keys. Every name
+# here holds a folder, a search path or a setting of the machine, never a
+# secret.
 _ENV_ALLOWLIST = (
     "PATH",
-    "SYSTEMROOT",
     "LANG",
     "LC_ALL",
     "HOME",
-    "USERPROFILE",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
+    # Where packages installed for one user live (`pip install --user`, and
+    # pip's "Defaulting to user installation"). Python works the folder out
+    # from PYTHONUSERBASE when it is set, on Windows otherwise from APPDATA,
+    # and the Python of the Microsoft Store keeps its packages under
+    # LOCALAPPDATA. Without them the child looks in the wrong place and
+    # `python -m agent.runner` ends with ModuleNotFoundError for numpy.
+    "PYTHONUSERBASE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    # Windows. SYSTEMROOT and WINDIR: without them the system's own libraries
+    # are not found (sockets, random numbers, and the DLLs numpy, lightgbm
+    # and torch load). USERPROFILE, or HOMEDRIVE with HOMEPATH, is the home
+    # folder. COMSPEC and PATHEXT are what Python needs to start a system
+    # command, which a library may do while it is imported.
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "COMSPEC",
+    "PATHEXT",
+    # What the machine is, where a library reads it from the environment:
+    # `platform.machine()` on Windows, and numexpr (which pandas uses when it
+    # is installed) counts the processors from it and takes one if it is gone.
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "NUMBER_OF_PROCESSORS",
+    # Where torch on Windows looks for NVIDIA's libraries next to its own.
+    "PROGRAMFILES",
+    # A conda Python on Windows finds the DLLs of its packages through PATH
+    # only when this says so.
+    "CONDA_DLL_SEARCH_MODIFICATION_ENABLE",
+    # Set by people whose conda environment has two copies of Intel's OpenMP
+    # library (numpy's and torch's, typically): without it the process that
+    # loads both stops with "OMP: Error #15". The child loads what the
+    # parent loads, so it needs the same permission.
+    "KMP_DUPLICATE_LIB_OK",
     # Which graphics cards PyTorch may use, for a custom model that asks for one.
     "CUDA_VISIBLE_DEVICES",
 )
@@ -258,6 +296,28 @@ CUT_SHORT = (
     "cut short: the search was stopped while this run was training. Nothing is known to be "
     "wrong with the configuration; train it again to get its result"
 )
+# How a phase ended, as this side saw it: the keys of a phase's result that
+# say a stop ended its process, or that it ran out of time. Only
+# ``_run_phase`` sets them. Everything else in a result was written by a
+# process that ran strategy code, and an error text there is that code's own
+# words (it can raise an error of any name with any message, the text of
+# ``CUT_SHORT`` included). So whoever needs to know how a phase ended asks
+# ``was_cut_short`` or ``ran_out_of_time``, and never reads it from a text.
+CUT_SHORT_KEY = "cut_short"
+TIMED_OUT_KEY = "timed_out"
+_PARENT_KEYS = (CUT_SHORT_KEY, TIMED_OUT_KEY)
+# A result file larger than this was not written by the runner.
+MAX_RESULT_BYTES = 20_000_000
+
+
+def was_cut_short(result: dict[str, Any]) -> bool:
+    """Whether a stop ended the process of this phase (``_run_phase`` said so)."""
+    return result.get(CUT_SHORT_KEY) is True
+
+
+def ran_out_of_time(result: dict[str, Any]) -> bool:
+    """Whether the process of this phase was ended for taking too long."""
+    return result.get(TIMED_OUT_KEY) is True
 
 
 # Whether training processes are started out of reach of Ctrl+C. Off, a
@@ -385,7 +445,9 @@ def _launch(
 def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str, Any], float]:
     """Run one phase of a training run in its own process. Returns (result, seconds).
 
-    The result always has ``ok``; when that is False it has ``error`` too.
+    The result always has ``ok``; when that is False it has ``error`` too. It
+    always has ``CUT_SHORT_KEY`` and ``TIMED_OUT_KEY``, set here from what
+    this side saw happen to the process, whatever the result file said.
     """
     out_dir = Path(job["out_dir"])
     tmp_dir = out_dir / "tmp"
@@ -401,23 +463,45 @@ def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str
         shutil.rmtree(tmp_dir, ignore_errors=True)
     duration = round(time.monotonic() - started, 1)
 
+    timed_out = code is None and not cut_short
     result: dict[str, Any] = {}
-    result_path = out_dir / "result.json"
     if cut_short:
         # Whatever it had written is not a result: it was ended from outside.
         result = {"ok": False, "error": CUT_SHORT}
-    elif code is None:
+    elif timed_out:
         result = {"ok": False, "error": f"training timed out after {timeout_s}s"}
-    elif result_path.is_file():
-        try:
-            loaded = json.loads(result_path.read_text(encoding="utf-8"))
-            result = loaded if isinstance(loaded, dict) else {}
-        except json.JSONDecodeError:
-            result = {}
+    else:
+        result = _read_result(out_dir / "result.json")
     if not result:
         message = f"the training process exited with code {code} and no result. {stderr_tail}"
         result = {"ok": False, "error": message.strip()}
+    # Last, so that nothing the file held under these names survives.
+    result[CUT_SHORT_KEY] = cut_short
+    result[TIMED_OUT_KEY] = timed_out
     return result, duration
+
+
+def _read_result(path: Path) -> dict[str, Any]:
+    """What the runner wrote as its result, or nothing when that cannot be read. Never raises.
+
+    The folder was writable for strategy code. Should the runner die before
+    it writes its result, whatever that code left under the name is what is
+    found here: a link, a file too large to hold, bytes that are not text, or
+    brackets nested too deep to parse. None of it may stop the caller with an
+    error, which after the validation phase would be a message from that
+    phase to the researcher.
+    """
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RESULT_BYTES:
+            return {}
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError, MemoryError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    for key in _PARENT_KEYS:
+        loaded.pop(key, None)
+    return loaded
 
 
 # What is kept, for the human, from the phase that scores validation.
@@ -447,11 +531,13 @@ def _validation_phase(
     directory. On success the scores are moved up beside the dev scores. On
     failure there are none, the run cannot be shortlisted, and the report
     says why. The return value is for the log and the report; the researcher
-    is never shown it.
+    is never shown it. ``CUT_SHORT_KEY`` is in it, and true, only when this
+    side saw a stop end the phase: ``train`` goes by that key alone.
     """
     run_dir = Path(dev_job["out_dir"])
     work = run_dir / VALIDATION_WORK_DIR
     final = run_dir / VALIDATION_PREDICTIONS
+    result: dict[str, Any] = {}
     try:
         shutil.rmtree(work, ignore_errors=True)
         final.unlink(missing_ok=True)
@@ -475,10 +561,22 @@ def _validation_phase(
             error = str(result.get("error") or "no validation scores were produced")
             summary = {"ok": False, "error": error[:1000]}
         summary["duration_s"] = duration
-    except OSError as exc:
-        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        # What goes into the log has to be writable there. If it is not, the
+        # log would refuse the whole run after its dev phase was done.
+        json.dumps({"run": {"train": {"validation_fit": summary}}}, default=str)
+    except Exception as exc:
+        # Not only a failed file operation: anything that went wrong here
+        # went wrong after strategy code had seen validation prices, and an
+        # error that left this function would be shown to the researcher in
+        # place of "Trained".
+        summary = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:1000]}"}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    # Set from what ``_run_phase`` saw happen to the process. No other key of
+    # the summary can have these names: the ones copied above are a fixed list.
+    for key in _PARENT_KEYS:
+        if result.get(key) is True:
+            summary[key] = True
     return summary
 
 
@@ -647,9 +745,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
             error += "\n" + str(result["traceback"])
         error = error[:3000]
 
-    train_info = {
-        k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
-    }
+    left_out = ("ok", "error", "traceback", "error_type", *_PARENT_KEYS)
+    train_info = {k: v for k, v in result.items() if k not in left_out}
     train_info["duration_s"] = duration
     _warn_if_not_isolated(train_info.get("isolation"))
     # How the hidden ids were dealt out, for whoever fits this run again.
@@ -660,11 +757,14 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         # the shortlist and the human's report. It is not part of the outcome
         # returned below, which the researcher reads.
         train_info["validation_fit"] = _validation_phase(job, source, cfg.train_timeout_s, seed)
-        if train_info["validation_fit"].get("error") == CUT_SHORT:
+        if was_cut_short(train_info["validation_fit"]):
             # A stop ended the second phase. Kept as trained, the run could
             # never be shortlisted (it has no validation scores) and never be
             # trained again (it would be answered from the log as a repeat).
-            # So the whole run counts as cut short.
+            # So the whole run counts as cut short. This is decided by what
+            # the harness did, never by the phase's error text: that text is
+            # the strategy code's, and a run that failed or passed according
+            # to it would tell the researcher something about validation.
             ok, error = False, CUT_SHORT
     session.log.append(
         "run",
@@ -854,6 +954,8 @@ def ensure_baseline(session: Session) -> RunRecord | None:
 __all__ = [
     "BASELINE_FILE",
     "CUT_SHORT",
+    "CUT_SHORT_KEY",
+    "TIMED_OUT_KEY",
     "RequestError",
     "StrategyError",
     "TrainOutcome",
@@ -864,10 +966,12 @@ __all__ = [
     "evaluate_run",
     "load_predictions",
     "prediction_similarity",
+    "ran_out_of_time",
     "resolve_in_sandbox",
     "shield_from_console",
     "stop_training",
     "train",
     "training_in_flight",
     "validate_run",
+    "was_cut_short",
 ]

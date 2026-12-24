@@ -512,6 +512,8 @@ def test_a_file_that_ends_before_the_prices_leaves_blanks_and_says_so(built):
     # The sector does not come from these files.
     assert np.isfinite(value(panel, "2024-02-14", "BIG0", "sector"))
     assert set(summary["out_of_date"]) == {"events", "insiders"}
+    # The last day is blank as well, which the same two warnings say.
+    assert set(summary["blank_on_the_last_day"]) == {"events", "insiders"}
     printed = SE.format_events_summary(summary)
     assert printed.count("WARNING") == 2 and "Download the table again" in printed
 
@@ -526,10 +528,52 @@ def test_files_as_fresh_as_the_prices_raise_no_warning(tmp_path, prices):
         [*INSIDER_ROWS, insider("BIG1", recent, "EVE E", "D", recent, "NA", "A", 5, None, None)],
     )
     panel, summary = SE.build_events(tmp_path, prices)
-    assert summary["out_of_date"] == {}
+    assert summary["out_of_date"] == {} and summary["blank_on_the_last_day"] == {}
     assert "WARNING" not in SE.format_events_summary(summary)
     assert np.isfinite(value(panel, last.date().isoformat(), "BIG0", "filings_90d"))
     assert np.isfinite(value(panel, last.date().isoformat(), "BIG0", "insider_buyers_90d"))
+
+
+def files_that_end_on(directory: Path, day: str) -> Path:
+    """Raw files whose events and insiders tables end with what was filed on ``day``."""
+    price_tables(directory)
+    write_events(directory, [*EVENT_ROWS, ("BIG0", day, "22|91"), ("BIG1", day, "52")])
+    write_insiders(
+        directory,
+        [*INSIDER_ROWS, insider("BIG0", day, "ANN A", "D", day, "NA", "P", 100, 60.0, 6000)],
+    )
+    return directory
+
+
+def test_after_a_weekend_the_last_day_of_the_prices_is_not_blank(tmp_path, prices):
+    """Prices through Monday, filings through Friday: what daily predictions are made from."""
+    # 2024-06-21 is a Friday.
+    raw = files_that_end_on(tmp_path, "2024-06-21")
+    panel, summary = SE.build_events(raw, prices.loc[: pd.Timestamp("2024-06-24")])
+    assert value(panel, "2024-06-24", "BIG1", "days_since_officer_change") == 3
+    assert value(panel, "2024-06-24", "BIG1", "filings_90d") == 1
+    assert value(panel, "2024-06-24", "BIG0", "insider_buyers_90d") == 1
+    assert value(panel, "2024-06-24", "BIG0", "insider_buy_usd_90d") == 6000
+    assert value(panel, "2024-06-24", "BIG1", "insider_buyers_90d") == 0
+    assert summary["blank_on_the_last_day"] == {} and summary["out_of_date"] == {}
+    assert "WARNING" not in SE.format_events_summary(summary)
+
+
+def test_a_last_day_without_a_value_from_a_table_is_a_warning(tmp_path, prices):
+    """Too few days behind to count as out of date, and the day that matters is blank."""
+    raw = files_that_end_on(tmp_path, "2024-06-21")
+    # Through Tuesday: its row would need Monday's filings, which the files lack.
+    panel, summary = SE.build_events(raw, prices.loc[: pd.Timestamp("2024-06-25")])
+    dated = [*E.FILING_COLUMNS, *E.TRADE_COLUMNS]
+    assert panel.loc[pd.Timestamp("2024-06-25") :, dated].isna().all().all()
+    assert np.isfinite(value(panel, "2024-06-24", "BIG0", "filings_90d"))
+    assert summary["out_of_date"] == {}
+    assert summary["blank_on_the_last_day"] == {"events": 4, "insiders": 4}
+    printed = SE.format_events_summary(summary)
+    assert printed.count("WARNING") == 2
+    assert "every column made from the 'events' file is blank on the last day" in printed
+    assert "every column made from the 'insiders' file is blank on the last day" in printed
+    assert "4 days before the prices do" in printed and "--add-events" in printed
 
 
 def test_the_check_cuts_history_on_days_with_filings(built):

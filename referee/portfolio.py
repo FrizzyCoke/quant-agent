@@ -47,6 +47,13 @@ RISKS = ("none", "inverse_vol")
 SIDE_BUDGETS = {"long_short": (0.5, 0.5), "long_only": (1.0, 0.0)}
 # The largest share of the ranking one side may hold.
 MAX_HOLD = {"long_short": 0.5, "long_only": 1.0}
+# The smallest ``max_weight`` that is taken. A book whose every position is
+# at the cap is invested to the cap times the number of names it holds, so a
+# cap below this could only fill a buy-only book of more than 10,000 names:
+# more stocks than any list here has. Anything smaller is a slip of the pen
+# (0.0001 for 1%), and would give a book that is all but empty, whose returns
+# are too small for a Sharpe ratio to be computed from.
+MIN_MAX_WEIGHT = 1e-4
 MAX_REBALANCE_EVERY = 63  # trading days, about a quarter
 MAX_BAND = 1.0  # one whole average position
 # ``risk="inverse_vol"``: a stock's volatility is the standard deviation of
@@ -76,7 +83,8 @@ RULE_HELP = {
     "higher) or score (more in the names whose score stands out further)",
     "risk": "none, or inverse_vol (calmer stocks get more, by their volatility over the last "
     f"{VOL_WINDOW} days)",
-    "max_weight": "the most of the capital one name may take, or none",
+    "max_weight": "the most of the capital one name may take, or none; a book holds at most "
+    "this times its number of names, and the rest stays in cash",
     "rebalance_every": "trading days between two looks at the ranking; 1 is every day",
     "band": "a position is left alone while it is within this many average positions of its "
     "target; 0 trades every difference",
@@ -92,7 +100,7 @@ def _number(value: Any, name: str) -> float:
     return value
 
 
-def check_rules(rules: Any) -> dict[str, Any]:
+def check_rules(rules: Any, to_trade: bool = False) -> dict[str, Any]:
     """Validate trade rules and return them complete, every key filled in.
 
     Keys left out take the plainest value: a long-short book, half of the
@@ -100,6 +108,12 @@ def check_rules(rules: Any) -> dict[str, Any]:
     risk scaling, no cap, a trade every day and no band. With every key left
     out that is the engine's own book. Raises ValueError with a message that
     says what to change.
+
+    ``to_trade`` is for rules that are being asked for, or that a book is
+    about to be built with: a ``max_weight`` below ``MIN_MAX_WEIGHT`` is then
+    refused too. Without it the rules are only read (to describe a run, to
+    compare it with another), and a run that was made with such a cap before
+    it was refused can still be read.
     """
     if not isinstance(rules, dict):
         raise ValueError("trade rules must be an object")
@@ -137,6 +151,13 @@ def check_rules(rules: Any) -> dict[str, Any]:
             raise ValueError(
                 "max_weight must be above 0 and at most 1 (a share of the capital), "
                 f"got {max_weight:g}"
+            )
+        if to_trade and max_weight < MIN_MAX_WEIGHT:
+            raise ValueError(
+                f"max_weight must be at least {MIN_MAX_WEIGHT:g} (a share of the capital: "
+                f"0.05 is 5% in one name), got {max_weight:g}. A book holds no more than the "
+                "cap times its number of names, so a cap this small leaves nearly all of the "
+                "capital in cash whatever is held"
             )
         if max_weight >= max(SIDE_BUDGETS[side]):
             max_weight = None  # as much as a whole side: no cap at all
@@ -365,7 +386,7 @@ def build_book(
     furthest a long-short book stood from having as much short as long
     (``largest_tilt``), and the largest single position on any day.
     """
-    rules = check_rules(rules)
+    rules = check_rules(rules, to_trade=True)
     long_budget, short_budget = SIDE_BUDGETS[rules["side"]]
     every, band, cap = rules["rebalance_every"], rules["band"], rules["max_weight"]
     two_sided = short_budget > 0

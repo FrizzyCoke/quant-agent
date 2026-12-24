@@ -196,10 +196,34 @@ def _unquoted(value: str) -> str:
     return re.split(r"\s#", value, maxsplit=1)[0].strip()
 
 
+def _env_text(path: Path) -> str:
+    """The text of a .env file, in whichever of the ways Windows writes one.
+
+    ``echo NAME=value > .env`` in Windows PowerShell 5.1 writes UTF-16 with a
+    byte order mark, and PowerShell 7 and some editors put a byte order mark
+    in front of UTF-8. Read as plain UTF-8, the first cannot be read at all
+    and the second hides the name on the first line, and either way the run
+    would say that there is no key. ``data.sharadar.read_key`` reads its key
+    the same way.
+    """
+    raw = path.read_bytes()
+    # UTF-16 says so with its first two bytes, or (without them) shows by the
+    # zero byte it puts next to every plain letter.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
+        return raw.decode("utf-16", errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # The machine's own code page (``Set-Content`` in PowerShell 5.1).
+        # Letters, digits and signs, which is all a name or a key is made of,
+        # are the same bytes in every one of them.
+        return raw.decode("latin-1")
+
+
 def read_env_file(path: Path) -> dict[str, str]:
     """``NAME=value`` lines of a .env file. Comments and blank lines are skipped."""
     found: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in _env_text(path).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -254,6 +278,8 @@ def describe_api_key(source: str, file: Path | None) -> str:
         return f"API key: from {file}"
     return (
         f"API key: none found. {API_KEY_VAR} is not set and there is no key in "
-        f"{DEFAULT_ENV_FILE} (copy .env.example to .env and put the key there). The session "
-        "will use the login Claude Code has on this machine, or fail if it has none."
+        f"{DEFAULT_ENV_FILE}. The session will use the login Claude Code has on this machine "
+        "(with a Claude subscription that is how it is meant to be, and there is nothing to "
+        "do), or fail at its first call if there is no login. To pay per token with an API "
+        "key instead, copy .env.example to .env and put the key there."
     )

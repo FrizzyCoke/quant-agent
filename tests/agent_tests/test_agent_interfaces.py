@@ -1,11 +1,20 @@
 """The adapter around the data layer and the referee."""
 
+import importlib
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
 import data.seal
-from agent.demo_data import make_demo_prices
+from agent.column_groups import SPECS
+from agent.demo_data import (
+    make_demo_announcements,
+    make_demo_events,
+    make_demo_fundamentals,
+    make_demo_prices,
+)
 from agent.interfaces import (
     BackendError,
     SealedTestError,
@@ -203,3 +212,114 @@ def test_without_a_price_cache_the_loader_says_what_to_do(monkeypatch, tmp_path)
     assert not backend.synthetic
     with pytest.raises(FileNotFoundError, match=r"data\.download"):
         backend.load_prices()
+
+
+# --- what a message tells the reader to run ------------------------------------------------
+SAVE = {
+    "fundamentals": (make_demo_fundamentals, store.save_fundamentals),
+    "events": (make_demo_events, store.save_events),
+    "announcements": (make_demo_announcements, store.save_announcements),
+}
+
+
+@pytest.fixture
+def real_cache(tmp_path, monkeypatch):
+    """A price cache that is not the demo's, without any table next to the prices."""
+    directory = tmp_path / "cache"
+    store.save_prices(make_demo_prices(n_tickers=12), directory)
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(directory))
+    return directory
+
+
+def for_other_prices(key: str, directory) -> None:
+    """Put the table of a group into the cache, built for prices that end earlier."""
+    prices = make_demo_prices(n_tickers=12)
+    make, save = SAVE[key]
+    save(
+        make(prices[prices.index.get_level_values("date") < "2019-01-01"], n_tickers=12), directory
+    )
+
+
+@pytest.mark.parametrize("key", list(SPECS))
+def test_every_command_a_message_names_is_one_its_module_accepts(
+    key, tmp_path, monkeypatch, capsys
+):
+    """A wrong flag ends in the parser's usage text, not in what the reader was promised."""
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(tmp_path / "no_cache"))
+    spec = SPECS[key]
+    for command in (spec.build, spec.rebuild):
+        python, dash_m, module, *flags = command.split()
+        assert (python, dash_m) == ("python", "-m")
+        # Kept away from the repository's own folders, and from the network.
+        if module == "data.sharadar":
+            flags += ["--skip-download", "--raw-dir", str(tmp_path)]
+        else:
+            flags += ["--raw", str(tmp_path), "--archive", str(tmp_path / "archive.sqlite")]
+        # The parser leaves with SystemExit on a flag it does not know. With
+        # no cache to work on, the command itself says so and returns 2.
+        assert importlib.import_module(module).main(flags) == 2
+        assert "There is no Sharadar price cache" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", list(SPECS))
+def test_a_missing_or_outdated_group_names_its_own_source_and_command(key, real_cache):
+    spec = SPECS[key]
+    backend = load_backend()
+    with pytest.raises(BackendError) as caught:
+        backend.load_prices(groups=(key,))
+    said = str(caught.value)
+    assert f"They are built from {spec.built_from}: `{spec.build}`." in said
+    assert ("Sharadar" in said) == (key != "announcements")
+
+    for_other_prices(key, real_cache)
+    with pytest.raises(BackendError, match="built for other prices") as caught:
+        load_backend().load_prices(groups=(key,))
+    assert str(caught.value).endswith(f"Build them again: `{spec.rebuild}`.")
+    assert ("--skip-download" in str(caught.value)) == (key != "announcements")
+
+
+@pytest.mark.parametrize("key", ["fundamentals", "events"])
+def test_for_daily_predictions_the_way_out_is_the_update_not_the_research_cache(key, real_cache):
+    """The cache predictions are made from is filled by --update; --add-... acts on another."""
+    spec = SPECS[key]
+    backend = load_backend(with_recent=True)
+    for read in (backend.load_recent_prices, backend.load_prices):
+        with pytest.raises(BackendError) as caught:
+            read(groups=(key,))
+        said = str(caught.value)
+        assert "has none" in said
+        assert "run `python -m agent.predict --workdir <workdir> --update` again" in said
+        # The command of the research cache comes only with the folder it must be pointed at.
+        assert f"`{spec.build}` with {store.DATA_DIR_ENV_VAR} set to that folder" in said
+        assert "Build them again" not in said and "They are built" not in said
+
+    for_other_prices(key, real_cache)
+    backend = load_backend(with_recent=True)
+    for read in (backend.load_recent_prices, backend.load_prices):
+        with pytest.raises(BackendError, match="built for other prices") as caught:
+            read(groups=(key,))
+        assert "agent.predict --workdir <workdir> --update` again" in str(caught.value)
+
+
+def test_the_rebuild_of_an_unfinished_cache_names_the_list_it_was_built_with(tmp_path, monkeypatch):
+    """Without them the loader builds its default list: other stocks than the cache has."""
+    directory = tmp_path / "cache"
+    prices = make_demo_prices(n_tickers=12)
+    store.save_prices(prices.assign(**{store.DOLLAR_VOLUME_COLUMN: 1e8}), directory)
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(directory))
+    built_with = {"start": "2012-01-01", "universe_size": 300, "watchlist_size": 450}
+    (directory / store.META_FILE).write_text(json.dumps({"source": "Sharadar", **built_with}))
+    with pytest.raises(BackendError, match="unfinished version of the loader") as caught:
+        load_backend()
+    assert (
+        "`python -m data.sharadar --skip-download --start 2012-01-01 --size 300 --watchlist 450`"
+        in str(caught.value)
+    )
+
+    # A cache that does not record them: the reader is told to repeat them.
+    (directory / store.META_FILE).write_text(json.dumps({"source": "Sharadar"}))
+    with pytest.raises(BackendError, match="unfinished version of the loader") as caught:
+        load_backend()
+    said = str(caught.value)
+    assert "with the --start, --size and --watchlist the cache was built with" in said
+    assert "--size None" not in said

@@ -1137,6 +1137,11 @@ def main(argv: list[str] | None = None) -> int:
     remove = commands.add_parser("remove", help="Take a workspace out of the library.")
     remove.add_argument("name", help="Its folder name, or its id as `show` prints it.")
     args = parser.parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on.
+    from data.edgar import plain_output
+
+    plain_output()
 
     try:
         memory_dir = _memory_dir(args.memory_dir, args.settings)

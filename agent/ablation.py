@@ -1690,6 +1690,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on.
+    from data.edgar import plain_output
+
+    plain_output()
     only = [name.strip() for name in (args.only or "").split(",") if name.strip()] or None
     unknown = sorted(set(only or ()) - set(part_choices()))
     if unknown:

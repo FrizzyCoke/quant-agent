@@ -63,7 +63,15 @@ from .config import (
 )
 from .hooks import GuardPolicy, make_pre_tool_use_hook, make_stop_hook
 from .interfaces import BackendError
-from .keepgoing import clear_history, mark_finished, request_stop, search_is_running
+from .keepgoing import (
+    clear_history,
+    close_open_round,
+    mark_finished,
+    request_stop,
+    search_is_running,
+    shown,
+    unfinished_search,
+)
 from .library import attach, describe_dataset, file_workspace
 from .prompts import kickoff_prompt, system_prompt
 from .recall import prepare_sandbox
@@ -191,6 +199,15 @@ STOP_POLL_S = 0.25
 STOP_GRACE_S = 60.0
 
 
+def _left_to_finish(session: Session) -> str:
+    """What the person is told while a stop waits for the training run in progress."""
+    return (
+        "[harness] letting the training run in progress finish first (it has up to "
+        f"{session.config.train_timeout_s} seconds for each of its two parts). Ctrl+C "
+        "again ends it now; it is then recorded as cut short and can be trained again."
+    )
+
+
 async def _stop_when_asked(
     stop: Any,
     session: Session,
@@ -221,12 +238,8 @@ async def _stop_when_asked(
             if stop_training():
                 console.say("[harness] ending the training run in progress")
         elif not told and not cut:
-            told = True
-            console.say(
-                "[harness] letting the training run in progress finish first (it has up to "
-                f"{session.config.train_timeout_s} seconds for each of its two parts). Ctrl+C "
-                "again ends it now; it is then recorded as cut short and can be trained again."
-            )
+            told = state["told"] = True  # the wait after the conversation does not repeat it
+            console.say(_left_to_finish(session))
         await anyio.sleep(STOP_POLL_S)
     # The agent's process may still be starting: it is told as soon as it is there.
     waited = 0.0
@@ -266,7 +279,7 @@ async def run_session(
     }
     interrupted = False
     # Shared with the task that watches for a stop request.
-    state: dict[str, Any] = {"client": None, "stop": None}
+    state: dict[str, Any] = {"client": None, "stop": None, "told": False}
 
     session.log.append(
         "session",
@@ -389,12 +402,37 @@ async def run_session(
             # (Ctrl+C also ends the agent's process). The round is over when
             # the run is: recorded, or ended by a second Ctrl+C. A third one
             # still leaves, after the round's end is in the log.
+            #
+            # This wait can last as long as a training run may (two parts,
+            # each with the whole time limit), and the task that speaks for a
+            # stop (_stop_when_asked) ended with the conversation, which on a
+            # real console is at once. So the wait says what it is waiting
+            # for itself, once, unless that task already has.
             try:
-                told = False
+                told, alone, cut = bool(state.get("told")), False, False
                 while tools.busy():
-                    if stop.hard and stop_training() and not told:
-                        told = True
-                        console.say("[harness] ending the training run in progress")
+                    if stop.hard:
+                        if stop_training() and not cut:
+                            cut = True
+                            console.say("[harness] ending the training run in progress")
+                    elif stop.requested:
+                        if not told:
+                            told = True
+                            if not state["stop"]:  # the request came too late for that task
+                                console.say(
+                                    f"\n[harness] stop requested ({stop.reason or STOPPED})"
+                                )
+                            console.say(_left_to_finish(session))
+                    elif not alone:
+                        # Nobody asked for a stop: the agent's process went by itself.
+                        alone = True
+                        console.say(
+                            "[harness] the agent's process has ended while a training run was "
+                            "in progress. The run is left to finish (it has up to "
+                            f"{session.config.train_timeout_s} seconds for each of its two "
+                            "parts), and the round ends then. Ctrl+C stops the search; a second "
+                            "one ends the run now."
+                        )
                     time.sleep(STOP_POLL_S)
             except KeyboardInterrupt as exc:
                 stop_training()
@@ -421,25 +459,43 @@ async def run_session(
     return outcome
 
 
-def _score_shortlist(session: Session, outcome: dict[str, Any], console: Console) -> None:
-    """Score the shortlist on validation. A failure here must not cost the report."""
+def _score_shortlist(
+    session: Session, outcome: dict[str, Any], console: Console
+) -> dict[str, Any] | None:
+    """Score the shortlist on validation. A failure here must not cost the report.
+
+    Returns what the look came to, as a search records it when it is finished
+    by it: ``scored``, the shortlisted runs that have a validation result
+    now, and ``nothing``, the reason when there are none because there was
+    nothing to score. None when the look could not be taken (the scoring
+    broke off, or failed for every run of the shortlist): a search is not
+    finished by that, and the look is still to come.
+    """
     if session.config.shortlist == 0:
         console.say("[harness] validation scoring is off (--shortlist 0)")
-        return
+        return {"scored": [], "nothing": "validation scoring is off (--shortlist 0)"}
     try:
         done = score_shortlist(session)
     except Exception as exc:  # the report is still worth writing
         outcome["shortlist_errors"] = {"shortlist": f"{type(exc).__name__}: {exc}"}
         console.say(f"[harness] the shortlist could not be scored: {exc}")
-        return
+        return None
     outcome["shortlist_errors"] = done["errors"]
-    if done["shortlist"]:
-        console.say(
-            f"[harness] shortlist scored on validation: {', '.join(done['shortlist'])} "
-            f"({len(done['newly_scored'])} new look(s) at validation)"
-        )
-    else:
+    if not done["shortlist"]:
         console.say(f"[harness] nothing was scored on validation: {done['reason']}")
+        return {"scored": [], "nothing": str(done["reason"])}
+    scored = [run_id for run_id in done["shortlist"] if run_id not in done["errors"]]
+    if not scored:
+        console.say(
+            f"[harness] none of the shortlist ({', '.join(done['shortlist'])}) could be scored "
+            "on validation; the report says why"
+        )
+        return None
+    console.say(
+        f"[harness] shortlist scored on validation: {', '.join(done['shortlist'])} "
+        f"({len(done['newly_scored'])} new look(s) at validation)"
+    )
+    return {"scored": scored, "nothing": None}
 
 
 def _audit_shortlist(session: Session, outcome: dict[str, Any], console: Console) -> None:
@@ -567,13 +623,19 @@ def train_baseline(session: Session, console: Console) -> None:
         console.say("[harness] the baseline could not be trained; see the report")
 
 
-def score_and_audit(session: Session, outcome: dict[str, Any], console: Console) -> None:
-    """The one look at validation: score the shortlist, then have it audited."""
-    _score_shortlist(session, outcome, console)
+def score_and_audit(
+    session: Session, outcome: dict[str, Any], console: Console
+) -> dict[str, Any] | None:
+    """The one look at validation: score the shortlist, then have it audited.
+
+    Returns what the scoring came to (see ``_score_shortlist``).
+    """
+    scoring = _score_shortlist(session, outcome, console)
     if session.config.audit:
         _audit_shortlist(session, outcome, console)
     else:
         console.say("[harness] the audit is off (--no-audit)")
+    return scoring
 
 
 def refuse_beside_a_search(config: AgentConfig, what: str) -> None:
@@ -591,6 +653,38 @@ def refuse_beside_a_search(config: AgentConfig, what: str) -> None:
         )
 
 
+def refuse_beside_an_unfinished_search(config: AgentConfig, what: str, instead: str) -> None:
+    """Raise if this workspace holds a search that keeps going and was not finished.
+
+    A search gets one look at validation, when it is finished. A session that
+    is not one of its rounds, or a rerun, scores validation when it ends, in
+    the same workspace and on the same runs: the look would be taken without
+    anybody having asked for the search to be finished, and the log would
+    still call the search paused. ``what`` is what was asked for and
+    ``instead`` what else can be done, both for the message.
+    """
+    if not config.log_path.is_file():
+        return
+    if unfinished_search(ResearchLog(config.log_path)) is None:
+        return  # no search here, or a finished one: nothing more to read
+    # Only a search on the data this command selects. One whose rounds were
+    # all made on earlier data cannot be carried on or finished any more.
+    probe = Session.create(config)
+    probe.prices()
+    state = unfinished_search(probe.log, probe.data_tag())
+    if state is None:
+        return
+    stands = f"paused ({state.reason})" if state.paused else "cut off in the middle of a round"
+    where = shown(config.workdir)
+    raise ValueError(
+        f"{config.workdir} holds a search that keeps going and is not finished: "
+        f"{state.rounds} round(s), {stands}. {what} there would score the shortlist on "
+        "validation when it ends, which is the one look that search takes when it is "
+        "finished. Either carry the search on (the same command with --keep-going), or "
+        f"finish it first (`python -m agent.run --workdir {where} --finish`), or {instead}."
+    )
+
+
 def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, dict[str, Any]]:
     """Whole workflow: baseline, agent loop, shortlist on validation, audit, report. Blocking.
 
@@ -603,6 +697,9 @@ def run_research(config: AgentConfig, transport: Any = None) -> tuple[Session, d
 
         return run_keep_going(config, transport)
     refuse_beside_a_search(config, "start a session")
+    refuse_beside_an_unfinished_search(
+        config, "A session that is not one of its rounds", "give this session another --workdir"
+    )
     console = Console(config.quiet)
     session = open_session(config, console)
     # The record of a search that kept going is written for its rounds only.
@@ -653,6 +750,10 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
     No researcher runs. The auditor does, unless it is switched off.
     """
     refuse_beside_a_search(config, "rerun a configuration")
+    # A rerun scores what it trains on validation, and the baseline with it.
+    refuse_beside_an_unfinished_search(
+        config, "A rerun", "give the rerun a --workdir of its own, as it is meant to have"
+    )
     console = Console(config.quiet)
     source = read_source(source_workdir, run_id)  # fails here, before anything is written
     session = Session.create(config)
@@ -764,7 +865,12 @@ def run_rerun(config: AgentConfig, source_workdir: Path, run_id: str) -> tuple[S
 
 
 def data_settings(config: AgentConfig) -> dict[str, Any]:
-    """The settings that decide which prices a session works on."""
+    """The settings that decide which prices a session works on, and how it judges its runs.
+
+    Written into the log when a session starts. A later command on the
+    workspace that does not say otherwise takes them over
+    (``use_recorded_data_settings``).
+    """
     return {
         "universe": config.universe,
         "tickers": config.tickers,
@@ -775,6 +881,20 @@ def data_settings(config: AgentConfig) -> dict[str, Any]:
         # just as the data does: a buy-only result is never set beside a
         # long-short one.
         "book": config.book,
+        # Not data either: how the session ranks its runs, how many of them it
+        # means to score on validation, against what, and who reviews them. A
+        # command that finishes a search later (--finish) with the defaults
+        # in their place would choose another shortlist, by another metric,
+        # and spend looks at validation the search never asked for.
+        "rank_by": config.rank_by,
+        "shortlist": config.shortlist,
+        "baseline": config.baseline,
+        "audit": config.audit,
+        "audit_model": config.audit_model,
+        "audit_budget_usd": config.audit_budget_usd,
+        # The library the workspace is filed in, which the count of tries is
+        # read from. Absolute, so that it means the same from another folder.
+        "memory_dir": str(Path(config.memory_dir).resolve()),
     }
 
 
@@ -818,7 +938,104 @@ def recorded_data_settings(log: ResearchLog) -> dict[str, Any]:
     return {}
 
 
-def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) -> list[str]:
+def _valid_recorded(key: str, value: Any) -> bool:
+    """Whether a judging setting read from a log is one a session could have had."""
+    if key == "rank_by":
+        return value in RANK_METRICS
+    if key == "shortlist":
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    if key in ("baseline", "audit"):
+        return isinstance(value, bool)
+    if key == "audit_budget_usd":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, str) and bool(value.strip())  # audit_model, memory_dir
+
+
+# The judging settings a session records (data_settings), by the flag that
+# sets each: (flag as typed, attribute of the parsed arguments, config field).
+JUDGING_FLAGS = (
+    ("--rank-by", "rank_by", "rank_by"),
+    ("--shortlist", "shortlist", "shortlist"),
+    ("--baseline", "baseline", "baseline"),
+    ("--audit", "audit", "audit"),
+    ("--audit-model", "audit_model", "audit_model"),
+    ("--audit-budget", "audit_budget", "audit_budget_usd"),
+    ("--memory-dir", "memory_dir", "memory_dir"),
+)
+
+
+def _judging_words(field: str, value: Any) -> str:
+    """One judging setting as the console names it."""
+    if field == "rank_by":
+        return f"ranked by {value}"
+    if field == "shortlist":
+        return f"shortlist of {value}"
+    if field == "baseline":
+        return "with the baseline" if value else "without a baseline"
+    if field == "audit":
+        return "the audit on" if value else "the audit off"
+    if field == "audit_model":
+        return f"auditor {value}"
+    if field == "audit_budget_usd":
+        return f"audit budget ${float(value):g}"
+    return f"library {value}"
+
+
+def use_recorded_judging(
+    config: AgentConfig, args: argparse.Namespace, recorded: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Take over how the workspace's last session judged its runs, where no flag says.
+
+    The metric it ranked by, the length of its shortlist, whether it had a
+    baseline, its audit switches and its library. ``--finish`` on a search
+    that ranked by cagr with a shortlist of one must score one configuration,
+    the best by cagr, and not three by sharpe because those are the defaults.
+    A flag given on the command line still wins. Returns what was taken over,
+    and a note for every flag that was given and differs from what the
+    session had. A log from before sessions recorded these changes nothing.
+    """
+    taken: list[str] = []
+    differs: list[str] = []
+    # --audit-shortlist names the audit as much as --audit does. (--finish
+    # switches it on by itself, which is not the person naming it.)
+    named = {"audit": args.audit is not None or bool(getattr(args, "audit_named", False))}
+    for flag, attribute, field in JUDGING_FLAGS:
+        was = recorded.get(field)
+        if not _valid_recorded(field, was):
+            continue  # not recorded, or not readable: as before
+        now = getattr(config, field)
+        if field == "memory_dir":
+            was, now = Path(was), Path(now).resolve()
+            if was != now and not was.is_dir():
+                # A workspace that was moved, or a library that was: a folder
+                # that is not there is not made anew under the old name.
+                differs.append(
+                    f"the library the last session of this workspace used ({was}) is not "
+                    f"there, so the tries are counted from {now}"
+                )
+                continue
+        elif field == "audit_budget_usd":
+            was = float(was)
+        if named.get(field, getattr(args, attribute) is not None):
+            if was != now:
+                differs.append(
+                    f"{flag} here says {_judging_words(field, now)}; the last session of this "
+                    f"workspace had {_judging_words(field, was)}. The flag is used"
+                )
+            continue
+        if was != now:
+            taken.append(_judging_words(field, was))
+        setattr(config, field, was)
+    if args.finish and not named["audit"]:
+        # --finish audits unless the audit is off, and whether it is has just
+        # been read from the session (config_from decided by the defaults).
+        args.audit_shortlist = bool(config.audit)
+    return taken, differs
+
+
+def use_recorded_data_settings(
+    config: AgentConfig, args: argparse.Namespace
+) -> tuple[list[str], list[str]]:
     """Point a command that only reads a workspace at the data its last session used.
 
     ``--report-only``, ``--score-shortlist`` and ``--audit-shortlist`` work on
@@ -826,7 +1043,9 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
     they were made on. Run with other data settings than the session had, the
     command would match none of them and write an empty report over the real
     one. So each data setting that was not given on the command line is taken
-    from the log. Returns what was taken over, for the console.
+    from the log, and so is how the session judged its runs
+    (``use_recorded_judging``). Returns what was taken over, and what was
+    given on the command line against the record, both for the console.
     """
     taken: list[str] = []
     book = recorded_book(ResearchLog(config.log_path))
@@ -836,7 +1055,7 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
         config.book = book
     recorded = recorded_data_settings(ResearchLog(config.log_path))
     if not recorded:
-        return taken  # a log from before sessions recorded this, or no session yet
+        return taken, []  # a log from before sessions recorded this, or no session yet
     universe = recorded.get("universe")
     if args.universe is None and universe in UNIVERSE_CHOICES:
         if universe != config.universe:
@@ -870,7 +1089,8 @@ def use_recorded_data_settings(config: AgentConfig, args: argparse.Namespace) ->
             if was != getattr(config, key):
                 taken.append(f"with {spec.label}" if was else f"without {spec.label}")
             setattr(config, key, was)
-    return taken
+    judged, differs = use_recorded_judging(config, args, recorded)
+    return taken + judged, differs
 
 
 # What each flag sets in AgentConfig. A flag that was not given is None, so
@@ -1139,8 +1359,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.stop and args.pause:
         parser.error("--stop and --pause contradict each other: finish the search, or pause it")
     args.signal = args.stop or args.pause
+    # Kept apart from what --finish switches on below and in config_from.
+    args.audit_named = bool(args.audit_shortlist)
     if args.finish:
-        # Scoring always; the audit unless it was switched off (config_from).
+        # Scoring always; the audit unless it was switched off (config_from,
+        # and the session's own record in use_recorded_data_settings).
         args.score_shortlist = True
     offline = args.report_only or args.score_shortlist or args.audit_shortlist
     if args.signal and (offline or args.rerun or args.keep_going):
@@ -1213,6 +1436,13 @@ def config_from(args: argparse.Namespace) -> AgentConfig:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on: an
+    # error from a print would end a session before its shortlist is scored,
+    # and every round of a search that keeps going.
+    from data.edgar import plain_output
+
+    plain_output()
     try:
         config = config_from(args)
         console = Console(config.quiet)
@@ -1231,11 +1461,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.audit_shortlist or not offline:
             console.say(f"[harness] {describe_api_key(key_source, key_file)}")
         if args.report_only or args.score_shortlist or args.audit_shortlist:
-            taken = use_recorded_data_settings(config, args)
+            taken, differs = use_recorded_data_settings(config, args)
             if taken:
                 console.say(
-                    f"[harness] data settings of this workspace's last session: {', '.join(taken)}"
+                    f"[harness] settings of this workspace's last session: {', '.join(taken)}"
                 )
+            for note in differs:
+                console.say(f"[harness] note: {note}.")
             session = Session.create(config)
             stranded = runs_on_other_data_only(session)
             if stranded:
@@ -1257,12 +1489,30 @@ def main(argv: list[str] | None = None) -> int:
             outcome: dict[str, Any] = {
                 "stop_reason": "report rebuilt from the log; the researcher was not run"
             }
+            if args.score_shortlist and close_open_round(config, session.log):
+                # Its runs and spend go into the totals of the search from the
+                # last note the round left, as when the search is carried on.
+                console.say(
+                    "[harness] the last round of the search in this workspace was cut off (the "
+                    "program was closed while it ran). Its runs are in the log, and it is "
+                    "closed now with what it had used."
+                )
             _attach_library(session, console)
             try:
                 if args.score_shortlist:
-                    _score_shortlist(session, outcome, console)
-                    # A search that was paused is finished by this look.
-                    mark_finished(session, "finished from the command line, without the agent")
+                    scoring = _score_shortlist(session, outcome, console)
+                    if scoring is not None:
+                        # A search that was paused is finished by this look,
+                        # also when there was nothing for it to score.
+                        mark_finished(
+                            session, "finished from the command line, without the agent", scoring
+                        )
+                    elif unfinished_search(session.log) is not None:
+                        console.say(
+                            "[harness] the search in this workspace is not finished by this: "
+                            "the look at validation could not be taken. The same command "
+                            "tries again."
+                        )
                 if args.audit_shortlist:
                     _audit_shortlist(session, outcome, console)
             finally:

@@ -8,6 +8,7 @@ grow into the list, and securities that must be left out.
 
 from __future__ import annotations
 
+import http.client
 import io
 import urllib.error
 import urllib.parse
@@ -518,6 +519,53 @@ def test_failures_end_with_a_bar_that_books_the_loss(built):
     }
 
 
+def test_an_action_long_after_the_last_bar_is_not_the_end_of_the_stock(
+    built, tmp_path, monkeypatch
+):
+    """A ticker's later record, even one of the sealed period, rewrites no return of the past."""
+    later = [
+        *ACTIONS,
+        ("2024-03-01", "bankruptcyliquidation", "KICK"),  # delisted in 2022, at -30%
+        ("2024-03-01", "bankruptcyliquidation", "SOLD"),  # taken over in 2021, at its last price
+    ]
+    monkeypatch.setitem(globals(), "ACTIONS", later)
+    prices, summary = sharadar.build(
+        write_raw(tmp_path), start=START, size=SIZE, watchlist=WATCHLIST
+    )
+    pd.testing.assert_frame_equal(prices, built[0])
+    assert summary["final_losses_before_test"] == built[1]["final_losses_before_test"]
+
+
+@pytest.mark.parametrize("days_after", [-32, -31, 0, 9, 31, 32])
+def test_a_delisting_counts_within_a_month_of_the_last_bar_on_either_side(days_after):
+    days = pd.bdate_range("2022-01-03", "2022-12-30")
+    last_bar = pd.Timestamp("2022-06-15")
+    index = pd.MultiIndex.from_tuples(
+        [(day, "LIVE") for day in days] + [(day, "GONE") for day in days[days <= last_bar]],
+        names=store.INDEX_NAMES,
+    )
+    prices = pd.DataFrame(
+        {name: 10.0 for name in ("open", "high", "low", "close", "volume")}, index=index
+    ).sort_index()
+    prices[store.UNIVERSE_COLUMN] = True
+    actions = pd.DataFrame(
+        {
+            "date": [last_bar + pd.Timedelta(days=days_after)],
+            "action": ["regulatorydelisting"],
+            "ticker": ["GONE"],
+        }
+    )
+    assert sharadar.DELISTING_MATCH_DAYS == 31
+    with_bars, losses = sharadar.add_delisting_bars(prices, actions, days)
+    if abs(days_after) <= 31:
+        assert list(losses["ticker"]) == ["GONE"]
+        final = rows_of(with_bars, "GONE").iloc[-1]
+        assert final.name == pd.Timestamp("2022-06-16") and final["close"] == pytest.approx(7.0)
+    else:
+        assert losses.empty
+        pd.testing.assert_frame_equal(with_bars, prices)
+
+
 def test_the_past_of_the_panel_does_not_change_when_the_files_end_earlier(built, tmp_path):
     """The whole build is point in time: later rows in the files change nothing earlier."""
     full, _ = built
@@ -739,6 +787,55 @@ def test_a_cut_off_or_wrong_download_leaves_no_file_behind(tmp_path):
     with pytest.raises(sharadar.SharadarError, match="neither a zip file nor a CSV"):
         sharadar.download_table("stocks", KEY, tmp_path, opener=junk)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_download_that_stops_early_says_so_and_keeps_the_older_file(tmp_path):
+    """A connection closed halfway reads like the end of the file, without any error."""
+    older = zip_bytes("stocks.csv", "ticker,date\nAAA,2020-01-02\n")
+    (tmp_path / "stocks.csv.zip").write_bytes(older)
+    whole = zip_bytes("stocks.csv", "ticker,date\n" + "AAA,2024-01-02\n" * 500)
+
+    def half(request, timeout):
+        response = FakeResponse(whole[: len(whole) // 2])
+        response.headers = {"Content-Length": str(len(whole))}
+        return response
+
+    with pytest.raises(sharadar.SharadarError, match="download was cut off after") as caught:
+        sharadar.download_table("stocks", KEY, tmp_path, opener=half)
+    assert "run the same command again" in str(caught.value) and KEY not in str(caught.value)
+
+    # A server that gives no size: the half of a zip file is still not taken for a table.
+    def half_without_a_size(request, timeout):
+        return FakeResponse(whole[: len(whole) // 2])
+
+    with pytest.raises(sharadar.SharadarError, match="cut off; run the same command again"):
+        sharadar.download_table("stocks", KEY, tmp_path, opener=half_without_a_size)
+
+    # And one that sends in pieces, where Python itself notices the missing rest.
+    class Broken(FakeResponse):
+        def read(self, size=-1):
+            raise http.client.IncompleteRead(b"ticker,da", 1000)
+
+    for download in (
+        lambda: sharadar.download_table(
+            "stocks", KEY, tmp_path, opener=lambda r, timeout: Broken()
+        ),
+        lambda: sharadar.download_tickers(KEY, tmp_path, opener=lambda r, timeout: Broken()),
+    ):
+        with pytest.raises(sharadar.SharadarError, match="cut off; run the same command again"):
+            download()
+    # Nothing unfinished is left, and the file from before is the one the build reads.
+    assert [path.name for path in tmp_path.iterdir()] == ["stocks.csv.zip"]
+    assert (tmp_path / "stocks.csv.zip").read_bytes() == older
+
+    # The size is only checked against: a complete download passes with it.
+    def complete(request, timeout):
+        response = FakeResponse(whole)
+        response.headers = {"Content-Length": str(len(whole))}
+        return response
+
+    target = sharadar.download_table("stocks", KEY, tmp_path, opener=complete)
+    assert target.read_bytes() == whole
 
 
 # --- the command ---------------------------------------------------------------------------

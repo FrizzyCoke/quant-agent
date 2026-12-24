@@ -7,6 +7,7 @@ in test_agent_keepgoing_e2e.py.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import threading
@@ -1106,7 +1107,7 @@ def test_a_run_cut_short_in_its_second_part_is_not_kept_as_trained(session, monk
 
     def cut(dev_job, source, timeout_s, seed):
         real(dev_job, source, timeout_s, seed)
-        return {"ok": False, "error": CUT_SHORT, "duration_s": 0.0}
+        return {"ok": False, "error": CUT_SHORT, "duration_s": 0.0, training.CUT_SHORT_KEY: True}
 
     monkeypatch.setattr(training, "_validation_phase", cut)
     request = TrainRequest(
@@ -1321,3 +1322,400 @@ def test_a_plain_session_afterwards_is_not_a_round(tmp_path, rounds, monkeypatch
     monkeypatch.setattr(driver, "run_session", plain)
     driver.run_research(make_config(tmp_path, baseline=False))
     assert not (config.sandbox_dir / HISTORY_FOLDER).exists()
+
+
+# --- what a later command takes over from the search -------------------------------
+def paused_after(step):
+    """A round that does ``step`` and is then paused from outside."""
+
+    def run(session, stop):
+        step(session, stop)
+        stop_file(session.config).write_text("pause\n")
+        time.sleep(1.1)  # the file is looked for once a second
+
+    return run
+
+
+def test_finish_ranks_and_scores_as_the_search_did(tmp_path, rounds, capsys):
+    rounds(paused_after(real_tries([{"m24": 1.0}, {"m18": 1.0}, {"m12": 1.0, "m24": 0.5}])))
+    config = search_config(
+        tmp_path,
+        baseline=True,
+        max_runs=3,
+        rank_by="cagr",
+        shortlist=1,
+        memory_dir=tmp_path / "shelf",
+    )
+    run_keep_going(config)
+    assert so_far(ResearchLog(config.log_path)).state == "paused"
+
+    # What the search itself says to type: the workspace and --finish, nothing more.
+    capsys.readouterr()
+    assert main(["--finish", "--workdir", str(config.workdir)]) == 0
+    out = capsys.readouterr().out
+    assert "ranked by cagr" in out and "shortlist of 1" in out
+    (chosen,) = events(config, "shortlist")
+    # One configuration, the best by cagr: not three by sharpe, which are the defaults.
+    assert chosen["metric"] == "cagr" and len(chosen["shortlist"]) == 1
+    log = ResearchLog(config.log_path)
+    assert [r.run_id for r in log.runs().values() if r.validated and not r.baseline] == (
+        chosen["shortlist"]
+    )
+    assert "ranked on dev by cagr" in config.report_path.read_text()
+    # The library is the search's own, not the default one, and the audit
+    # stays off as the search had it.
+    assert f"library: {tmp_path / 'shelf'}," in out and not (tmp_path / "library").exists()
+    assert "[auditor]" not in out and "the audit could not be run" not in out
+
+    # A flag that is given still wins, and the difference is said.
+    capsys.readouterr()
+    assert main(["--report-only", "--rank-by", "sharpe", "--workdir", str(config.workdir)]) == 0
+    out = capsys.readouterr().out
+    assert "--rank-by here says ranked by sharpe" in out and "had ranked by cagr" in out
+    assert "shortlist of 1" in out
+    assert "ranked on dev by sharpe" in config.report_path.read_text()
+
+
+def test_a_workspace_from_before_the_judging_was_recorded_is_finished_as_before(
+    tmp_path, rounds, capsys
+):
+    rounds(paused_after(tries(1)))
+    config = search_config(tmp_path, rank_by="cagr", shortlist=1)
+    run_keep_going(config)
+    # As sessions wrote their start before: the data settings and the book, nothing else.
+    since = ("rank_by", "shortlist", "baseline", "audit", "audit_model", "audit_budget_usd")
+    lines = []
+    for line in config.log_path.read_text().splitlines():
+        event = json.loads(line)
+        if event["kind"] == "session" and isinstance(event.get("data"), dict):
+            for key in (*since, "memory_dir"):
+                del event["data"][key]
+        lines.append(json.dumps(event))
+    config.log_path.write_text("\n".join(lines) + "\n")
+
+    capsys.readouterr()
+    assert main(["--report-only", "--workdir", str(config.workdir)]) == 0
+    out = capsys.readouterr().out
+    # The command's own settings stand, which without flags are the defaults.
+    assert "ranked by" not in out and "shortlist of" not in out
+    assert "ranked on dev by sharpe" in config.report_path.read_text()
+
+
+def test_finish_marks_a_search_finished_only_by_a_look_that_was_taken(
+    tmp_path, rounds, monkeypatch, capsys
+):
+    rounds(paused_after(tries(1)))
+    config = search_config(tmp_path)
+    run_keep_going(config)
+    finish = ["--finish", "--workdir", str(config.workdir)]
+
+    def broken(session):
+        raise OSError("the scores could not be read")
+
+    # The scoring breaks off: the look was not taken, and the search is not finished.
+    real = driver.score_shortlist
+    monkeypatch.setattr(driver, "score_shortlist", broken)
+    capsys.readouterr()
+    assert main(finish) == 0
+    assert "not finished by this" in capsys.readouterr().out
+    assert so_far(ResearchLog(config.log_path)).state == "paused"
+    report = config.report_path.read_text()
+    assert "Paused" in report and "The shortlist was scored on validation" not in report
+
+    # The same command again. The one run here has no validation scores stored,
+    # so there is nothing to score: the search is finished, and the report says that.
+    monkeypatch.setattr(driver, "score_shortlist", real)
+    assert main(finish) == 0
+    state = so_far(ResearchLog(config.log_path))
+    assert state.state == "finished" and state.scored == [] and state.nothing
+    report = config.report_path.read_text()
+    assert "Nothing was scored on validation then: " + state.nothing in report
+    assert "The shortlist was scored on validation then" not in report
+
+
+def test_a_finish_says_what_the_look_came_to(session):
+    start_round(session.log, "a")
+    end_round(session.log, "a", runs=1)
+    session.log.append("search", event="finish", reason="a cap", scored=["r002"], nothing=None)
+    assert "The shortlist was scored on validation then." in report_lines(session)[0]
+    start_round(session.log, "b")
+    end_round(session.log, "b", runs=1)
+    session.log.append(
+        "search",
+        event="finish",
+        reason="a cap",
+        scored=[],
+        nothing="no configuration beat the baseline on dev",
+    )
+    line = report_lines(session)[0]
+    assert "Nothing was scored on validation then: no configuration beat the baseline" in line
+    assert "The shortlist was scored" not in line
+
+
+def test_finish_closes_a_round_that_was_cut_off(tmp_path, rounds, capsys):
+    config = search_config(tmp_path)
+
+    class WindowClosed(BaseException):
+        """Stands in for the process being killed: nothing in the search catches it."""
+
+    def crash(session, stop):
+        tries(1)(session, stop)
+        session.budget.record_reported_cost(0.4)
+        save_checkpoint(session)
+        raise WindowClosed
+
+    rounds(crash)
+    with pytest.raises(WindowClosed):
+        run_keep_going(config)
+    before = so_far(ResearchLog(config.log_path))
+    assert before.open_round is not None and (before.runs, before.usd) == (0, 0.0)
+
+    # Finished without being carried on first: the round's run and spend are counted.
+    capsys.readouterr()
+    assert main(["--finish", "--workdir", str(config.workdir)]) == 0
+    assert "was cut off" in capsys.readouterr().out
+    state = so_far(ResearchLog(config.log_path))
+    assert state.open_round is None and state.state == "finished"
+    assert (state.runs, state.usd) == (1, pytest.approx(0.4))
+    assert "1 training run(s) and about $0.40" in config.report_path.read_text()
+
+
+# --- a search whose dollars run out before a run ------------------------------------
+def test_a_round_told_to_finish_for_want_of_dollars_is_not_out_of_ideas(tmp_path, rounds):
+    def told_to_finish(session, stop):
+        # Reading what was tried took the round's dollars. The training tool
+        # refuses and says "finish", and the researcher ends its turn as told.
+        session.budget.record_reported_cost(session.config.budget_usd * 0.96)
+        assert "Dollar budget nearly exhausted" in session.budget.training_blocked_reason()
+        return None  # "the agent finished"
+
+    fake = rounds(tries(1), told_to_finish)
+    config = search_config(tmp_path)
+    session, outcome = run_keep_going(config)
+    # Two such rounds are not "nothing left worth a run": that would end the
+    # search and spend its look at validation. They are rounds that could not work.
+    assert len(fake.sessions) == 1 + keepgoing.MAX_IDLE_ROUNDS and outcome["failed"]
+    state = so_far(session.log)
+    assert state.state == "paused" and "raise --budget" in state.reason
+    assert "dollars were nearly used before its first training run" in state.reason
+    assert not any(e.get("split") == "validation" for e in events(config, "eval"))
+    assert events(config, "shortlist") == []
+
+
+# --- a session that is not a round, beside a search that is not finished --------------
+def test_a_plain_session_is_refused_beside_a_paused_search(tmp_path, rounds, monkeypatch, capsys):
+    rounds(paused_after(real_tries([{"m24": 1.0}])))
+    config = search_config(tmp_path, baseline=True)
+    run_keep_going(config)
+    written = config.log_path.read_text()
+
+    async def plain(session, transport=None, console=None, stop=None):
+        raise AssertionError("the researcher was started beside a paused search")
+
+    monkeypatch.setattr(driver, "run_session", plain)
+    # The same command without --keep-going. At its end it would score the
+    # shortlist: the search's one look, taken without anybody finishing it.
+    with pytest.raises(ValueError, match="not finished") as refused:
+        driver.run_research(make_config(tmp_path))
+    message = str(refused.value)
+    assert "paused" in message and "--keep-going" in message
+    assert f"--workdir {config.workdir} --finish" in message
+    with pytest.raises(ValueError, match="A rerun there would score"):
+        driver.run_rerun(make_config(tmp_path), tmp_path / "elsewhere", "r002")
+    flags = ["--goal", "g", "--workdir", str(config.workdir), "--demo", "--book", "long_short"]
+    flags += ["--tickers", ",".join(config.tickers), "--start", config.start]
+    assert main(flags) == 2
+    assert "holds a search that keeps going and is not finished" in capsys.readouterr().err
+    # Nothing was scored, and nothing was written.
+    assert config.log_path.read_text() == written
+    assert not any(r.validated for r in ResearchLog(config.log_path).runs().values())
+
+    # Finished, the workspace takes a plain session again.
+    assert main(["--finish", "--workdir", str(config.workdir)]) == 0
+
+    async def quiet(session, transport=None, console=None, stop=None):
+        return {"stop_reason": "the agent finished", "failed": False}
+
+    monkeypatch.setattr(driver, "run_session", quiet)
+    driver.run_research(make_config(tmp_path))
+
+
+def test_a_paused_search_on_earlier_data_does_not_stand_in_the_way(tmp_path, rounds, monkeypatch):
+    rounds(paused_after(tries(1)))
+    run_keep_going(search_config(tmp_path))
+
+    async def quiet(session, transport=None, console=None, stop=None):
+        return {"stop_reason": "the agent finished", "failed": False}
+
+    monkeypatch.setattr(driver, "run_session", quiet)
+    # Other prices than the rounds were made on: that search can be neither
+    # carried on from its runs nor finished, and a new session must be possible.
+    other = make_config(tmp_path, baseline=False, start="2014-01-01")
+    session, outcome = driver.run_research(other)
+    assert not outcome.get("failed")
+    state = so_far(session.log)
+    assert state.on_other_data(session.data_tag())[0] == state.rounds == 1
+
+
+def test_a_search_carried_on_after_a_finish_does_not_say_validation_is_untouched(tmp_path, rounds):
+    rounds(real_tries([{"m24": 1.0}]))
+    session, _ = run_keep_going(search_config(tmp_path, baseline=True, total_runs=1))
+    assert any(r.validated and not r.baseline for r in session.log.runs().values())
+    assert "The shortlist was scored on validation then." in report_lines(session)[0]
+
+    rounds(paused_after(real_tries([{"m18": 1.0}])))
+    session, _ = run_keep_going(search_config(tmp_path, baseline=True))
+    line = report_lines(session)[0]
+    # The report has a shortlist on validation in it, from the first finish.
+    assert "Paused" in line and "1 configuration(s) here were scored on validation" in line
+    assert "another look at the same years" in line and "not before" not in line
+    assert line in session.config.report_path.read_text()
+
+
+# --- rounds made on earlier data ------------------------------------------------------
+def test_totals_that_include_rounds_on_earlier_data_say_so(session):
+    log, tag = session.log, session.data_tag()
+    start_round(log, "old", dataset={"tag": "other-prices"})
+    end_round(log, "old", runs=4, usd=1.5)
+    start_round(log, "new", dataset={"tag": tag})
+    end_round(log, "new", runs=2, usd=0.5)
+    start_round(log, "unrecorded")  # a start that recorded no data counts as this data
+    end_round(log, "unrecorded", runs=1, usd=0.25)
+    state = so_far(log)
+    # What is counted is as it was: money spent is spent.
+    assert (state.rounds, state.runs, state.usd) == (3, 7, 2.25)
+    assert state.on_other_data(tag) == (1, 4, 1.5) and state.on_other_data(None) == (0, 0, 0.0)
+
+    line = report_lines(session)[0]
+    assert "3 round(s) so far, 7 training run(s) and about $2.25" in line
+    assert "1 of the 3 round(s), with 4 training run(s) and about $1.50, were made on" in line
+    assert "earlier data" in line and line in build_report(session)
+
+    config = search_config(session.config.workdir.parent, total_runs=7)
+    reached = cap_reached(state, config, tag)
+    assert "7 of 7, --total-runs" in reached and "were made on earlier data" in reached
+    assert "--workdir of its own" in reached
+    config = search_config(session.config.workdir.parent, total_budget_usd=2.25)
+    assert "were made on earlier data" in cap_reached(state, config, tag)
+    assert keepgoing.natural_end(state, config, 0, tag).reason == cap_reached(state, config, tag)
+    # Nothing on other data: the reason is the plain one.
+    only_new = keepgoing.SearchSoFar(rounds=1, runs=7, usd=3.0, data_of={"new": tag})
+    assert "earlier data" not in cap_reached(only_new, config, tag)
+
+
+# --- the wait for a run in flight, after the conversation is over -----------------------
+class StillTraining:
+    """Stands in for the session's tools while a training run is in flight."""
+
+    def __init__(self, seconds: float) -> None:
+        self.until = time.monotonic() + seconds
+
+    def busy(self) -> bool:
+        return time.monotonic() < self.until
+
+
+def gone_agent(stop=None):
+    """An agent's process that dies the moment it is spoken to, as after Ctrl+C on a console."""
+    from claude_agent_sdk import ProcessError
+
+    class Gone:
+        def __init__(self, options=None, transport=None) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def query(self, prompt) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            pass
+
+        async def receive_response(self):
+            if stop is not None:
+                stop.press()  # Ctrl+C reaches this program and the agent's process alike
+            raise ProcessError("Command failed with exit code 130", exit_code=130)
+            yield
+
+    return Gone
+
+
+class Heard(driver.Console):
+    def __init__(self) -> None:
+        super().__init__(quiet=True)
+        self.lines: list[str] = []
+
+    def say(self, text: str) -> None:
+        self.lines.append(text)
+
+
+def test_the_wait_for_a_run_in_flight_is_not_silent(session, monkeypatch):
+    import anyio
+
+    monkeypatch.setattr(driver, "STOP_POLL_S", 0.01)
+    real = driver.build_server
+    monkeypatch.setattr(driver, "build_server", lambda s: (real(s)[0], StillTraining(0.3)))
+
+    # One Ctrl+C. The conversation ends at once, and with it the task that
+    # speaks for a stop; the run in flight is left to finish, which can take
+    # as long as a training run may. The person must be told what is going on.
+    stop = StopRequest()
+    monkeypatch.setattr(driver, "ClaudeSDKClient", gone_agent(stop))
+    console = Heard()
+    outcome = anyio.run(driver.run_session, session, None, console, stop)
+    assert outcome["stopped"] and not outcome["failed"]
+    said = [line for line in console.lines if "letting the training run in progress" in line]
+    assert len(said) == 1 and "Ctrl+C again ends it now" in said[0]
+    assert f"{session.config.train_timeout_s} seconds for each of its two parts" in said[0]
+    assert sum("stop requested" in line for line in console.lines) == 1
+
+    # The agent's process gone by itself, with a run in flight: said too.
+    later = session.successor()
+    monkeypatch.setattr(driver, "build_server", lambda s: (real(s)[0], StillTraining(0.3)))
+    monkeypatch.setattr(driver, "ClaudeSDKClient", gone_agent())
+    console = Heard()
+    outcome = anyio.run(driver.run_session, later, None, console, StopRequest())
+    assert outcome["failed"]
+    assert sum("has ended while a training run was in progress" in x for x in console.lines) == 1
+
+
+# --- a console that cannot show every character ---------------------------------------
+def test_a_console_that_cannot_show_a_character_does_not_stop_the_command(tmp_path, monkeypatch):
+    """Output piped or written to a file on Windows is in the console's code page.
+
+    A character outside it used to raise from ``print``, in the middle of a
+    session: before its shortlist was scored, and in every round of a search.
+    """
+    import io
+    import sys
+
+    raw = io.BytesIO()
+    narrow = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", narrow)
+    # Any command: the stream is put right when the program starts.
+    assert main(["--stop", "--workdir", str(tmp_path / "nowhere")]) == 1
+    driver.Console(quiet=False).say("[agent] Sharpe \u2265 1 \u2192 \u7814\u7a76, as hoped")
+    assert b"[agent] Sharpe ? 1 ? ??, as hoped" in raw.getvalue()
+
+
+def test_every_command_that_prints_puts_its_output_right_first(tmp_path, monkeypatch, capsys):
+    import agent.ablation as ablation
+    import agent.dashboard as dashboard
+    import agent.library as library
+    import agent.sanity as sanity
+    import data.edgar as edgar
+
+    calls: list[str] = []
+    monkeypatch.setattr(edgar, "plain_output", lambda: calls.append("called"))
+    nowhere = str(tmp_path / "nowhere")
+    # Each with arguments it refuses at once, after the stream was seen to.
+    assert dashboard.main([nowhere, "--no-open"]) == 2
+    assert sanity.main(["--demo", "--workdir", nowhere, "--models", "no-such-model"]) == 2
+    assert ablation.main(["--workdir", nowhere, "--only", "no-such-group"]) == 2
+    assert library.main(["--memory-dir", nowhere, "show"]) == 0
+    assert main(["--stop", "--workdir", nowhere]) == 1
+    assert calls == ["called"] * 5
+    capsys.readouterr()

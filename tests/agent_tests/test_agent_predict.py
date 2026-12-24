@@ -9,6 +9,7 @@ The demo prices end in 2025, so "today" is a day given with ``--as-of``.
 import json
 import shutil
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -26,6 +27,7 @@ from agent.runner import LIVE_PREDICTIONS, VALIDATION_PREDICTIONS
 from agent.session import Session
 from agent.traderules import apply_rules
 from agent.training import (
+    CUT_SHORT,
     MAX_SMOOTH_HALFLIFE,
     TrainRequest,
     ensure_baseline,
@@ -1542,9 +1544,116 @@ def test_the_words_of_a_failed_fit_are_not_passed_on(workdir, monkeypatch, capsy
     err = capsys.readouterr().err
     assert "could not be fitted: the fit stopped (ValueError)" in err
     assert "181.25" not in err and "S03" not in err
-    monkeypatch.setattr(
-        predict, "_run_phase", lambda *a: ({"ok": False, "error": "training timed out after 5s"}, 5)
-    )
+    # That the time limit ended the fit is the parent's own finding, and is said.
+    told = {"ok": False, "error": "training timed out after 5s", "timed_out": True}
+    monkeypatch.setattr(predict, "_run_phase", lambda *a: (told, 5))
     assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 2
-    assert "training timed out after 5s" in capsys.readouterr().err
+    # The limit named is the one in force, not a number from the result.
+    assert "could not be fitted: training timed out after 1800s" in capsys.readouterr().err
     assert not (workdir / "predictions").exists()
+
+
+@pytest.mark.parametrize(
+    "told",
+    [
+        # An error whose text begins the way the parent's own word for the time limit does.
+        {"error_type": "Late", "error": "training timed out. S03 closed at 181.25"},
+        # The name of an error is a text of the code's choosing.
+        {"error_type": "S03 closed at 181.25", "error": "S03 closed at 181.25: x"},
+        {"error_type": ["S03 closed at 181.25"], "error": "x"},
+        # The parent's word for a stop, to the letter, from the code.
+        {"error_type": "cut short", "error": CUT_SHORT},
+        # A result file that claims the parent's findings without the parent's say.
+        {"error": "S03 closed at 181.25", "cut_short": "yes", "timed_out": 1},
+    ],
+)
+def test_strategy_code_cannot_choose_the_words_about_a_failed_fit(
+    workdir, monkeypatch, capsys, told
+):
+    """Neither the text of an error nor its name says how a fit ended: both
+    are the code's, which could put the latest prices in either."""
+    monkeypatch.setattr(predict, "_run_phase", lambda *a: ({"ok": False, **told}, 1.0))
+    assert run(workdir, "--run", FITTED, "--as-of", DAY1, "--no-check") == 2
+    err = capsys.readouterr().err
+    assert "could not be fitted: the fit stopped (" in err
+    assert "181.25" not in err and "S03" not in err
+    assert "timed out" not in err and "cut short" not in err
+    if told.get("error_type") is not None:
+        assert "the fit stopped (an error of the strategy code's own kind)" in err
+
+
+def test_a_fit_that_fails_on_the_latest_prices_says_nothing_of_them(workdir, tmp_path, capsys):
+    """The same through the real training process: code that passes for a run
+    that timed out, with the day's highest close in the name of its error."""
+    session = Session.create(make_config(tmp_path, **SETTINGS))
+    days = session.prices().index.get_level_values("date").unique()
+    research_days = int((days <= pd.Timestamp(session.splits.validation_end)).sum())
+    source = MOMENTUM.replace(
+        '    close = prices["close"]',
+        f"    if prices.index.get_level_values('date').nunique() > {research_days}:\n"
+        '        last = prices["close"].groupby(level="ticker").last()\n'
+        '        told = "training timed out. HIGHEST-CLOSE " + str(round(float(last.max()), 2))\n'
+        "        raise type(told, (Exception,), {})('and more of the same')\n"
+        '    close = prices["close"]',
+    )
+    request = TrainRequest(
+        strategy_file=write_strategy(session, "tells.py", source),
+        model="signal",
+        params={"weights": {"mom": 1.0}},
+        hypothesis="h",
+    )
+    outcome = train(session, request)
+    assert outcome.ok and outcome.record.train["validation_fit"]["ok"], outcome.message
+    assert run(workdir, "--run", outcome.record.run_id, "--as-of", DAY1, "--no-check") == 2
+    err = capsys.readouterr().err
+    assert "the fit stopped (an error of the strategy code's own kind)" in err
+    assert "HIGHEST-CLOSE" not in err and "timed out" not in err and "more of the same" not in err
+
+
+def test_scores_in_other_columns_are_refused_without_naming_the_columns(
+    workdir, monkeypatch, capsys
+):
+    """The file of scores lies where the strategy code could write."""
+    real = predict._run_phase
+
+    def fit(job, timeout_s, seed):
+        result = real(job, timeout_s, seed)
+        path = Path(job["out_dir"]) / LIVE_PREDICTIONS
+        pd.read_parquet(path).rename(columns={"score": "S03 closed at 181.25"}).to_parquet(path)
+        return result
+
+    monkeypatch.setattr(predict, "_run_phase", fit)
+    assert run(workdir, "--run", SLOW, "--as-of", DAY1, "--no-check") == 2
+    err = capsys.readouterr().err
+    assert f"the scores of {SLOW} are not in the columns they should be" in err
+    assert "181.25" not in err
+
+
+def test_the_counts_kept_of_a_fit_are_counts(workdir, tmp_path, monkeypatch):
+    session, prices_path, days = open_session(workdir, tmp_path)
+    following, sources = predict.prepare_following(session.config, SLOW, 1)
+    real = predict._run_phase
+
+    def fit(job, timeout_s, seed):
+        result, seconds = real(job, timeout_s, seed)
+        return {**result, "n_features": "S03 closed at 181.25", "n_train_rows": True}, seconds
+
+    monkeypatch.setattr(predict, "_run_phase", fit)
+    _, fits = predict.make_scores(
+        session, following, sources, prices_path, days, pd.Timestamp(DAY1)
+    )
+    assert [(fit["n_features"], fit["n_train_rows"]) for fit in fits] == [(None, None)]
+
+
+def test_output_the_terminal_cannot_show_does_not_stop_the_command(tmp_path, monkeypatch):
+    """On Windows a character outside the console's code page is an error in the
+    middle of the output when that is piped or sent to a file."""
+    import io
+    import sys
+
+    out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")  # errors="strict", as a pipe has
+    monkeypatch.setattr(sys, "stdout", out)
+    assert predict.main(["--workdir", str(tmp_path / "nothing here"), "--status"]) == 0
+    print("r\u00e9sum\u00e9 \u2014 saved")
+    out.flush()
+    assert out.buffer.getvalue().endswith(b"r?sum? ? saved\n")

@@ -53,6 +53,8 @@ What it relies on:
   the name of a group) up to its latest day, test period included, and
   ``referee.splits.live_period(day)`` says which window the model that makes
   the scores of a day after validation is fitted on. Neither scores anything.
+* For messages only: ``data.sharadar.rebuild_command(meta)`` gives the command
+  that builds a Sharadar cache again with the stock list ``meta.json`` records.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ import pandas as pd
 # One exception class for "that is the sealed test period", shared with the
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
+from data.store import DATA_DIR_ENV_VAR
 
 from .column_groups import SPECS, GroupSpec
 from .config import (
@@ -178,6 +181,26 @@ class Backend:
     def fundamentals_source(self) -> str:
         return self.groups["fundamentals"].source if self.has_fundamentals else ""
 
+    def _how_to_build(self, spec: GroupSpec, *, again: bool) -> str:
+        """How a group's table gets into the cache this backend reads, as a sentence.
+
+        ``again`` when the cache has the table, built for other prices. A
+        backend for daily predictions reads the cache its own update fills
+        (``data/live/cache``), and the commands of the research cache would
+        act on the wrong one, so it names the update instead.
+        """
+        if self.recent_fn is not None:
+            return (
+                "The --update of agent.predict builds them with the prices it downloads, into "
+                "the cache the predictions are made from: run `python -m agent.predict "
+                "--workdir <workdir> --update` again. (For a cache you named with --data-dir, "
+                f"which --update does not touch: `{spec.rebuild if again else spec.build}` with "
+                f"{DATA_DIR_ENV_VAR} set to that folder.)"
+            )
+        if again:
+            return f"Build them again: `{spec.rebuild}`."
+        return f"They are built from {spec.built_from}: `{spec.build}`."
+
     def active_groups(self, keys) -> list[ColumnGroup]:
         """The groups named in ``keys`` that the data has, in the fixed order."""
         wanted = set(keys)
@@ -272,8 +295,7 @@ class Backend:
             raise BackendError(
                 f"this session asks for {spec.label} (--{key}, {key} = true in the settings "
                 f"file, or the workspace's earlier session had them), and the price cache has "
-                f"none. They are built from Sharadar's tables: {spec.build}. Or run without "
-                f"them (--no-{key})."
+                f"none. {self._how_to_build(spec, again=False)} Or run without them (--no-{key})."
             )
         table = group.load_fn(tickers=tickers, start=start, end=end.date().isoformat())
         if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
@@ -289,7 +311,7 @@ class Backend:
         if not prices.index.isin(table.index).all():
             raise BackendError(
                 f"the {spec.label} in the cache were built for other prices than the ones in "
-                f"it now. Build them again: {spec.build} --skip-download."
+                f"it now. {self._how_to_build(spec, again=True)}"
             )
         return prices.join(table.reindex(prices.index))
 
@@ -337,7 +359,8 @@ class Backend:
             if key not in self.groups:
                 raise BackendError(
                     f"the model that is followed reads the {spec.label}, and the price cache "
-                    f"the predictions are made from has none. They are built with: {spec.build}."
+                    "the predictions are made from has none. "
+                    f"{self._how_to_build(spec, again=False)}"
                 )
             table = self.recent_fn(key, tickers=tickers, start=start)
             if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
@@ -348,7 +371,7 @@ class Backend:
             if not prices.index.isin(table.index).all():
                 raise BackendError(
                     f"the {spec.label} in the cache were built for other prices than the ones in "
-                    f"it now. Build them again: {spec.build}."
+                    f"it now. {self._how_to_build(spec, again=True)}"
                 )
             prices = prices.join(table.reindex(prices.index))
         return prices
@@ -475,6 +498,30 @@ def read_splits(referee_splits: Any = None) -> Splits:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
 
 
+def _rebuild_hint(store: Any) -> str:
+    """The command that builds the price cache again, with the stock list it has.
+
+    Without --start, --size and --watchlist the loader builds its default
+    list, which for a cache made with other values is another set of stocks.
+    The cache records its own in meta.json; when it does not, the reader is
+    told to repeat them.
+    """
+    try:
+        import data.sharadar as sharadar
+
+        meta = store.read_meta()
+        recorded = [meta.get(name) for name in ("start", "universe_size", "watchlist_size")]
+        if all(value is not None for value in recorded):
+            return str(sharadar.rebuild_command(meta))
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    return (
+        "`python -m data.sharadar --skip-download`, with the --start, --size and --watchlist "
+        "the cache was built with (it does not record them; left out, the loader builds its "
+        "default list, which may be another set of stocks)"
+    )
+
+
 def load_backend(demo_cache: Path | None = None, *, with_recent: bool = False) -> Backend:
     """Wire up the data layer and the referee.
 
@@ -539,8 +586,7 @@ def load_backend(demo_cache: Path | None = None, *, with_recent: bool = False) -
                 "The price cache has a `dollar_volume` column but does not say that its volume "
                 "goes with its prices, so it was built by an unfinished version of the loader: "
                 "on it, close * volume / dollar_volume shows which stocks paid dividends later. "
-                "Build it again from the files you have: "
-                "`python -m data.sharadar --skip-download`."
+                f"Build it again from the files you have: {_rebuild_hint(store)}."
             )
         cost_note = str(referee_costs.describe())
 

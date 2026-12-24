@@ -73,6 +73,11 @@ BODY = "def build_features(prices):\n    return prices\n"
         "import numpy as np\nx = np.memmap('f', mode='r')",
         "import pandas as pd\nx = pd.DataFrame().query('@pd.read_csv(\"/etc/hosts\")')",
         "import numpy as np\nnp.savetxt('/tmp/x.txt', np.zeros(3))",
+        # Ways to a file that the list of names missed until they were tried.
+        "import numpy as np\nx = np.lib.npyio.DataSource(None).open('/proc/self/status')",
+        "import numpy as np\nx = np.lib.npyio.NpzFile('/tmp/x.npz')",
+        "import pandas as pd\npd.DataFrame().to_string(buf='/tmp/x.txt')",
+        "import pandas as pd\nx = pd.DataFrame().to_string()",
     ],
 )
 def test_dangerous_constructs_are_rejected(snippet):
@@ -142,6 +147,10 @@ def test_ways_up_the_call_stack_and_text_run_as_code_are_rejected(snippet, refus
         "from typing import Any, Optional\nx: Optional[Any] = None",
         "import functools\nf = functools.partial(max, 0)\ng = functools.reduce(max, [1, 2])",
         "import functools\n@functools.lru_cache\ndef f(n):\n    return n",
+        # The open price is a column like any other, however it is spelt: only
+        # the function open is refused.
+        "def gap(prices):\n    return prices.open / prices['open'].shift(1) - 1",
+        "def gap(prices):\n    return prices['close'] / prices.open - 1",
     ],
 )
 def test_what_honest_code_uses_instead_still_passes(snippet):

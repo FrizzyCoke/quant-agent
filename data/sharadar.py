@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -181,8 +182,14 @@ CATEGORIES = ("Domestic Common Stock", "Domestic Common Stock Primary Class")
 DELISTING_RETURNS = {"bankruptcyliquidation": -1.0, "regulatorydelisting": -0.30}
 # A price cannot be zero, so a total loss is stored as this share of the last price.
 TOTAL_LOSS_FACTOR = 1e-4
-# An action counts as the end of a stock when it is dated no earlier than this
-# many days before the stock's last bar.
+# An action counts as the end of a stock when it is dated within this many days
+# of the stock's last bar, before or after. Before: a delisting is announced
+# while the stock still trades. After: it is recorded once trading has stopped,
+# some days later for one forced by the exchange. The window is closed on both
+# sides: the ticker's next action may be years later and about something else
+# (a ticker that is used again, a liquidation long after a takeover), and
+# without an end such a record, even one dated in the sealed test period, would
+# rewrite the last return of a stock that ended long before.
 DELISTING_MATCH_DAYS = 31
 
 CHUNK_ROWS = 1_000_000
@@ -233,12 +240,30 @@ def _scrub(text: str, key: str) -> str:
     return text.replace(key, "<key>") if key else text
 
 
+def _cut_off(table: str, how_far: str = "") -> SharadarError:
+    """What to say when a download ended before the whole answer had arrived."""
+    return SharadarError(
+        f"the '{table}' download was cut off{how_far}; run the same command again. Nothing of "
+        "the unfinished file is kept, and the files already downloaded are."
+    )
+
+
+def _stated_length(response) -> int | None:
+    """The number of bytes the server said its answer has, when it said."""
+    try:
+        return int(response.headers.get("Content-Length"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 @contextlib.contextmanager
 def _response(table: str, key: str, query: dict, opener) -> Iterator:
     """Sharadar's answer to one request, open for reading.
 
     The request holds the key in its address, so nothing of an error is passed
-    on except its status and the server's own words.
+    on except its status and the server's own words. Errors while the answer
+    is read are turned into messages here too: they are raised inside the
+    ``with`` block of the caller.
     """
     opener = urllib.request.urlopen if opener is None else opener
     address = f"{API_URL.format(table=table)}?{urllib.parse.urlencode({'api_key': key, **query})}"
@@ -259,6 +284,10 @@ def _response(table: str, key: str, query: dict, opener) -> Iterator:
             f"Sharadar refused the '{table}' download (HTTP {error.code}). "
             f"{_scrub(said, key)}{hint}".strip()
         ) from None
+    except http.client.HTTPException:
+        # The connection closed before the answer was complete. Python reports
+        # that as an IncompleteRead, which is not an OSError.
+        raise _cut_off(table) from None
     except (urllib.error.URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         raise SharadarError(
@@ -286,23 +315,34 @@ def download_table(table: str, key: str, directory: Path, *, opener=None) -> Pat
     Sharadar answers a request for a whole table with a redirect to a zipped
     CSV (https://sharadar.com/docs/bulk). It needs the key of a paid plan. The
     file is written under a temporary name and renamed when complete, so a
-    download that is cut off never leaves something that looks finished.
+    download that is cut off never leaves something that looks finished, and
+    an older finished file stays as it was.
     """
     directory.mkdir(parents=True, exist_ok=True)
     part = directory / f"{table}.part"
     try:
+        written, shown = 0, 0
         with _response(table, key, {"years": "full"}, opener) as response, part.open("wb") as out:
-            written, shown = 0, 0
+            expected = _stated_length(response)
             while block := response.read(1024 * 1024):
                 out.write(block)
                 written += len(block)
                 if written - shown >= _PROGRESS_BYTES:
                     shown = written
                     print(f"  {table}: {written / 1e6:,.0f} MB", flush=True)
+        # A connection that is closed early ends the reading above without an
+        # error, like the end of the file. The size the server gave tells them apart.
+        if expected is not None and written < expected:
+            raise _cut_off(table, f" after {written:,} of {expected:,} bytes")
         if zipfile.is_zipfile(part):
             return _keep(part, directory / f"{table}.csv.zip")
         with part.open("rb") as handle:
-            head = handle.read(300).decode("utf-8", "replace")
+            start = handle.read(300)
+        if start.startswith(b"PK\x03\x04"):
+            # It begins as a zip file and has no end: the same, from a server
+            # that gave no size.
+            raise _cut_off(table)
+        head = start.decode("utf-8", "replace")
         first_line = head.strip().splitlines()[0].lower() if head.strip() else ""
         if "ticker" not in first_line:
             raise SharadarError(
@@ -770,10 +810,10 @@ def add_delisting_bars(
 
     ``delistings`` has the columns date, ticker and action. A stock gets a
     bar when its last price is before the end of the data and an action named
-    in ``DELISTING_RETURNS`` is dated within ``DELISTING_MATCH_DAYS`` before
-    that last price, or after it. With several such actions the largest loss
-    counts. The bar is dated on the next trading day, is flat (open = high =
-    low = close), has no volume and is not tradable.
+    in ``DELISTING_RETURNS`` is dated within ``DELISTING_MATCH_DAYS`` of that
+    last price, before or after it. With several such actions the largest
+    loss counts. The bar is dated on the next trading day, is flat (open =
+    high = low = close), has no volume and is not tradable.
 
     Returns the prices with the bars added, and one row per added bar:
     ticker, last_bar, action, delisting_return, bar_date.
@@ -791,8 +831,10 @@ def add_delisting_bars(
     )
     last = last[last["last_bar"] < calendar[-1]]
     ended = last.merge(delistings, on="ticker")
+    window = pd.Timedelta(days=DELISTING_MATCH_DAYS)
     ended = ended[
-        ended["date"] >= ended["last_bar"] - pd.Timedelta(days=DELISTING_MATCH_DAYS)
+        (ended["date"] >= ended["last_bar"] - window)
+        & (ended["date"] <= ended["last_bar"] + window)
     ].copy()
     if ended.empty:
         return prices, pd.DataFrame(columns=table_columns)
@@ -1183,6 +1225,37 @@ def _download_fundamentals(raw: Path) -> bool:
     return True
 
 
+# A table's file written more than this many days before the price file was
+# not downloaded with it.
+OLDER_FILE_DAYS = 1.0
+
+
+def older_file_notice(raw: Path, table: str, refresh: str) -> str | None:
+    """What to say when the file of ``table`` was downloaded well before the price file.
+
+    A build joins whatever files are in the folder, and a table is downloaded
+    only when its flag is given. So after a download of the prices alone, the
+    table built next to them is made from the older file, and without this
+    nothing would say so. ``refresh`` is the flag that downloads the table
+    again. None when the files are of the same download, or one is missing.
+    """
+    try:
+        newer = find_raw(raw, PRICE_TABLE).stat().st_mtime - find_raw(raw, table).stat().st_mtime
+    except (SharadarError, OSError):
+        return None
+    days = newer / 86400
+    if days <= OLDER_FILE_DAYS:
+        return None
+    age = "a day" if round(days) <= 1 else f"{round(days)} days"
+    folder = "" if raw.resolve() == raw_dir().resolve() else f" --raw-dir {raw}"
+    return (
+        f"NOTE: the '{table}' file in {raw} was downloaded {age} before the price file, and "
+        "not again since. What is built from it has nothing that was filed after that "
+        "download, so its latest rows show older reports than the prices next to them. To "
+        f"download the table again and build from it: python -m data.sharadar {refresh}{folder}"
+    )
+
+
 def is_sharadar_cache(directory: Path) -> bool:
     """Whether ``directory`` holds a price cache built by this module, with how it was built."""
     meta = store.read_meta(directory)
@@ -1194,11 +1267,15 @@ def is_sharadar_cache(directory: Path) -> bool:
     )
 
 
-def _same_list(meta: dict, insist: str = "") -> str:
+def rebuild_command(meta: dict, insist: str = "") -> str:
     """The command that builds everything again with the stock list the cache has.
 
-    ``insist`` is the flag of the table that was being added (``--fundamentals``,
-    ``--events``), so that the way out builds that table too or says why not.
+    ``meta`` is the cache's meta.json, which records the start, the size and
+    the watchlist it was built with: without them the command would build the
+    default list, which for a cache made with other values is another set of
+    stocks. ``insist`` is the flag of the table that was being added
+    (``--fundamentals``, ``--events``), so that the way out builds that table
+    too or says why not.
     """
     flag = f" {insist}" if insist else ""
     # A cache that begins on another day than the default is another dataset.
@@ -1224,7 +1301,7 @@ def unfinished_volume_cache(directory: Path, insist: str = "") -> bool:
         f"The price cache in {directory} has a `dollar_volume` column but does not say "
         "that its volume goes with its prices: it was built by an unfinished version of "
         "this loader and should not be used. Build it again from the files you have: "
-        f"{_same_list(meta, insist)}.",
+        f"{rebuild_command(meta, insist)}.",
         file=sys.stderr,
     )
     return True
@@ -1289,7 +1366,7 @@ def rebuild_cached_prices(
             "were downloaded again, or changed, since the cache was built. What is added "
             "must line up with the prices row for row, so nothing was written.\n"
             "To build everything from the files you have now, with the list as it is in the "
-            f"cache: {_same_list(meta, insist)}. Financials and company events are built "
+            f"cache: {rebuild_command(meta, insist)}. Financials and company events are built "
             "with the prices whenever their files are there. That gives a new dataset: "
             "results made on the old cache are kept, and ranked apart from new ones.",
             file=sys.stderr,
@@ -1316,6 +1393,10 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
     store.save_fundamentals(panel, directory)
     add_to_meta(directory, summary)
     print(format_fundamentals_summary(summary))
+    # Only with --skip-download: otherwise the file was downloaded just now.
+    notice = older_file_notice(raw, FUNDAMENTALS_TABLE, "--add-fundamentals")
+    if notice:
+        print(notice)
     print(f"saved to {directory}. The prices were not changed.")
     return 0
 
@@ -1511,6 +1592,12 @@ def main(argv=None) -> int:
         store.save_fundamentals(panel, directory)
         add_to_meta(directory, fundamentals_summary)
         print(format_fundamentals_summary(fundamentals_summary))
+        # The events and insiders files need no such notice: their build
+        # warns from their content whenever they end too early for the last
+        # day of the prices (``sharadar_events.format_events_summary``).
+        notice = older_file_notice(raw, FUNDAMENTALS_TABLE, "--add-fundamentals")
+        if notice:
+            print(notice)
     elif skipped is not None:
         print(f"The company financials were NOT built: {skipped}")
         print("The prices are complete without them.")

@@ -56,7 +56,11 @@ What this process enforces:
   with factors that are powers of two, where nothing at all may move, and
   with any factor, where the digits of a price are scrambled as well. The
   prices are adjusted backwards, so how high a close stands is information
-  from the future that cutting the history short cannot show up.
+  from the future that cutting the history short cannot show up. Both phases
+  do this, each on its own panel.
+* Scores of one day that lie closer together than the referee's replay can
+  tell apart are stored as ties (``settle_near_ties``), so that nothing the
+  comparisons above are too coarse to see can decide which stock ranks first.
 * Every one of those computations of the features, the first one included,
   is done in a process of its own that ends when it has answered
   (``agent/isolated.py``). Executing the strategy file afresh is not enough
@@ -175,11 +179,12 @@ LEVEL_FACTOR_LOG_RANGE = (0.1, 0.7)
 # sat exactly half way between high and low, two tickers tied in a ranking.
 # And features worked out in single precision (PyTorch's default) carry the
 # rounding of the multiplication in their seventh digit. So in the second
-# pass a value counts as moved only when it moves by more than a thousandth
-# (digits read off a price move by all of their size), and a feature is
-# refused only when more than this share of its values move, and more than
-# this many. A feature that reads digits moves wherever a stock's history
-# has been adjusted, which is most of the rows of most stocks.
+# pass a value counts as moved only when it moves by more than a thousandth,
+# of its own size or of the feature's spread (digits read off a price move
+# by all of their size), and a feature is refused only when more than this
+# share of its values move, and more than this many. A feature that reads
+# digits moves wherever a stock's history has been adjusted, which is most
+# of the rows of most stocks.
 LEVEL_MOVED_SHARE = 0.05
 LEVEL_MOVED_MIN = 10
 LEVEL_ANY_RTOL, LEVEL_ANY_ATOL = 1e-3, 1e-3
@@ -189,6 +194,28 @@ LEVEL_ANY_RTOL, LEVEL_ANY_ATOL = 1e-3, 1e-3
 # against. An absolute allowance would wave through any feature whose values
 # are all tiny, whatever they are made of.
 SAME_RTOL, SAME_ATOL = 1e-6, 1e-10
+# Measured against a value's own size alone, anything can be hidden under a
+# constant: in 1 + 1e-8 * x the whole of x moves the value by less than a
+# millionth of it, and a scaler or a tree brings x back. So a value has also
+# moved when it moves by more than the same share of the feature's spread
+# (``spread_of``), which a constant added to every value does not change.
+# That second test stops at this share of the feature's typical size. Below
+# it two honest computations in float64 can differ: a rolling sum carries the
+# rounding of everything it has added and taken away, measured against the
+# size of what was summed, not against how much the results differ from each
+# other.
+FLOAT_NOISE = 1e-9
+# What is left below that floor is dealt with on the scores. If a model makes
+# a look ahead larger, the scores change at the secret cuts by more than the
+# referee's replay allows (``referee.lookahead``: 1e-9 of a score's size) and
+# the run is refused. If it reaches the scores as small as it was, it must not
+# be able to order two stocks: scores of one day that are closer together
+# than this share of the day's largest score are stored as a tie
+# (``settle_near_ties``). It must stay above the referee's tolerance, with
+# room: a difference the referee cannot see must never be enough to rank on.
+# Ten times is that room. (A price level under the floor is another matter
+# when a model makes it larger: see ``check_price_level``.)
+SCORE_TIE_GAP = 1e-8
 # Which numbers of the secret seed are used for what: the two restatements of
 # the price level and the days at which history is cut.
 EXACT_LEVEL_STREAM, ANY_LEVEL_STREAM, CUT_STREAM = 1, 2, 3
@@ -265,7 +292,9 @@ class SandboxGuard:
       referee) are always refused. ``private`` locations (the repository and
       the home folder) are refused except for Python's own install folders,
       which libraries need for lazy imports. Other processes' entries under
-      /proc are refused. Everything else, such as system files, is readable.
+      /proc are refused, and of this process's own entry the files that hold
+      its memory, its environment and its open files. Everything else, such
+      as system files, is readable.
     * ``sealed`` locations can be neither read nor written, also when they
       lie inside ``writable``: the copy of the price panel that the processes
       building the features load (``agent/isolated.py``).
@@ -347,23 +376,52 @@ class SandboxGuard:
         if (
             _inside(path, self.protected)
             or (_inside(path, self.private) and not _inside(path, self.python_dirs))
-            or _other_process_info(path)
+            or _closed_process_info(path)
         ):
             raise PermissionError("sandbox: reading that location is blocked in strategy runs")
 
 
-def _other_process_info(path: Path) -> bool:
-    """True for /proc/<pid>/... of another process.
+# The files of a process's own entry under /proc that are closed to it. Its
+# memory, and the map of it: the process that fits is the harness itself, and
+# a forked worker is a copy of it, so the memory holds the real ticker names
+# and the secret behind the relabelling and the replay days. The environment
+# it was started with. Its open files, among them the pipes to the workers.
+# The rest (status, limits, the cgroup files a library reads to count the
+# processors it may use) says nothing of that and stays readable.
+_OWN_PROCESS_CLOSED = frozenset(
+    {
+        "mem",
+        "maps",
+        "smaps",
+        "smaps_rollup",
+        "numa_maps",
+        "pagemap",
+        "map_files",
+        "environ",
+        "auxv",
+        "fd",
+        "fdinfo",
+        "stack",
+        "syscall",
+    }
+)
 
-    The parent's environment, readable there, holds the API key.
+
+def _closed_process_info(path: Path) -> bool:
+    """True for /proc/<pid>/... of another process, and for the closed files of this one.
+
+    The parent's environment, readable there, holds the API key. This
+    process's own memory holds what the harness hides from strategy code
+    (``_OWN_PROCESS_CLOSED``). ``path`` has been resolved, so /proc/self and
+    /proc/thread-self arrive here as numbers; they are named for a system
+    that would not resolve them.
     """
     parts = path.parts
-    return (
-        len(parts) > 2
-        and parts[1] == "proc"
-        and parts[2].isdigit()
-        and parts[2] != str(os.getpid())
-    )
+    if len(parts) <= 2 or parts[1] != "proc":
+        return False
+    if parts[2] in (str(os.getpid()), "self", "thread-self"):
+        return any(part in _OWN_PROCESS_CLOSED for part in parts[3:])
+    return parts[2].isdigit()
 
 
 def _real(path: Any) -> Path:
@@ -518,20 +576,108 @@ def typical_size(values: np.ndarray) -> float:
     return float(np.median(sizes))
 
 
+def spread_of(values: np.ndarray) -> float:
+    """How far apart the values of a feature lie: the range of their middle half.
+
+    When that is zero (more than half the values are one number), the range
+    from the 1st to the 99th percentile. Zero when that is zero as well, or
+    when there are no values.
+    """
+    finite = values[np.isfinite(values)]
+    if not len(finite):
+        return 0.0
+    if len(finite) > 200_000:
+        finite = finite[:: len(finite) // 100_000]
+    low, quarter, three_quarters, high = np.percentile(finite, [1, 25, 75, 99])
+    return float(three_quarters - quarter) or float(high - low)
+
+
 def moved_values(
     again: pd.Series, before: pd.Series, rtol: float = SAME_RTOL, atol: float = SAME_ATOL
 ) -> tuple[int, int]:
     """How many values of a feature differ between two computations, and of how many.
 
     A value that is missing both times is not counted. One that is missing
-    only once has moved. ``atol`` is in units of the typical size of the
-    values of ``before``.
+    only once has moved. A value has moved when it differs by more than
+    ``rtol`` of its own size (``atol`` is the allowance for values about
+    zero, in units of the typical size of the values of ``before``), and also
+    when it differs by more than ``rtol`` of the spread of the values of
+    ``before``, as long as that is more than ``FLOAT_NOISE`` of their typical
+    size. The second is what sees a change hidden under a constant.
     """
     a = again.to_numpy(dtype="float64")
     b = before.to_numpy(dtype="float64")
-    same = np.isclose(a, b, rtol=rtol, atol=atol * typical_size(b), equal_nan=True)
+    typical = typical_size(b)
+    same = np.isclose(a, b, rtol=rtol, atol=atol * typical, equal_nan=True)
+    spread = spread_of(b)
+    if spread > 0:
+        with np.errstate(invalid="ignore"):
+            same &= ~(np.abs(a - b) > max(rtol * spread, FLOAT_NOISE * typical))
     counted = ~(np.isnan(a) & np.isnan(b))
     return int((~same).sum()), int(counted.sum())
+
+
+def settle_near_ties(scores: pd.Series, typical: float) -> pd.Series:
+    """Give scores of one day that are too close to tell apart the same value.
+
+    Within each day the scores are put in order, and every run of them in
+    which each is at most ``SCORE_TIE_GAP`` of the day's largest score above
+    the one before gets the smallest value of the run. (For days whose scores
+    are all much smaller than usual, the gap is measured against ``typical``,
+    the usual size of a score, or against 1 if that is smaller: the same
+    floor the referee's replay uses.)
+
+    Why: the checks compare numbers up to a tolerance, and what hides below
+    it (a future return times 1e-10, added to a constant) is invisible to
+    them. Such a thing can still decide the order of the stocks if the scores
+    keep it, because a ranking has no tolerance. After this it cannot: two
+    scores are either further apart than the referee's replay can miss, or
+    they are a tie. Honest scores, whose gaps are far larger, come out
+    unchanged to the last bit. (Among very many stocks two honest scores do
+    land this close now and then, among 1,500 on about one day in fifty, and
+    become a tie. One score with a size out of all proportion, a hundred
+    thousand times the others' spread or more, makes the gap of its day wide
+    enough to tie the others.)
+
+    ``typical`` is ``typical_size`` of the scores of the full history, also
+    when the scores of a replay on shortened history are settled, so that
+    both are settled alike. Missing scores stay missing.
+    """
+    values = scores.to_numpy(dtype="float64")
+    has_score = np.isfinite(values)
+    if has_score.sum() < 2:
+        return scores
+    # One row of a table per day, a day's scores side by side in any order:
+    # a table sorts row by row many times faster than a long column sorts by
+    # day and value.
+    day, _ = pd.factorize(scores.index.get_level_values("date"))
+    counts = np.bincount(day)
+    by_day = np.argsort(day, kind="stable")
+    place = np.empty(len(values), dtype=np.intp)
+    place[by_day] = np.arange(len(values)) - np.repeat(np.cumsum(counts) - counts, counts)
+    table = np.full((len(counts), int(counts.max())), np.nan)
+    table[day[has_score], place[has_score]] = values[has_score]
+    order = np.argsort(table, axis=1, kind="stable")  # missing ones go last
+    ranked = np.take_along_axis(table, order, axis=1)
+    with np.errstate(invalid="ignore"):
+        largest = np.fmax.reduce(np.abs(table), axis=1)  # missing for a day without scores
+        allowed = SCORE_TIE_GAP * np.fmax(largest, min(1.0, float(typical)))
+        first_of_run = np.ones(table.shape, dtype=bool)
+        # Written this way round so that a missing score is a run of its own.
+        first_of_run[:, 1:] = ~(np.diff(ranked, axis=1) <= allowed[:, None])
+    if first_of_run.all():
+        return scores
+    # Every run begins with its smallest value; a row begins a run, so none crosses a day.
+    settled = ranked[first_of_run][np.cumsum(first_of_run.ravel()) - 1].reshape(table.shape)
+    back = np.empty_like(table)
+    np.put_along_axis(back, order, settled, axis=1)
+    settled_long = back[day, place]
+    changed = has_score & (settled_long != values)
+    if not changed.any():
+        return scores
+    out = values.copy()
+    out[changed] = settled_long[changed]
+    return pd.Series(out, index=scores.index, name=scores.name)
 
 
 def changed_features(again: pd.DataFrame, before: pd.DataFrame) -> list[str]:
@@ -819,6 +965,16 @@ def check_price_level(build: Any, prices: pd.DataFrame, features: pd.DataFrame, 
     Together: the future is in the one constant that each ticker's history
     has been multiplied by. A feature that is the same whatever that constant
     is cannot carry it.
+
+    "The same" is up to rounding (``moved_values``): a millionth in the first
+    pass and a thousandth in the second, of the value or of the feature's
+    spread, and never less than ``FLOAT_NOISE`` of the feature's typical
+    size. A level written smaller than that under a constant
+    (``1 + 1e-13 * close``) is not seen here. Handed on as it is, it ranks
+    nothing (``settle_near_ties``). A model that makes it large again, a
+    scaler or a tree, is not caught: unlike the cuts, the restatements are
+    not replayed on the finished scores. The auditor is told what such a
+    feature looks like.
 
     ``build`` is the strategy's ``build_features``, or an object that builds
     the features somewhere else (see ``InProcess``).
@@ -1472,7 +1628,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     # In the order they will be asked for, which is the order spawned workers
     # are told to get ready in.
     specs = [{"kind": "full"}, *(cut_spec(cut) for cut in fixed_cuts)]
-    if phase == "dev":
+    if not live:
         specs += level_specs(ticker_seed + 1)
     specs += [cut_spec(cut) for cut in secret_cuts]
     rebuild = held["rebuild"] = start_builds(prices, source, code, specs, job)
@@ -1506,10 +1662,13 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     # A live fit is a recipe that has been through these checks twice already,
     # on dev and on validation. It has nothing after its last day to hide.
     n_cuts = 0 if live else check_no_lookahead(rebuild, prices, features, fixed_cuts)
-    if phase == "dev":
-        # A property of the code, not of the dates it is run on, so it is
-        # tested once, where the researcher can be told. The validation phase
-        # runs the same code.
+    if not live:
+        # In both phases, each on its own panel. The dev phase alone would not
+        # do: its panel ends with dev, and code can count the days from the
+        # start of the panel and use the level of a price only on rows later
+        # than any the dev phase has. Refused in the validation phase, the run
+        # has no validation scores and the reason goes to the human's report,
+        # like every error of that phase: the researcher is told nothing.
         check_price_level(rebuild, prices, features, ticker_seed + 1)
     # The checks above compare everything the strategy computed. From here on
     # only the rows of tradable days are used.
@@ -1554,21 +1713,39 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         researcher's code and could do anything with the block it is handed,
         so it is never handed a block: it is asked for one day at a time, in
         date order, with the rows of that day only. Whatever it computes
-        across the rows it sees is then across the stocks of one day, and
-        what it remembers from call to call is the past. The scores of a day
-        cannot depend on a later day, whatever the model does.
+        across the rows it sees is then across the stocks of one day, so the
+        scores of a day cannot depend on a later day through the rows.
+
+        That leaves what the model keeps from one call to the next. It must
+        keep nothing: ``predict`` has to give the same answer for the same
+        rows whenever it is called. This is held by the replay, not by
+        construction. The replay asks the same fitted objects again, for the
+        days up to a cut, after they have been asked for every day; a model
+        whose answers depend on what it was asked before gives other scores
+        then, and the run is refused.
+
+        A custom model is also handed only the rows that are stocks of the
+        day: those with at least one feature. A row with none (a ticker that
+        is off the list that day, or has no history yet) gets no score, and
+        handed over filled with the day's medians it would sit among the real
+        stocks in whatever the model works out across its rows. ``fit`` never
+        sees such rows either.
         """
-        inputs = model_input(rows)
         if not custom:
-            values = np.asarray(estimator.predict(inputs), dtype=float).ravel()
+            values = np.asarray(estimator.predict(model_input(rows)), dtype=float).ravel()
             if values.shape[0] != len(rows):
                 raise StrategyError("predict must return one value per row")
             return values
+        values = np.full(len(rows), np.nan)
+        stocks = np.flatnonzero(rows.notna().any(axis=1).to_numpy())
+        if not len(stocks):
+            return values
+        rows = rows.iloc[stocks]
+        inputs = model_input(rows)
         numbers = day_numbers(rows.index)
         order = np.argsort(numbers, kind="stable")
         edges = np.flatnonzero(np.diff(numbers[order], prepend=-1))
         wants = wants_days(estimator.predict)
-        values = np.full(len(rows), np.nan)
         for first, last in zip(edges, [*edges[1:], len(order)], strict=True):
             at = order[first:last]
             # A model that asks for days here is told the truth: one day, numbered 0.
@@ -1579,7 +1756,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
                     "predict must return one value per row (it is called once per day, with "
                     "the rows of that day)"
                 )
-            values[at] = day_values
+            values[stocks[at]] = day_values
         return values
 
     def fit_model(fit_until: pd.Timestamp) -> Fitted:
@@ -1680,6 +1857,11 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     del parts
     if scores.notna().sum() == 0:
         raise StrategyError(f"the strategy produced no predictions in the {phase} window")
+    # The last step, in every phase: scores of a day that are too close to
+    # tell apart become ties. What "too close" is measured against is fixed
+    # here, from these scores, and used for the replays below as well.
+    usual_size = typical_size(scores.to_numpy(dtype="float64"))
+    scores = settle_near_ties(scores, usual_size)
     scored_dates = scores.index.get_level_values("date")
     for period, summary in zip(periods, fits, strict=True):
         inside = (scored_dates >= period.start) & (scored_dates <= period.end)
@@ -1719,14 +1901,16 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         For the full history they are the ones that will be stored. For a
         history cut at one of the secret days, the features are computed
         again from that history, in a process of their own, compared with
-        the first computation, and scored by the same models.
+        the first computation, and scored by the same models. Near ties are
+        settled in both the same way, so that the referee compares what is
+        stored with what would have been stored.
         """
         last = history.index.get_level_values("date").max()
         if last >= days[-1]:
             return scores
         rebuilt = only_on_the_list(rebuild.cut(last), history)
         compare_at_cut(rebuilt, features, last)
-        return all_scores(rebuilt)
+        return settle_near_ties(all_scores(rebuilt), usual_size)
 
     # Second check, on the finished predictions, at the secret days: the
     # referee replays the whole pipeline on prices cut inside every scored
@@ -1745,8 +1929,13 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         raise StrategyError(
             "Look-ahead detected in the finished predictions: scores for past days change "
             f"when later prices are hidden. {replay['violations'][:2]}. The features passed "
-            "their own check, so the cause is in the model or in how scores are produced: "
-            "a predict method must score each day using only that day's rows."
+            "their own check, so the cause is in the model or in how scores are produced. "
+            "A predict method must score each day using only that day's rows, and must give "
+            "the same answer for the same rows whenever it is called: the check calls predict "
+            "a second time on the fitted model, so a model that keeps anything from one call "
+            "to the next (a running mean, a counter, a cache, random numbers drawn in predict) "
+            "is refused here too. What the scores need from more than one day has to be "
+            "measured in fit and kept unchanged after it."
         )
 
     # In-sample figures describe the last fit, which has the longest window.
@@ -1790,9 +1979,8 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
         "params_used": params,
         # One entry per period: the window its model was fitted on.
         "periods": fits,
+        "level_check": "passed",
     }
-    if phase == "dev":
-        result["level_check"] = "passed"
     if isinstance(fitted.estimator, HoldoutMLP):
         result["early_stopping"] = fitted.estimator.summary
     stored = scores.rename("score").reset_index()

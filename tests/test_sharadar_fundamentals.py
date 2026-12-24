@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import urllib.error
 import urllib.parse
 import zipfile
@@ -514,6 +515,32 @@ def test_rebuilding_the_prices_rebuilds_or_removes_the_financials(
     assert run(prices_only) == 0  # no fundamentals file: stale financials must not stay
     assert not store.has_fundamentals() and "fundamentals" not in store.read_meta()
     assert "were removed" in capsys.readouterr().out
+
+
+def test_financials_built_from_a_file_older_than_the_prices_come_with_a_notice(
+    raw, cache_dir, tmp_path, capsys
+):
+    """Prices downloaded again without --fundamentals: the old file is used, and it is said."""
+    folder = with_reports(raw, tmp_path)
+    assert run(folder) == 0
+    assert "NOTE" not in capsys.readouterr().out  # files of one download
+
+    reports = sharadar.find_raw(folder, sharadar.FUNDAMENTALS_TABLE)
+    downloaded = sharadar.find_raw(folder, "stocks").stat().st_mtime
+    three_days = 3 * 86400
+    os.utime(reports, (downloaded - three_days, downloaded - three_days))
+    assert run(folder) == 0
+    out = capsys.readouterr().out
+    assert "NOTE: the 'fundamentals' file" in out and "3 days before the price file" in out
+    assert f"python -m data.sharadar --add-fundamentals --raw-dir {folder}" in out
+    assert store.has_fundamentals()  # built all the same
+
+    # Adding from the old file says it too; within a day of the prices nothing is said.
+    assert add(folder) == 0
+    assert "NOTE: the 'fundamentals' file" in capsys.readouterr().out
+    os.utime(reports, (downloaded - 3600, downloaded - 3600))
+    assert run(folder) == 0
+    assert "NOTE" not in capsys.readouterr().out
 
 
 def test_a_fundamentals_file_that_cannot_be_read_does_not_stop_a_prices_build(

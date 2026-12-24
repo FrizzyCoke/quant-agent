@@ -40,6 +40,7 @@ from referee.portfolio import (
     MAX_BAND,
     MAX_HOLD,
     MAX_REBALANCE_EVERY,
+    MIN_MAX_WEIGHT,
     RISKS,
     RULE_HELP,
     RULE_KEYS,
@@ -115,7 +116,7 @@ def schema(book: str) -> dict[str, Any]:
             "risk": {"type": "string", "enum": list(RISKS), "description": text("risk")},
             "max_weight": {
                 "type": "number",
-                "exclusiveMinimum": 0,
+                "minimum": MIN_MAX_WEIGHT,
                 "maximum": 1,
                 "description": text("max_weight"),
             },
@@ -170,7 +171,7 @@ def rules_asked_for(book: str, args: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass  # hold is not a number; check_rules says so below
     try:
-        return check_rules(rules)
+        return check_rules(rules, to_trade=True)
     except ValueError as exc:
         raise RequestError(str(exc)) from exc
 
@@ -191,6 +192,36 @@ def variants(runs: dict[str, RunRecord], record: RunRecord) -> list[RunRecord]:
     ]
 
 
+def _check_cap_against_list(session: Session, rules: dict[str, Any]) -> None:
+    """Refuse a ``max_weight`` that no choice of names from this session's list can fill.
+
+    A side of the book is given its share of the capital (all of it buy-only,
+    half each long-short) and no name takes more than the cap, so a side
+    holding k names has at most k times the cap invested. The most names a
+    side can ever hold is every stock of the list buy-only, and half of them
+    on each side long-short: with n stocks that is a book of at most n times
+    the cap either way. Below 1/n the rest sits in cash on every day,
+    whatever ``hold`` is, and that is a smaller bet, not other rules.
+
+    A cap that is only too tight for the names these rules hold (a tenth in
+    each of five names) is let through, as before: the result says how much
+    of the capital was invested.
+    """
+    cap = rules.get("max_weight")
+    if cap is None:
+        return
+    names = int(session.prices().index.get_level_values("ticker").nunique())
+    if names and cap * names < 1.0 - 1e-9:
+        raise RequestError(
+            f"max_weight {cap:g} cannot give an invested book here: this session has {names} "
+            f"stocks, and with at most {cap:.3g} of the capital in each, even a book that "
+            f"holds every one of them has only {cap * names:.1%} of the capital at work. The "
+            f"rest would sit in cash on every day. The smallest cap that can fill a book of "
+            f"this list is {1.0 / names:.3g}, and one that holds fewer names needs more: at "
+            "least the side's share of the capital divided by the names it holds."
+        )
+
+
 def apply_rules(
     session: Session, run_id: str, args: dict[str, Any], hypothesis: str = ""
 ) -> TrainOutcome:
@@ -201,6 +232,19 @@ def apply_rules(
     """
     cfg = session.config
     book = cfg.book
+    if cfg.rank_by == "ic":
+        # The IC is of the scores: how well they order the stocks, whatever
+        # is then bought. Every way of trading the same scores has the same
+        # IC, so here each would cost a run, count as a try, and tie exactly
+        # with the run it was made from. (For the same reason a buy-only
+        # session cannot be ranked by IC at all: see Session.create.)
+        raise RequestError(
+            "this session ranks its runs by ic, the information coefficient of the scores, "
+            "and trade rules do not change the scores: a run made here would have exactly the "
+            "IC of the run it comes from, and would cost a training run and count as a try "
+            "for nothing. Nothing was made and no budget was used. To compare ways of trading "
+            "the same scores, the session has to be ranked by sharpe or cagr (--rank-by)."
+        )
     parent = _trained_run(session, run_id)
     data_tag = session.data_tag()
     if parent.data_tag != data_tag:
@@ -214,6 +258,7 @@ def apply_rules(
             "is no ranking to trade by other rules. Use a run you trained."
         )
     rules = rules_asked_for(book, args)
+    _check_cap_against_list(session, rules)
     runs = session.log.runs()
     owner = _scores_owner(runs, parent)
     if rules == rules_of(book, owner.trade_rules):

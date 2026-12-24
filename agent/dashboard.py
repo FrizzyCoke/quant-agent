@@ -47,6 +47,7 @@ from .audit import CHECKS, check_result, noise_check, overall_verdict
 from .book import baseline_label
 from .budget import BudgetTracker
 from .config import RANK_METRICS, AgentConfig
+from .keepgoing import spend_of
 from .noise import sharpe_standard_error
 from .paired import best_of, lead_test, stored_returns
 from .rerun import reruns_by_run
@@ -337,11 +338,16 @@ def _sessions(events: list[dict[str, Any]], ids: set[str]) -> list[dict[str, Any
                 dataset=event.get("dataset") if isinstance(event.get("dataset"), dict) else {},
             )
         elif event.get("event") == "end":
-            spent = _finite(event.get("reported_usd"))
+            # The larger of the estimate and Claude Code's own total, as the
+            # budget, the caps and the report count it. None when the session
+            # recorded neither.
+            known = any(
+                _finite(event.get(key)) is not None for key in ("estimated_usd", "reported_usd")
+            )
             entry.update(
                 ended=event.get("ts"),
                 stop_reason=_text(event.get("stop_reason"), 200),
-                spent_usd=spent if spent is not None else _finite(event.get("estimated_usd")),
+                spent_usd=spend_of(event) if known else None,
             )
     return list(sessions.values())
 
@@ -501,6 +507,35 @@ def _aligned(series: dict[str, pd.Series]) -> tuple[list[str], dict[str, list[fl
     return [_day(day) for day in index], curves
 
 
+def _rank_metric(events: list[dict[str, Any]], runs: dict[str, RunRecord], tag: str) -> str:
+    """The metric a study's runs are ranked by: its sessions' --rank-by.
+
+    The metric the shortlist of these runs was last chosen by. A shortlist is
+    usually scored by a session that trained nothing itself (the end of a
+    search that keeps going, ``--finish``, ``--score-shortlist``), so it is
+    told by the runs it lists, not by who wrote it down. Where no shortlist
+    was scored yet, what the last session on this data recorded when it
+    started (one that made a run here, or said that this was its data); in a
+    log from before sessions recorded it, sharpe.
+    """
+    made_by = {record.session for record in runs.values()}
+    chosen = recorded = None
+    for event in events:
+        if event["kind"] == "shortlist" and event.get("metric") in RANK_METRICS:
+            listed = event.get("shortlist")
+            listed = [*listed, event.get("baseline")] if isinstance(listed, list) else []
+            if any(isinstance(run_id, str) and run_id in runs for run_id in listed):
+                chosen = event["metric"]
+        elif event["kind"] == "session" and event.get("event") == "start":
+            data, dataset = event.get("data"), event.get("dataset")
+            here = event.get("session") in made_by or (
+                isinstance(dataset, dict) and dataset.get("tag") == tag
+            )
+            if here and isinstance(data, dict) and data.get("rank_by") in RANK_METRICS:
+                recorded = data["rank_by"]
+    return chosen or recorded or "sharpe"
+
+
 def build_study(
     session: Session,
     events: list[dict[str, Any]],
@@ -512,12 +547,7 @@ def build_study(
     runs = on_data(all_runs, tag)
     made_by = {record.session for record in runs.values()}
     sessions = _sessions(events, made_by)
-    # The metric the shortlist was last chosen by, which is the session's --rank-by.
-    metric = "sharpe"
-    for event in events:
-        if event["kind"] == "shortlist" and event.get("session") in made_by:
-            if event.get("metric") in RANK_METRICS:
-                metric = event["metric"]
+    metric = _rank_metric(events, runs, tag)
     order = ranked(runs, metric)
     baseline = latest_baseline(runs)
     rank = {record.run_id: position for position, record in enumerate(order, 1)}
@@ -769,6 +799,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-open", action="store_true", help="Write the page without opening the browser."
     )
     args = parser.parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on.
+    from data.edgar import plain_output
+
+    plain_output()
 
     try:
         for path in args.workdirs:

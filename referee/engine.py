@@ -14,6 +14,10 @@ So a prediction dated ``t`` earns the close-to-close return of day ``t+2``.
 The one-day wait is deliberate. Trading at the very close a signal was computed
 from is not possible in practice, and it lets one-day reversal noise in closing
 prices look like profit.
+
+A day without a bar inside a stock's life (a trading halt) is a day on which
+nothing can be bought or sold. An order for such a day is filled at the next
+real close, and the position is marked there too (see ``fill_prices``).
 """
 
 from __future__ import annotations
@@ -264,6 +268,34 @@ def period_results(daily: pd.DataFrame, daily_ic: pd.Series, periods) -> list[di
     return out
 
 
+# --- prices on days without a bar ------------------------------------------------
+def fill_prices(close: pd.DataFrame) -> pd.DataFrame:
+    """The price an order for the close of each day is filled at, date x ticker.
+
+    ``close`` holds real closes, NaN where a ticker has no bar, and ends on
+    the last day whose close may be used. On a day with a bar the fill is
+    that day's close. On a day without one the stock does not trade, so the
+    order waits and is filled at the next real close, as an order placed
+    during a trading halt is. Positions are marked at the same prices, with
+    two consequences:
+
+    - Whoever holds the stock going into the hole gets out at the price it
+      comes back at. The whole move across the hole is theirs, booked on the
+      first day without a bar.
+    - A position asked for during the hole is opened at the price the stock
+      comes back at. It earns nothing until then and nothing of the move
+      across the hole, which nobody could have traded.
+
+    Where ``close`` has no later real price (the stock has stopped trading,
+    or the hole is still open on the last day) the last known price stands
+    in, so the position earns zero from then on. Before a ticker's first
+    price there is none.
+    """
+    last_known = close.ffill()
+    ahead = close.bfill()
+    return ahead.where(ahead.notna(), last_known).where(last_known.notna())
+
+
 # --- the scoring function ------------------------------------------------------
 def score_predictions(
     predictions: pd.DataFrame,
@@ -333,6 +365,14 @@ def score_with_daily_returns(
     every day it has a price. A stock that stops trading while it is held is
     marked at its last price from then on.
 
+    A ticker needs a price on the day of its prediction to be held. On a day
+    without a bar inside its life it cannot be traded: the order is filled
+    at the next real close and the position is marked there (see
+    ``fill_prices``). No price after the day the last scored prediction is
+    marked on is used, so a result never depends on what happened after its
+    window; a hole that is still open on that day is treated like the end of
+    the prices.
+
     ``periods``, a list of inclusive (start, end) pairs, adds the key
     ``periods`` to the result: the result of each period on its own, cut out
     of the one backtest (see ``period_results``).
@@ -397,15 +437,12 @@ def score_with_daily_returns(
             f"{n_bad} non-positive or infinite prices in the data were treated as missing"
         )
         close = close.where(usable)
-    # Positions are marked at the last known price, so when a bar is missing
-    # the move across the hole is booked on the day the price comes back
-    # instead of disappearing.
+    # The last known price of each day: what was known at its close. The
+    # volatility of the trade rules and the look-ahead tripwire below use it.
     marks = close.ffill()
     start = pd.Timestamp(start)
     end = calendar[-1] if end is None else pd.Timestamp(end)
 
-    # A prediction dated t opens at the close of t+lag and is marked one day later.
-    holding_return = marks.shift(-(EXECUTION_LAG + 1)) / marks.shift(-EXECUTION_LAG) - 1.0
     has_outcome = np.arange(len(calendar)) + EXECUTION_LAG + 1 < len(calendar)
     in_window = (calendar >= start) & (calendar <= end)
     dates = calendar[in_window & has_outcome]
@@ -413,6 +450,17 @@ def score_with_daily_returns(
         raise ValueError(
             f"fewer than 2 scoreable trading days between {start.date()} and {end.date()}"
         )
+
+    # A prediction dated t opens at the close of t+lag and is marked one day
+    # later. On a day without a bar the order is filled at the next real
+    # close, so the move across a hole is earned by whoever held the stock
+    # going in, and nothing is bought or sold at a price nobody could trade
+    # at. The search for that next close stops at the mark day of the last
+    # scored date: whoever reads the result must not learn from it what
+    # happened after the window.
+    last_used = int(np.flatnonzero(in_window & has_outcome)[-1]) + EXECUTION_LAG + 1
+    fills = fill_prices(close.iloc[: last_used + 1])
+    holding_return = fills.shift(-(EXECUTION_LAG + 1)) / fills.shift(-EXECUTION_LAG) - 1.0
 
     inside = predictions.index[(predictions.index >= start) & (predictions.index <= end)]
     off_calendar = inside.difference(calendar)
@@ -448,7 +496,8 @@ def score_with_daily_returns(
             "no predictions; the portfolio is in cash on those days"
         )
 
-    # What each position earns. A missing bar is marked at the last known price.
+    # What each position earns, and where the day of its trade or of its mark
+    # had no bar, so that a price of another day stood in.
     bar_missing = (
         close.shift(-EXECUTION_LAG).isna() | close.shift(-(EXECUTION_LAG + 1)).isna()
     ).loc[dates]
@@ -480,8 +529,9 @@ def score_with_daily_returns(
     n_stale = int(((weights != 0) & bar_missing).to_numpy().sum())
     if n_stale:
         warnings.append(
-            f"{n_stale} ticker-days were marked at the last known price because a price bar "
-            "was missing"
+            f"{n_stale} ticker-days had no price bar on the day of the trade or of the mark; "
+            "they were priced at the next real close, or at the last known price where the "
+            "scored window has no later one"
         )
     gross_return = (weights * outcome).sum(axis=1)
 

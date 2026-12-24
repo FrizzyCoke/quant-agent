@@ -24,16 +24,49 @@ settings.toml  the agent's run settings: model, budgets, shortlist size. Edit th
 
 ## Setup
 
-Python 3.10 or newer.
+Python 3.10 or newer. Every command in this file is typed in a terminal that is open in the
+repository folder. A line that begins with `python -m` or `pip` is the same in Windows
+PowerShell and in bash (Linux, macOS). Where the two differ, both forms are given.
+
+Windows PowerShell:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+If PowerShell answers that running scripts is disabled on this system, allow it once with
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and run the second line again.
+
+Linux and macOS (bash):
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
 pip install -e ".[dev]"
+```
 
+The first line makes a folder `.venv` that holds this project's own copies of the packages,
+and the second switches the terminal to it (the prompt then begins with `(.venv)`). Run the
+second line again in every new terminal window, before anything else.
+
+Then, in either:
+
+```bash
 python -m pytest             # no network needed; add ".[agent]" to run the agent's tests too
 python -m data.download      # 50 tickers from Yahoo Finance into data/cache/, then runs the checks
 python -m baselines.run      # baseline scores on the validation split
 ```
+
+`python -m data.download` is the free way to get prices. With a Sharadar subscription leave it
+out and follow [Everything together](#everything-together-on-sharadar-data-in-order) instead:
+the two build the same cache folder, and each moves the other's cache aside when it runs.
+
+PyTorch is optional and installed by itself, with the same line on every system:
+`pip install torch`. It is needed only for neural nets the research agent writes itself (the
+model `custom`). Everything else works without it, the built-in small neural net (`mlp`)
+included.
 
 ## Research agent
 
@@ -72,13 +105,37 @@ session, in which every stock is held long or short and the bar is 12-1 momentum
 ```bash
 pip install -e ".[dev,agent]"
 python -m data.download                    # once
-export ANTHROPIC_API_KEY=sk-ant-...
 
 python -m agent.run --goal "beat the market after costs" --budget 2
 python -m agent.run --goal "beat the market after costs" --budget 0.5 --demo   # simulated prices
-
-pip install torch                          # optional: lets the agent write neural nets of its own
 ```
+
+The model is paid for in one of two ways, and the commands are the same for both.
+
+- **With a Claude subscription (Pro or Max)** there is no key and no key step. Log in once
+  with Claude Code, Anthropic's command-line program (<https://claude.com/claude-code>): type
+  `claude` in a terminal, then `/login`, and follow the browser. The agent runs through that
+  same program and uses its login. Every run then prints a line that begins
+  `[harness] API key: none found.`, which is what it should print. The dollar figures of
+  `--budget` and of the report are then an estimate: what the same tokens would cost at the
+  API's list prices. Nothing is charged per token (unless you have switched on paid extra
+  usage in your Claude account). The figures still end a session at its cap, and the run
+  counts against the usage limits of your plan. See
+  [agent/README.md](agent/README.md#keep-going-until-you-stop-it) for what a search does
+  when it meets such a limit.
+- **With an API key** from console.anthropic.com every token is paid for, and the dollar
+  figures are what is spent. Put the key in `.env` (see
+  [Settings and the API key](#settings-and-the-api-key)), or set it for the terminal window:
+
+  ```powershell
+  $env:ANTHROPIC_API_KEY = "sk-ant-..."      # Windows PowerShell
+  ```
+
+  ```bash
+  export ANTHROPIC_API_KEY=sk-ant-...        # Linux, macOS
+  ```
+
+PyTorch, which lets the agent write neural nets of its own, is optional: see [Setup](#setup).
 
 `--budget` is a hard cap in dollars and `--max-runs` a hard cap on training runs. The default
 model is Claude Haiku (`--model` changes it). The audit has a model and a cap of its own
@@ -121,9 +178,18 @@ The API key is kept out of that file, because the file is in git. The agent take
 the `ANTHROPIC_API_KEY` environment variable, as above, or from a file named `.env` in the folder
 you run from:
 
-```bash
-cp .env.example .env         # then put your key in .env
+```powershell
+Copy-Item .env.example .env        # Windows PowerShell; then put your key in .env (notepad .env)
 ```
+
+```bash
+cp .env.example .env               # Linux, macOS; then put your key in .env
+```
+
+The same file holds the Sharadar key and the name and email the SEC asks for, each on a line
+of its own. With a Claude subscription leave the `ANTHROPIC_API_KEY` line of the copy as it
+is: the stand-in `sk-ant-...` is never taken for a key. Change the file in an editor. A file
+made in PowerShell with `echo ... > .env` is read as well, whichever way Windows encoded it.
 
 `.env` is listed in `.gitignore`. A key in the environment wins over the file, the key is never
 printed or written to the log or the report, and the code the LLM writes is not allowed to read
@@ -135,15 +201,23 @@ the file. A key written into `settings.toml` by mistake stops the run with a mes
    `python -m data.download`. The download needs to be done once. Doing it again later gives a
    new dataset, and runs made on the old one are no longer ranked (see
    [agent/README.md](agent/README.md)).
-2. **Give it the key**: `cp .env.example .env` and edit, or `export ANTHROPIC_API_KEY=...`.
+2. **Give it the key, or the login.** With a Claude subscription there is nothing to do here
+   once Claude Code is logged in (`claude`, then `/login`). With an API key: copy
+   `.env.example` to `.env` and put the key there, or set `ANTHROPIC_API_KEY` in the terminal.
+   Both are shown above, for PowerShell and for bash.
 3. **Rehearse on simulated prices**, in a workspace of its own. This checks the install and the
-   key for a few cents, and the numbers mean nothing:
+   key or the login for a few cents (of usage, with a subscription), and the numbers mean
+   nothing:
 
    ```bash
-   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 --demo --workdir demo_workspace
+   python -m agent.run --goal "beat the market after costs" --budget 0.5 --max-runs 8 --demo --workdir runs/demo
    ```
 
-   The first lines it prints say which settings file and which key it found.
+   The first lines it prints say which settings file and which key it found. With a
+   subscription one of them begins `[harness] API key: none found.`, and the session carries
+   on with the login. The report is `runs/demo/report.md`. To see the workspace in charts, run
+   `python -m agent.dashboard`: it looks in `runs/` and in `agent_workspace/` when no folder
+   is named.
 4. **Run it on real prices** with the settings as they come: Claude Haiku, $2 for the
    researcher, up to $1 more for the auditor, 20 training runs, a shortlist of 3, buy-only.
 
@@ -171,34 +245,159 @@ last session used, so there is nothing to retype.
 ### Everything together on Sharadar data, in order
 
 The parts described in this file were built one after another, and each has a section of its
-own. This is the order that uses all of them, with a Sharadar subscription that has prices,
-fundamentals, events and insiders (the Bundle). The commands are the same in PowerShell, each
-on one line (`runs\first` works as well as `runs/first` there).
+own. This is the one list that uses all of them, in the order to run them, with a Sharadar
+subscription that has prices, fundamentals, events and insiders (the Bundle). Follow it from
+the top after every `git pull`. Each step says when it can be left out.
 
-```bash
-pip install -e ".[dev,agent]"                 # add ,torch for neural nets of the agent's own
+The lines are written for Windows PowerShell, each on one line. In bash they are the same
+with `/` in place of `\` in the paths (`runs/real1`), except where a step gives another line
+for bash.
 
-# 1. Prices: the 1,500 most traded US stocks as of each day, with a trading cost per stock.
-#    With the files already in data/raw/sharadar/, add --skip-download.
+**1. Packages.** In every new terminal window, switch to the project's packages first (bash:
+`source .venv/bin/activate`; [Setup](#setup) makes the folder if it is not there yet). After a
+`git pull`, install again, because a new version may need a package the old one did not. The
+quotes are needed.
+
+```powershell
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev,agent]"
+```
+
+**2. Keys.** They are in a file named `.env` in this folder. If you have none yet, copy the
+template (bash: `cp .env.example .env`). Leave this line out when `.env` is there already: the
+copy would replace it, and your keys with it.
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Then open the file (`notepad .env`; bash: any editor) and fill in two lines:
+`SHARADAR_API_KEY=` with the key from your Sharadar account page, which step 3 needs, and
+`SEC_USER_AGENT=Your Name your@email` with your own name and email address, which step 5
+needs. With a Claude subscription leave the `ANTHROPIC_API_KEY` line as it is and log in once
+with Claude Code (`claude`, then `/login`); see [Research agent](#research-agent).
+
+**3. Prices: the 1,500 most traded US stocks as of each day, with a trading cost per stock.**
+One of the two lines below, not both. The first time, download Sharadar's tables (one to two
+GB) and build the cache:
+
+```powershell
 python -m data.sharadar
-# 2. Company financials, then events and insider trades, added to that cache.
+```
+
+When the downloaded files are already in `data\raw\sharadar`, for instance after a `git pull`
+that changed how the cache is built, build from them without downloading anything. Measured
+here on 4 cores, the build of the prices took under two minutes and 3 GB of memory. This
+line also builds the financials and the events again when their files are there, so step 4
+is then only the check at its end.
+
+```powershell
+python -m data.sharadar --skip-download
+```
+
+**4. Company financials, then events and insider trades.** Each line downloads its tables
+and adds them to the cache of step 3 without changing the prices. Needed once; the last line
+checks the cache and is worth running after every build.
+
+```powershell
 python -m data.sharadar --add-fundamentals
 python -m data.sharadar --add-events
 python -m data.checks
-# 3. Optional, and the one step that costs usage: announcement texts and their scores.
-#    First put SEC_USER_AGENT=Your Name you@example.com in .env. Try 20 before the rest.
+```
+
+**5. Optional: announcement texts and their scores.** This is the one data step that costs
+usage, so try 20 texts first: download them, look at three exactly as the model is sent
+them, check that names and years are hidden, and score the 20 (the scoring asks before it
+starts).
+
+```powershell
 python -m data.edgar --limit 20
 python -m agent.text_scoring --show 3
 python -m agent.text_scoring --check-hiding 20
 python -m agent.text_scoring --limit 20
-python -m data.edgar                          # all of them: hours, can be stopped and resumed
+```
+
+Then all of them. The download takes hours and can be stopped and started again, the second
+line prints how many texts, tokens and dollars the scoring is before anything is sent, and
+the scoring asks before it starts.
+
+```powershell
+python -m data.edgar
 python -m agent.text_scoring --estimate
 python -m agent.text_scoring
 python -m data.edgar --build
-# 4. Is the pipeline sound on this data? It has to print PASSED before any result counts.
+```
+
+**6. Is the pipeline sound?** First on simulated prices. This needs no downloaded data and
+calls no language model, and took about a minute here on Linux (Windows starts processes more
+slowly, and it has not been timed there). It is the first time the worker processes that
+compute a strategy's features are started on your machine, so on Windows it is the first
+thing to try:
+
+```powershell
+python -m agent.sanity --demo --models ridge
+```
+
+Then on your prices. Each of the two has to print `Sanity check PASSED` before any result
+counts. The second one is made of training runs on the real list, so it needs their time and
+memory (below).
+
+```powershell
 python -m agent.sanity --models ridge,lightgbm
-# 5. Research. A new --workdir for every kind of data: with other columns it is another dataset.
-python -m agent.run --goal "beat holding the market after costs" --workdir runs/first --fundamentals --events --keep-going --total-runs 60
+```
+
+**7. Research.** Use a new `--workdir` for a new search, and for every kind of data: with
+other columns, or after a rebuild of the prices, it is another dataset. This line starts
+round after round until 60 training runs are done or you stop it:
+
+```powershell
+python -m agent.run --goal "beat holding the market after costs" --workdir runs\real1 --fundamentals --events --keep-going --total-runs 60
+```
+
+To stop it before that, press Ctrl+C in its window and answer its question, or type one of
+the next two lines in a second window. This one finishes the search: the shortlist is scored
+on validation, once, and audited, and the report is final.
+
+```powershell
+python -m agent.run --workdir runs\real1 --stop
+```
+
+This one only stops it, and nothing is scored:
+
+```powershell
+python -m agent.run --workdir runs\real1 --pause
+```
+
+After a pause, also after a usage limit, a crash or a restart of the computer, the line that
+started the search carries it on where it stands. To finish a paused search without
+researching further:
+
+```powershell
+python -m agent.run --workdir runs\real1 --finish
+```
+
+Then read `runs\real1\report.md` from the top.
+
+**8. Which inputs does the chosen run lean on?** For after the search is finished. It uses
+dev only and calls no language model. It trains the run again several times (six for a search
+with financials and events, each the dev phase of a training run only) and prints an estimate
+of the time first.
+
+```powershell
+python -m agent.ablation --workdir runs\real1
+```
+
+**9. Daily predictions**, once you have chosen a run to follow. Put its id from the report in
+place of `r012`. The first line is typed once, the second on every trading day after it.
+
+```powershell
+python -m agent.predict --workdir runs\real1 --run r012 --update
+python -m agent.predict --workdir runs\real1 --update
+```
+
+**10. Charts** of every workspace under `runs\`, at any time, also while a search runs:
+
+```powershell
 python -m agent.dashboard
 ```
 
@@ -206,23 +405,24 @@ What to know before starting:
 
 - **Memory.** On 1,500 stocks one training run needs 9 to 12 GB at its peak, and the sanity
   check is made of training runs. On a machine with 16 GB or less, build with `--size 1000`
-  or `--size 500` (step 1 again, then step 2 is redone by itself when the downloaded files are
-  there; see [the larger stock list](#a-larger-stock-list-without-survivorship-bias)).
-- **Step 1 again undoes steps 2 and 3 in part.** A rebuild of the prices builds the
+  or `--size 500` (step 3 again with that flag; the financials and events of step 4 are then
+  built again by themselves when the downloaded files are there; see
+  [the larger stock list](#a-larger-stock-list-without-survivorship-bias)).
+- **Step 3 again undoes steps 4 and 5 in part.** A rebuild of the prices builds the
   financials and the events again from the downloaded files, and removes the table of
   announcement scores, because each belongs to one set of prices. The downloaded texts and
   their scores are kept: `python -m data.edgar` and `python -m data.edgar --build` bring the
   table back without scoring anything twice.
 - **A cache built by an earlier version** (500 stocks, no `dollar_volume` column) has no cost
   per stock, and with financials added its volume carries a weak tell of later dividends.
-  Step 1 with `--skip-download` builds it again from the files already downloaded; do that
+  Step 3 with `--skip-download` builds it again from the files already downloaded; do that
   before adding anything to it.
 - **Announcement scores come with a standing doubt** (the scoring model may know how things
   went on, see [below](#company-announcements-scored-by-a-language-model)), so start without
   `--announcements`, and add it in a workspace of its own to see what it changes.
-- **`--keep-going`** runs round after round until `--total-runs` is reached or you stop it
-  (Ctrl+C, or `python -m agent.run --workdir runs/first --stop` in a second window). Only then
-  is validation looked at, once. Without it the command is one session of `max_runs` runs.
+- **`--keep-going`** runs round after round until `--total-runs` is reached or you stop it.
+  Only then is validation looked at, once. Without it the command is one session of
+  `max_runs` runs.
 - **Buy-only is the default.** The bar is the market: every stock on the list in equal
   amounts. A result is its lead over that bar, not its own Sharpe ratio.
 
@@ -235,9 +435,11 @@ What the agent can and cannot do:
   invested: there is no rule that moves money to cash when the market looks bad. (Trade rules
   can leave a little cash as a by-product, for instance a cap on single positions too tight for
   the number of names held. The result says how much was invested.)
-- It ranks individual stocks only. The ETFs in the cache are left out of its data, because a bond
-  or gold fund ranked among stocks turns the book into a bet between asset classes.
-  `--universe etfs` runs a session on the ETFs instead; the two are never ranked together.
+- It ranks individual stocks only. The ten ETFs in a Yahoo cache are left out of its data,
+  because a bond or gold fund ranked among stocks turns the book into a bet between asset
+  classes. `--universe etfs` runs a session on those ETFs instead; the two are never ranked
+  together. A Sharadar cache holds stocks only, so there the flag has nothing to rank and the
+  command stops with `error: the price data holds no etfs`.
 - It can only score on dev, and never sees a validation result. A score it can see is a score it
   can tune to, so validation is scored by the harness, for a shortlist chosen on dev, after the
   agent has stopped. The training process is handed prices that stop at the end of validation, a
@@ -593,8 +795,17 @@ Everything from 2024-01-01 on is the final exam, to be used once, at the end.
   `QUANT_UNSEAL_TEST=1` is set for that run:
 
   ```bash
-  QUANT_UNSEAL_TEST=1 python -m baselines.run --split test
+  QUANT_UNSEAL_TEST=1 python -m baselines.run --split test       # bash: set for this one command
   ```
+
+  ```powershell
+  $env:QUANT_UNSEAL_TEST = "1"; python -m baselines.run --split test; Remove-Item Env:QUANT_UNSEAL_TEST
+  ```
+
+  The last part of the PowerShell line matters. In bash the variable is set for the one
+  command. In PowerShell it stays set for as long as the window is open, and while it is set
+  `python -m agent.run`, `python -m agent.sanity`, `python -m agent.ablation` and
+  `python -m agent.predict` refuse to start (`error: QUANT_UNSEAL_TEST is set ...`).
 
 - The error message does not say how to unseal, so an agent that only sees the error is not told
   how to get around it. `python -m data.download` prints data-check details for the open period
@@ -669,7 +880,9 @@ which have to be found. It uses dev only and writes nothing to the real research
 
 `python -m data.download` fetches adjusted daily bars from 2010 for the 50 tickers in
 `data/universe.py` (40 large US stocks, 10 ETFs) and writes them to `data/cache/`, which is not
-committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else.
+committed. Set `QUANT_DATA_DIR` to keep the cache somewhere else (PowerShell:
+`$env:QUANT_DATA_DIR = "D:\quant-cache"`, bash: `export QUANT_DATA_DIR=/path/to/cache`; either
+holds for that terminal window only, so set it again in each new one).
 
 - Every run downloads the whole history again. Adjusted prices are rescaled each time a dividend
   is paid, so appending to an old file would mix two price bases. For the same reason scores can

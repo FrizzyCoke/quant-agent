@@ -62,7 +62,7 @@ from .blendmath import (
     compositions,
     equal_weights,
 )
-from .book import is_market
+from .book import is_market, rules_of, rules_text, starting_rules
 from .config import BLEND_MODEL
 from .paired import fresh_returns_path, returns_path, stored_returns
 from .periods import breakdown
@@ -171,6 +171,22 @@ def _members(session: Session, recipe: Recipe) -> dict[str, RunRecord]:
                 f"{name} trades the stored scores of {record.based_on} by other rules. A "
                 f"blend averages scores, and those are {record.based_on}'s: name that run. "
                 "The blend is traded by the session's standard rules"
+            )
+        book = session.config.book
+        if record.trade_rules and rules_of(book, record.trade_rules) != starting_rules(book):
+            # A run trained with rules of its own and no run to point back to
+            # (a rerun of a configuration that had some). Its dev result is of
+            # another book than the one the blend is traded by, and the pick
+            # of members, the fitted weights and the bar the blend has to
+            # clear (its best member) are all read from the members' results.
+            raise RequestError(
+                f"{name} is scored with trade rules of its own "
+                f"({rules_text(book, record.trade_rules)}). A blend averages scores and is "
+                "traded by the session's standard rules, and its members are chosen, weighted "
+                "and compared by their own dev results: a member under other rules would be "
+                "measured as another book than the blend. Train the same configuration again "
+                "with train_model, which scores it under the standard rules, and name that "
+                "run; the rules can be applied to the blend afterwards with trade_rules"
             )
         if is_blend(record):
             raise RequestError(

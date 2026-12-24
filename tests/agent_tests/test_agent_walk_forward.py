@@ -8,6 +8,7 @@ the auditor are shown results period by period.
 """
 
 import asyncio
+import json
 import textwrap
 
 import numpy as np
@@ -470,8 +471,11 @@ def build_features(prices):
     outcome = train(session, request(session, source, "dollars.py"))
     assert outcome.ok, outcome.message
     assert outcome.record.train["level_check"] == "passed"
-    # The check is a property of the code: it is made once, in the dev phase.
-    assert "level_check" not in outcome.record.train["validation_fit"]
+    # The validation phase makes the check again, on its own, longer panel:
+    # code can use a level on the rows only that panel has.
+    assert outcome.record.train["validation_fit"]["ok"]
+    kept = session.config.runs_dir / outcome.record.run_id / "validation_result.json"
+    assert json.loads(kept.read_text(encoding="utf-8"))["level_check"] == "passed"
 
 
 # --- what the researcher, the report and the auditor are shown --------------------------------

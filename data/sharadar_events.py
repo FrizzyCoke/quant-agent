@@ -42,8 +42,11 @@ The insiders table has no record of any kind for some companies, mostly ones
 that stopped trading before about 2010. For those "no insider bought" is not
 known, so their insider columns are blank instead of zero, and likewise the
 event columns of a company the events table never mentions. A file that ends
-before the prices do (downloaded earlier) leaves the rows after its last
-record blank, and the build says so (``data.events.Coverage``).
+before the prices do (downloaded earlier) leaves blank the rows that would
+need a day of filings it does not have: those after the first day following
+its last record on which companies can file, so not the Monday after a file
+that ends on Friday (``data.events.Coverage``). The build warns whenever that
+reaches the last day of the prices, the day a prediction is made from.
 
 Industries
 ----------
@@ -419,12 +422,23 @@ def build_events(directory: Path, prices: pd.DataFrame) -> tuple[pd.DataFrame, d
 
     # A file that ends before the prices do leaves blank rows at the end.
     # Said out loud, because those rows are in the period nobody looks at.
-    last_price = prices.index.get_level_values("date").max()
-    out_of_date = {}
-    for table, cover in ((EVENTS_TABLE, filings_cover), (INSIDERS_TABLE, trades_cover)):
+    # A table that is blank throughout the last day of the prices is said
+    # whatever the number of days: that is the row a prediction is made from,
+    # and a model given blanks there still answers.
+    days = prices.index.get_level_values("date")
+    last_price = days.max()
+    last_rows = panel[days == last_price]
+    out_of_date, blank_on_the_last_day = {}, {}
+    for table, cover, columns in (
+        (EVENTS_TABLE, filings_cover, rules.FILING_COLUMNS),
+        (INSIDERS_TABLE, trades_cover, rules.TRADE_COLUMNS),
+    ):
         behind = (last_price - cover.until).days if cover.until is not None else 0
         if behind > STALE_AFTER_DAYS:
             out_of_date[table] = int(behind)
+        if last_rows[list(columns)].isna().all().all():
+            ends_early = cover.until is not None and last_price > rules.next_filing_day(cover.until)
+            blank_on_the_last_day[table] = int(behind) if ends_early else 0
     n_tickers = len(tickers)
 
     summary = {
@@ -453,6 +467,10 @@ def build_events(directory: Path, prices: pd.DataFrame) -> tuple[pd.DataFrame, d
         # A table that ends before the prices do, with the days it is behind: its
         # columns are blank on the rows after its last record.
         "out_of_date": out_of_date,
+        # A table without a single value on the last day of the prices, with the
+        # days its file is behind (0 when that is not why: the file has no row
+        # of any company that has a price that day).
+        "blank_on_the_last_day": blank_on_the_last_day,
         # A code in the sector or industry column is the position of its name here.
         "sectors": names["sector"],
         "industries": names["industry"],
@@ -496,6 +514,22 @@ def format_events_summary(summary: dict) -> str:
             f"WARNING: the '{table}' file ends {behind} days before the prices do, so its "
             "columns are blank on the last rows. Download the table again to fill them: "
             "python -m data.sharadar --add-events"
+        )
+    for table, behind in (summary.get("blank_on_the_last_day") or {}).items():
+        if table in (summary.get("out_of_date") or {}):
+            continue  # said above
+        why = (
+            f"the file ends {behind} days before the prices do, and companies could file on a "
+            "day in between"
+            if behind > 0
+            else "the file has no row of any company with a price on that day"
+        )
+        lines.append(
+            f"WARNING: every column made from the '{table}' file is blank on the last day of "
+            f"the prices: {why}. A model that reads those columns sees only blanks on that day. "
+            "Download the table again once Sharadar has the missing days: "
+            "python -m data.sharadar --add-events (for daily predictions, the --update of "
+            "agent.predict)"
         )
     return "\n".join(lines)
 

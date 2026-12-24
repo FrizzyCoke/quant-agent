@@ -56,11 +56,16 @@ worker that starts and then fails is an error of the run like any other.
 
 A worker's standard error goes to a file of its own, not to the runner's:
 a worker that held the runner's would keep whoever waits for the runner
-waiting after the runner was killed. On Linux a forked worker is killed by
-the kernel when the runner dies. Elsewhere a worker ends itself when the
-runner's end of its pipe closes, which it notices between two steps of
-Python, so a worker inside one long call of compiled code outlives a killed
-runner until that call returns.
+waiting after the runner was killed. The file lies in the folder that is
+closed to strategy code, and by the time a worker is asked the runner's own
+sandbox is on and refuses that folder to the runner as well. So the runner
+opens each file for reading when it starts the worker, and reads the worker's
+last words through that when the worker has gone without an answer.
+
+On Linux a forked worker is killed by the kernel when the runner dies.
+Elsewhere a worker ends itself when the runner's end of its pipe closes,
+which it notices between two steps of Python, so a worker inside one long
+call of compiled code outlives a killed runner until that call returns.
 
 This module imports nothing heavy at the top: a spawned worker waits for its
 turn as a bare interpreter and loads pandas only when it is told to get ready.
@@ -93,6 +98,10 @@ PROBE = bytes(range(256))
 # take to end before it is killed.
 HELLO_TIMEOUT_S = 120.0
 EXIT_TIMEOUT_S = 10.0
+# How long a worker that went without an answer is waited for before it is
+# killed, and how much of what it wrote to standard error is passed on.
+GONE_TIMEOUT_S = 2.0
+LAST_WORDS_BYTES = 600
 PANEL_FILE = "panel.parquet"
 # What a run's result says under ``isolation``. The text is kept to what
 # happened. What it means for the checks is said to the auditor and in the
@@ -135,7 +144,14 @@ class _Worker:
     """One started worker: where to write its request, where to read its answer."""
 
     def __init__(
-        self, send: Any, recv: Any, pid: int | None, process: Any, scratch: Path, errors: Path
+        self,
+        send: Any,
+        recv: Any,
+        pid: int | None,
+        process: Any,
+        scratch: Path,
+        errors: Path,
+        errors_read: Any = None,
     ) -> None:
         self.send = send
         self.recv = recv
@@ -143,6 +159,10 @@ class _Worker:
         self.process = process  # spawned
         self.scratch = scratch  # the one folder it may write in
         self.errors = errors  # where its standard error goes
+        # That file, opened for reading when the worker was started. Later
+        # the runner's sandbox refuses to open it.
+        self.errors_read = errors_read
+        self.last_words = ""  # the end of that file, read when the worker is collected
         # A forked worker was born knowing the setup and has nothing to prove.
         self.introduced = process is None  # it has been sent the setup
         self.greeted = process is None  # its hello was read and made sense
@@ -162,36 +182,49 @@ class _Worker:
                 pass
 
     def end(self, wait_s: float = EXIT_TIMEOUT_S) -> int | None:
-        """Close the pipes, which tells an idle worker to go, and collect the process."""
+        """Close the pipes, which tells an idle worker to go, and collect the process.
+
+        What the worker wrote last to standard error is kept in
+        ``last_words``. It is read here, when the process has ended and has
+        written all it will, and the file is closed here, so that the folder
+        it lies in can be removed (Windows removes no file that is open).
+        """
         self.hang_up()
-        if self.exit_code is not None:
-            return self.exit_code
+        if self.exit_code is None:
+            self.exit_code = self._collect(wait_s)
+        if self.errors_read is not None:
+            self.last_words = _tail_of(self.errors_read)
+            try:
+                self.errors_read.close()
+            except OSError:
+                pass
+            self.errors_read = None
+        return self.exit_code
+
+    def _collect(self, wait_s: float) -> int:
+        """Wait for the process to end, kill it if it does not, and return its exit code."""
         if self.process is not None:
             try:
-                self.exit_code = self.process.wait(timeout=wait_s)
+                return self.process.wait(timeout=wait_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.exit_code = self.process.wait()
-            return self.exit_code
+                return self.process.wait()
         assert self.pid is not None
         waited = 0.0
         while True:
             try:
                 done, status = os.waitpid(self.pid, os.WNOHANG)
             except ChildProcessError:
-                self.exit_code = 0
-                return self.exit_code
+                return 0
             if done:
-                self.exit_code = os.waitstatus_to_exitcode(status)
-                return self.exit_code
+                return os.waitstatus_to_exitcode(status)
             if waited >= wait_s:
                 try:
                     os.kill(self.pid, signal.SIGKILL)
                 except OSError:
                     pass
                 _, status = os.waitpid(self.pid, 0)
-                self.exit_code = os.waitstatus_to_exitcode(status)
-                return self.exit_code
+                return os.waitstatus_to_exitcode(status)
             threading.Event().wait(0.02)
             waited += 0.02
 
@@ -251,9 +284,16 @@ class Isolated:
                 self._scratch.append(scratch)
                 assert self._dir is not None
                 errors = self._dir / f"worker-{number}.err"
-                worker = (
-                    self._fork(scratch, errors) if mode == "fork" else self._spawn(scratch, errors)
-                )
+                # Made and opened for reading now. When the worker is asked,
+                # the runner's sandbox has closed this folder.
+                errors.touch(mode=0o600)
+                errors_read = open(errors, "rb")  # closed by the worker object, in end()
+                try:
+                    start = self._fork if mode == "fork" else self._spawn
+                    worker = start(scratch, errors, errors_read)
+                except BaseException:
+                    errors_read.close()
+                    raise
                 self._workers[key] = worker
                 self._order.append(key)
                 if number == 0 and not worker.greeted:
@@ -286,7 +326,10 @@ class Isolated:
             self.prices.to_parquet(self._dir / PANEL_FILE, compression=None)
         return base
 
-    def _fork(self, scratch: Path, errors: Path) -> _Worker:
+    def _fork(self, scratch: Path, errors: Path, errors_read: Any) -> _Worker:
+        # The worker is born with the runner's open files. It has no use for
+        # the runner's view of what the workers wrote, its own included.
+        self._parent_fds.append(errors_read.fileno())
         request_read, request_write = os.pipe()
         answer_read, answer_write = os.pipe()
         runner_pid = os.getpid()
@@ -321,10 +364,16 @@ class Isolated:
         os.close(answer_write)
         self._parent_fds += [request_write, answer_read]
         return _Worker(
-            os.fdopen(request_write, "wb"), os.fdopen(answer_read, "rb"), pid, None, scratch, errors
+            os.fdopen(request_write, "wb"),
+            os.fdopen(answer_read, "rb"),
+            pid,
+            None,
+            scratch,
+            errors,
+            errors_read,
         )
 
-    def _spawn(self, scratch: Path, errors: Path) -> _Worker:
+    def _spawn(self, scratch: Path, errors: Path, errors_read: Any) -> _Worker:
         # Nothing is written to it here. A process that never reads would
         # hold up a write as soon as the text no longer fits the pipe, so the
         # first words go out where a wait can be given up (``_introduce``).
@@ -336,7 +385,7 @@ class Isolated:
                 stdout=subprocess.PIPE,
                 stderr=stderr,
             )
-        return _Worker(process.stdin, process.stdout, None, process, scratch, errors)
+        return _Worker(process.stdin, process.stdout, None, process, scratch, errors, errors_read)
 
     def _send_setup(self, worker: _Worker) -> None:
         worker.introduced = True
@@ -367,7 +416,14 @@ class Isolated:
                 worker.process.kill()
             got.append(f"no answer within {timeout_s:g} s")
         if got[0]:
-            raise Unavailable(f"a worker process could not be talked to: {got[0]}")
+            # What it said as it went is the reason (a library that does not
+            # load, an interpreter that is not one). No strategy code has run
+            # anywhere yet, so these are the words of Python and of the
+            # libraries only.
+            worker.end(wait_s=GONE_TIMEOUT_S)
+            # On one line: this text becomes the run's note on how it was checked.
+            words = " ".join(worker.last_words.split())
+            raise Unavailable(f"a worker process could not be talked to: {got[0]}{words}")
         worker.greeted = True
 
     @staticmethod
@@ -446,9 +502,9 @@ class Isolated:
             if not worker.greeted:
                 problem = self._read_hello(worker)
                 if problem:
+                    worker.end(wait_s=GONE_TIMEOUT_S)
                     raise RuntimeError(
-                        f"a worker process could not be talked to: {problem}"
-                        + _tail_of(worker.errors)
+                        f"a worker process could not be talked to: {problem}{worker.last_words}"
                     )
                 worker.greeted = True
             return self._answer(worker, self._runner.panel_index(self.prices, spec))
@@ -499,11 +555,11 @@ class Isolated:
 
     @staticmethod
     def _gone(worker: _Worker) -> str:
-        code = worker.end(wait_s=2.0)
+        code = worker.end(wait_s=GONE_TIMEOUT_S)
         hint = " (killed, which is what running out of memory looks like)" if code == -9 else ""
         return (
             f"the process that builds the features ended without an answer (exit code {code})"
-            f"{hint}{_tail_of(worker.errors)}"
+            f"{hint}{worker.last_words}"
         )
 
     def close(self) -> None:
@@ -548,11 +604,18 @@ def remove_tree(folder: Path) -> None:
         pass
 
 
-def _tail_of(errors: Path, limit: int = 600) -> str:
-    """The end of what a worker wrote to standard error, for an error message."""
+def _tail_of(errors_read: Any, limit: int = LAST_WORDS_BYTES) -> str:
+    """The end of what a worker wrote to standard error, for an error message.
+
+    ``errors_read`` is the worker's file as the runner opened it when it
+    started the worker. Reading from an open file asks the sandbox nothing;
+    opening the file by its name now would be refused.
+    """
     try:
-        text = errors.read_bytes()[-limit:].decode("utf-8", errors="replace").strip()
-    except OSError:
+        size = errors_read.seek(0, os.SEEK_END)
+        errors_read.seek(max(0, size - limit))
+        text = errors_read.read(limit).decode("utf-8", errors="replace").strip()
+    except (OSError, ValueError):
         return ""
     return f". Its last words: {text}" if text else ""
 

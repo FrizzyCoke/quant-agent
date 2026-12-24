@@ -14,24 +14,49 @@ It is read-only research: no trading, no orders, no brokerage access.
 
 ## Run it
 
-From the repository root:
+From the repository root, in a terminal that has the project's packages
+switched on (see [Setup](../README.md#setup) in the main README). These lines
+are the same in Windows PowerShell and in bash:
 
 ```bash
 pip install -e ".[dev,agent]"
-python -m data.download                    # once: fills the price cache
-export ANTHROPIC_API_KEY=sk-ant-...        # from console.anthropic.com
+python -m data.download                    # once: fills the price cache (Yahoo)
 
 python -m agent.run --goal "beat the market after costs" --budget 2
 ```
 
-The key can also sit in a file named `.env` in the folder you run from, which
-is not in git: `cp .env.example .env` and put the key there. See "Settings
-file and API key" below.
+With a Sharadar subscription the price cache is built another way: the main
+README has the whole order of commands under
+[Everything together](../README.md#everything-together-on-sharadar-data-in-order).
 
-PyTorch is optional: `pip install -e ".[dev,agent,torch]"` (or `pip install
-torch` afterwards) lets the agent write neural nets of its own. Without it the
-agent is told so and builds from scikit-learn and LightGBM. See "Models of the
-agent's own" below.
+**With a Claude subscription (Pro or Max) there is no key step.** Log in once
+with Claude Code (type `claude` in a terminal, then `/login`), and run the
+lines above as they are. The run prints a line that begins
+`[harness] API key: none found.`, which is expected: the session uses that
+login. The dollar figures it prints are then an estimate at the API's list
+prices and not a charge (see "On a Claude subscription instead of an API key"
+under [Keep going until you stop it](#keep-going-until-you-stop-it)).
+
+**With an API key** from console.anthropic.com, set it in the terminal window
+before the run:
+
+```powershell
+$env:ANTHROPIC_API_KEY = "sk-ant-..."      # Windows PowerShell
+```
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...        # Linux, macOS
+```
+
+The key can also sit in a file named `.env` in the folder you run from, which
+is not in git: copy `.env.example` to `.env` (`Copy-Item .env.example .env` in
+PowerShell, `cp .env.example .env` in bash) and put the key there. See
+[Settings file and API key](#settings-file-and-api-key) below.
+
+PyTorch is optional: it lets the agent write neural nets of its own, and the
+line that installs it is in the main README's [Setup](../README.md#setup).
+Without it the agent is told so and builds from scikit-learn and LightGBM. See
+"Models of the agent's own" below.
 
 To try it without downloading anything, add `--demo`. It writes simulated
 prices into a price cache of its own inside the workspace and points the data
@@ -232,10 +257,16 @@ from a second window do not depend on it.
 
 ### Stocks and ETFs
 
-The price cache holds 40 stocks and 10 ETFs, and a session ranks one kind
-only: individual stocks by default, the ETFs with `--universe etfs`. The other
+This section is about the Yahoo price cache, the one `python -m data.download`
+builds: it holds 40 stocks and 10 ETFs, and a session ranks one kind only:
+individual stocks by default, the ETFs with `--universe etfs`. The other
 kind is left out of the panel altogether, so strategy code never sees it and
 the referee's book never holds it.
+
+The Sharadar cache, the one `python -m data.sharadar` builds, holds about
+1,500 tradable stocks on each day and no ETFs at all. There every session is a
+stock session, and `--universe etfs` stops before anything is trained or any
+model is called, with `error: the price data holds no etfs` and exit code 2.
 
 They are kept apart because a cross-sectional ranking only means something
 among assets of one kind. Ranked with stocks, a Treasury or gold fund lands at
@@ -365,10 +396,16 @@ named like a key in it. The key is read from:
    command is run from. `.env` is in `.gitignore`; `.env.example` is the
    template to copy. Nothing else in that file is read.
 
-The run prints where the key came from, never the key. With neither, it says
-so and carries on, because the Claude Code binary the SDK drives may have a
-login of its own on your machine; if it has none, the session fails at its
-first call and the exit code is 1. The key goes no further than the harness
+The run prints where the key came from, never the key. With neither, it
+prints `[harness] API key: none found.` with a sentence on what that means,
+and carries on, because the Claude Code binary the SDK drives uses the login
+Claude Code has on your machine. That is the normal way with a Claude
+subscription: log in once with `claude`, then `/login`. If there is no login
+either, the session fails at its first call and the exit code is 1. A `.env`
+that still has the stand-in from `.env.example` (`sk-ant-...`) counts as no
+key. The file is read whichever way Windows wrote it (UTF-8 with or without a
+byte order mark, or the UTF-16 that `echo ... > .env` gives in Windows
+PowerShell). The key goes no further than the harness
 and that binary: strategy code runs in a process with no key in its
 environment and is refused the `.env` file, the home folder and the
 repository by the sandbox.
@@ -998,11 +1035,12 @@ def build_model(params):
   it builds each model, so the same file and settings give the same scores.
 - The model is fitted once per dev period and again for validation, each time
   on a longer window, inside the same time limit as any run (`train_timeout_s`,
-  900 seconds per pass by default). There is no cap on its size: a model that
+  1,800 seconds per phase by default). There is no cap on its size: a model that
   is too slow times out and the run fails.
 
-**PyTorch** is an optional install (`pip install torch`; the CPU build is
-enough and is what this was tried on). When it is installed the agent may
+**PyTorch** is an optional install (the line is in the main README's
+[Setup](../README.md#setup); the CPU build is enough and is what this was
+tried on). When it is installed the agent may
 `import torch`; when it is not, the prompt says so, the PyTorch example is
 left out, and a strategy that imports it is turned away before it costs a
 run. Training runs on the processor, on up to four threads. Nothing stops PyTorch
@@ -1303,7 +1341,12 @@ features were computed (`isolation` in the run's `result.json`).
 `QUANT_AGENT_ISOLATION` chooses for you when set in the environment: `fork`,
 `spawn`, or `off`. It is there to find out whether the workers are behind a
 problem; `off` gives the guard up, and the report and the auditor will say
-so. Any other value is refused before a run is spent.
+so. Any other value is refused before a run is spent. In bash it is written
+in front of the one command it is meant for:
+`QUANT_AGENT_ISOLATION=spawn python -m agent.sanity --demo`. In PowerShell it
+is set on a line of its own, `$env:QUANT_AGENT_ISOLATION = "spawn"`, and then
+holds for every command in that window until
+`Remove-Item Env:QUANT_AGENT_ISOLATION` takes it away.
 
 When a run is stopped or reaches its time limit, the training process is
 killed and its workers go with it: on Linux the kernel kills them, elsewhere
@@ -1597,8 +1640,9 @@ default long-short book without anything being a day early. So one more check
 opens a buy-only session on the shuffled copy the way research opens one,
 lets it train its baseline and one run, and compares the daily returns it
 stored with the market and the standard book made here from the same scores.
-They are one calculation done twice and must agree on every day. That is 16
-checks with all three models and 14 with `--models ridge,lightgbm`.
+They are one calculation done twice and must agree on every day. That is 18
+checks with all three models, 16 with `--models ridge,lightgbm` and 14 with
+`--models ridge`.
 
 The rule code deserves the extra look because it is handed the return each
 position goes on to earn, so that a book can drift with prices between two
@@ -2131,22 +2175,27 @@ dropped if it had not reached the record, the next time the command starts.
 python -m pytest tests/agent_tests     # or plain `python -m pytest` for everything
 ```
 
-About 1,890 tests in all, thirty to forty minutes on four cores with
+About 2,150 tests in all, thirty to forty minutes on four cores with
 `pytest-xdist` (`python -m pytest tests -n 4`; every training run in them is two
-processes). They run on simulated prices through the
-real loader and referee, and need neither a download nor an API key. Four of
+processes). `pytest-xdist` is what gives pytest the `-n` flag, and it comes
+with `pip install -e ".[dev,agent]"`. They run on simulated prices through the
+real loader and referee, and need neither a download nor an API key. Five of
 them (`test_agent_e2e.py`) drive the real Claude Code binary that ships with
 the SDK through whole sessions against a local mock of the Anthropic API,
 which is how the hooks and budget caps are checked in the real agent loop.
 One of them carries on into the audit: the auditor's session runs through the
-same binary against the same mock. `AGENT_SKIP_E2E=1` skips those four. Two
-tests train the PyTorch example and are skipped when PyTorch is not installed.
+same binary against the same mock. `AGENT_SKIP_E2E=1` in the environment skips
+those five (bash: `AGENT_SKIP_E2E=1 python -m pytest`; PowerShell:
+`$env:AGENT_SKIP_E2E = "1"` on a line of its own before the command, and
+`Remove-Item Env:AGENT_SKIP_E2E` to take it away again). Two
+tests need PyTorch and are skipped when it is not installed.
 Seven more (`test_agent_keepgoing_e2e.py`) drive whole searches that keep
 going through the same binary: rounds up to a cap, a stop from another window,
 a refused API call that is waited out, a researcher with nothing left to try,
 a search carried on by the same command, and Ctrl+C once and twice (those two
 on Linux and macOS only). `AGENT_SKIP_E2E=1` skips them too.
-One more (`test_agent_together.py`) runs a single search with every feature
+One more file (`test_agent_together.py`, twelve tests on one search) runs a
+single search with every feature
 switched on at once: a buy-only book, rounds that keep going, company
 financials, events and announcement scores in one strategy file, a model of
 the researcher's own, a blend, other trade rules, the one look at validation

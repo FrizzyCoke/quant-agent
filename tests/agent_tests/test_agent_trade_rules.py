@@ -454,6 +454,9 @@ def test_what_cannot_be_traded_by_other_rules_is_refused_before_it_costs_a_run(s
         ("r002", {}, "name at least one setting"),
         ("r002", {"hold": 0.3, "keep": 0.1}, "keep"),
         ("r002", {"hold": 1.5}, "hold"),
+        # A cap that is a slip of the pen, and one that no book of these 12 stocks can fill.
+        ("r002", {"max_weight": 1e-12}, "max_weight must be at least 0.0001"),
+        ("r002", {"max_weight": 0.05}, "cannot give an invested book here: this session has 12"),
     ):
         with pytest.raises(RequestError, match=says):
             apply_rules(session, run_id, args, "h")
@@ -499,6 +502,62 @@ def test_a_cap_too_tight_for_the_names_held_leaves_cash_and_says_so(session):
     line = book_lines(session, made, session.log.runs()["r001"])[0]
     assert "2 names held on an average day, 40.0% of the capital invested on average" in line
     assert _names(1.2) == "1 name" and _names(0.4) == "0 names" and _names(23.5) == "24 names"
+
+
+def test_a_cap_is_held_against_the_length_of_the_list(session):
+    assert len(TICKERS) == 12
+    # A twelfth in each of twelve names is a full book: the smallest cap that can be.
+    full = apply_rules(session, "r002", {"hold": 1.0, "keep": 1.0, "max_weight": 1 / 12}, "h")
+    assert book_summary(full.record)["gross"] == pytest.approx(1.0)
+    used = session.budget.runs_used
+    with pytest.raises(RequestError, match="smallest cap that can fill a book of this list is"):
+        apply_rules(session, "r002", {"hold": 1.0, "keep": 1.0, "max_weight": 0.08}, "h")
+    assert session.budget.runs_used == used
+    assert schema("long_only")["properties"]["max_weight"]["minimum"] == 1e-4
+
+
+def test_other_rules_are_refused_where_the_session_ranks_by_ic(tmp_path):
+    """The IC is of the scores, and the same however they are traded: every variant would tie."""
+    other = Session.create(make_config(tmp_path, rank_by="ic", max_runs=3))
+    with pytest.raises(RequestError, match="ranks its runs by ic"):
+        apply_rules(other, "r002", {"hold": 0.2}, "h")
+    result = call(ResearchTools(other).trade_rules({"run_id": "r002", "hold": 0.2}))
+    assert result["is_error"] and "no budget was used" in text(result)
+    assert "0/3 training runs used" in text(result)
+    assert other.budget.runs_used == 0 and other.log.runs() == {}
+
+
+def test_a_run_trained_with_rules_of_its_own_cannot_be_a_member_of_a_blend(session):
+    """A rerun of a run that had rules: rules of its own, and no run here to point back to."""
+
+    def trained_with(rules, name):
+        outcome = train(
+            session,
+            TrainRequest(
+                strategy_file=write_strategy(session, "look.py", LOOKBACKS),
+                model="signal",
+                params={"weights": {name: 1.0}},
+                hypothesis="as a rerun would",
+                trade_rules=rules,
+            ),
+        )
+        assert outcome.ok, outcome.message
+        return evaluate_run(session, outcome.record.run_id)[0]
+
+    own = trained_with(check_rules({**STANDARD, "hold": 1.0, "keep": 1.0}), "m18")
+    assert own.trade_rules and own.based_on is None
+    used, runs = session.budget.runs_used, len(session.log.runs())
+    # Its dev result is of another book than the blend's: the choice of members,
+    # the fitted weights and the bar the blend must clear would compare two books.
+    with pytest.raises(RequestError, match=f"{own.run_id} is scored with trade rules of its own"):
+        make_blend(session, parse_recipe({"members": [own.run_id, "r002"]}, 20.0), "h")
+    with pytest.raises(RequestError, match="Train the same configuration again with train_model"):
+        make_blend(session, parse_recipe({"members": ["r003", own.run_id, "r002"]}, 20.0), "h")
+    assert session.budget.runs_used == used and len(session.log.runs()) == runs
+    # The standard rules written out are no rules of its own: such a run is a member like any.
+    plain = trained_with(dict(STANDARD), "m9")
+    blended = make_blend(session, parse_recipe({"members": [plain.run_id, "r002"]}, 20.0), "h")
+    assert blended.ok and is_blend(blended.record), blended.message
 
 
 def test_a_run_trained_with_rules_of_its_own_knows_the_fingerprint_of_its_scores(session):

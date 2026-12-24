@@ -150,6 +150,7 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
         "to_xml",
         "to_latex",
         "to_markdown",
+        "to_string",  # with buf= it writes a file
         "tofile",
         "fromfile",
         "load",
@@ -161,6 +162,10 @@ BANNED_ATTRIBUTES = BANNED_MODULE_PARTS | frozenset(
         "savez_compressed",
         "savetxt",
         "memmap",
+        # numpy's own ways to open a file by its path: np.lib.npyio.DataSource(None).open(path)
+        # hands back the open file, NpzFile(path) an archive.
+        "DataSource",
+        "NpzFile",
         "dump",
         "dumps",
         "save_model",

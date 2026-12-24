@@ -91,6 +91,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from data.edgar import plain_output
 from referee.engine import long_short_weights
 from referee.portfolio import build_book, describe_rules, trailing_volatility
 
@@ -117,7 +118,9 @@ from .training import (
     _private_dirs,
     _run_phase,
     isolation_setting,
+    ran_out_of_time,
     ticker_seed,
+    was_cut_short,
 )
 
 RECORD_FILE = "record.jsonl"
@@ -920,27 +923,80 @@ def _score_component(
         raise PredictError(str(exc)) from exc
     if isolation:
         job["isolation"] = isolation
-    result, _ = _run_phase(job, session.config.train_timeout_s, ticker_seed(session, source))
+    timeout_s = session.config.train_timeout_s
+    result, _ = _run_phase(job, timeout_s, ticker_seed(session, source))
     path = out_dir / LIVE_PREDICTIONS
     if not result.get("ok") or not path.is_file() or path.is_symlink():
-        error = str(result.get("error") or "no scores were written")
-        if result.get("error") and error != CUT_SHORT and not error.startswith("training timed"):
-            # Anything else is, or may quote, words of the strategy code,
-            # which had the latest prices in front of it. Only the kind of
-            # error is passed on, so that nothing of them leaves with it.
-            kind = str(result.get("error_type") or "a process that ended without a result")
-            error = (
-                f"the fit stopped ({kind[:60]}). The message is not shown, because the code "
-                "was looking at the latest prices. `python -m agent.run --rerun` runs the "
-                "same code on the research data, where its messages can be read."
-            )
-        raise PredictError(f"the model of {part['run']} could not be fitted: {error}")
+        raise PredictError(
+            f"the model of {part['run']} could not be fitted: {_why_no_scores(result, timeout_s)}"
+        )
     frame = pd.read_parquet(path)
     if list(frame.columns) != ["date", "ticker", "score"]:
-        raise PredictError(f"unexpected score columns from {part['run']}: {list(frame.columns)}")
+        # The names are not shown: the file lay where the strategy code could write.
+        raise PredictError(f"the scores of {part['run']} are not in the columns they should be")
     frame["date"] = pd.to_datetime(frame["date"])
     frame["score"] = pd.to_numeric(frame["score"], errors="coerce").astype("float64")
     return frame.set_index(["date", "ticker"])["score"].sort_index(), result
+
+
+# The kinds of error whose name is shown when a fit on the latest prices
+# fails: the harness's own word for code it refused, and Python's and numpy's
+# own errors. The name of any other kind is a text the strategy code chose
+# (``type("any words at all", (Exception,), {})`` makes one), so it could
+# carry whatever the code had worked out from the latest prices.
+SHOWN_ERROR_KINDS = frozenset(
+    {
+        "rejected",
+        "StrategyError",
+        "ValueError",
+        "KeyError",
+        "TypeError",
+        "IndexError",
+        "AttributeError",
+        "ZeroDivisionError",
+        "FloatingPointError",
+        "OverflowError",
+        "MemoryError",
+        "RuntimeError",
+        "RecursionError",
+        "ImportError",
+        "ModuleNotFoundError",
+        "NameError",
+        "AssertionError",
+        "NotImplementedError",
+        "LinAlgError",
+    }
+)
+
+
+def _why_no_scores(result: dict[str, Any], timeout_s: int) -> str:
+    """Why a fit on the latest prices gave no scores, in words that are all the harness's own.
+
+    The result was written by a process that ran strategy code with the
+    latest prices in front of it. Its error text is, or may quote, that
+    code's words, and so is the name of the error, so neither is shown and
+    neither is trusted to say what happened: that a stop or the time limit
+    ended the fit is taken from what ``_run_phase`` saw. Of the name, only
+    one out of a fixed list is passed on.
+    """
+    if was_cut_short(result):
+        return CUT_SHORT
+    if ran_out_of_time(result):
+        return f"training timed out after {timeout_s}s"
+    if not result.get("error"):
+        return "no scores were written"
+    kind = result.get("error_type")
+    if kind is None:
+        shown = "a process that ended without a result"
+    elif isinstance(kind, str) and kind in SHOWN_ERROR_KINDS:
+        shown = kind
+    else:
+        shown = "an error of the strategy code's own kind"
+    return (
+        f"the fit stopped ({shown}). The message is not shown, because the code "
+        "was looking at the latest prices. `python -m agent.run --rerun` runs the "
+        "same code on the research data, where its messages can be read."
+    )
 
 
 def period_of(session: Session, day: pd.Timestamp) -> tuple[Period, pd.Timestamp]:
@@ -1013,8 +1069,8 @@ def make_scores(
                 {
                     "run": part["run"],
                     "fit_end": job.fit_end,
-                    "n_train_rows": result.get("n_train_rows"),
-                    "n_features": result.get("n_features"),
+                    "n_train_rows": _count(result.get("n_train_rows")),
+                    "n_features": _count(result.get("n_features")),
                 }
             )
         joined = pd.concat(pieces).sort_index()
@@ -1025,6 +1081,11 @@ def make_scores(
     first = min(series.index.get_level_values("date").min() for series in scores.values())
     combined = blend_scores(scores, [((first, day), blend["weights"])], blend["normalise"])
     return smooth_scores(combined, float(blend["smooth_halflife"])).rename("score"), fits
+
+
+def _count(value: Any) -> int | None:
+    """A count from a fit's result for the record, and nothing but a count."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def scores_on(scores: pd.Series, day: pd.Timestamp) -> pd.Series:
@@ -1899,6 +1960,10 @@ def main(argv: list[str] | None = None, now: datetime | None = None) -> int:
     they were saved late, the prices have no new day, or ``--verify`` found
     the record changed; 2, nothing was saved, with the reason.
     """
+    # A terminal or a file that cannot show a character gets "?" in its place.
+    # Left alone, Windows stops the command with UnicodeEncodeError in the
+    # middle of its output whenever that is piped or sent to a file.
+    plain_output()
     args = parse_args(argv)
     try:
         return run(args, now)

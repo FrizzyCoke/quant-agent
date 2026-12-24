@@ -136,7 +136,16 @@ class SearchSoFar:
     finished: str | None = None  # when the search was finished
     paused: str | None = None  # when it was paused
     reason: str | None = None  # why
+    # What the look at validation came to when the search was finished: the
+    # shortlisted runs that were scored, and when there were none, why. Both
+    # None for a finish from before this was recorded.
+    scored: list[str] | None = None
+    nothing: str | None = None
     round_of: dict[str, int] = dataclasses.field(default_factory=dict)  # session id -> round
+    # By session id: the data each round ran on (its tag, None where the
+    # round's start recorded none) and what it used, as (runs, dollars).
+    data_of: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    used_by: dict[str, tuple[int, float]] = dataclasses.field(default_factory=dict)
 
     @property
     def state(self) -> str:
@@ -144,9 +153,28 @@ class SearchSoFar:
             return "finished"
         return "paused" if self.paused else "running"
 
+    def on_other_data(self, tag: str | None) -> tuple[int, int, float]:
+        """(rounds, runs, dollars) of the rounds known to have run on other data than ``tag``.
 
-def _spend(event: dict[str, Any]) -> float:
-    """The larger of our estimate and Claude Code's own total, as the budget counts it."""
+        The totals of a search count every round in the log, because money
+        spent is spent. After the prices were downloaded again, the runs of
+        the rounds before are no longer ranked, and this says how much of the
+        totals they are. A round whose start recorded no data counts as on
+        this data.
+        """
+        if tag is None:
+            return 0, 0, 0.0
+        other = [sid for sid, made_on in self.data_of.items() if made_on not in (None, tag)]
+        used = [self.used_by.get(sid, (0, 0.0)) for sid in other]
+        return len(other), sum(runs for runs, _ in used), sum(usd for _, usd in used)
+
+
+def spend_of(event: dict[str, Any]) -> float:
+    """The larger of our estimate and Claude Code's own total, as the budget counts it.
+
+    The one rule for what a session cost, from the end of a session in the
+    log: the caps, the report and the dashboard all use it.
+    """
     found = 0.0
     for key in ("estimated_usd", "reported_usd"):
         value = event.get(key)
@@ -164,18 +192,28 @@ def so_far(log: ResearchLog) -> SearchSoFar:
         if kind == "session" and what == "start" and event.get("keep_going") is True:
             found.rounds += 1
             found.round_of[session_id] = found.rounds
+            dataset = event.get("dataset")
+            tag = dataset.get("tag") if isinstance(dataset, dict) else None
+            found.data_of[session_id] = str(tag) if tag else None
             ended[session_id] = False
             found.finished = found.paused = found.reason = None
+            found.scored = found.nothing = None
         elif kind == "session" and what == "end" and ended.get(session_id) is False:
             ended[session_id] = True
             runs = event.get("runs_used")
-            found.runs += runs if isinstance(runs, int) and not isinstance(runs, bool) else 0
-            found.usd += _spend(event)
+            runs = runs if isinstance(runs, int) and not isinstance(runs, bool) else 0
+            found.runs += runs
+            found.usd += spend_of(event)
+            found.used_by[session_id] = (runs, spend_of(event))
         elif kind == "search" and what in ("finish", "pause"):
             stamp, reason = str(event.get("ts") or ""), str(event.get("reason") or "")
             found.finished = stamp if what == "finish" else None
             found.paused = stamp if what == "pause" else None
             found.reason = reason
+            scored, nothing = event.get("scored"), event.get("nothing")
+            recorded = what == "finish" and isinstance(scored, list)
+            found.scored = [str(run_id) for run_id in scored] if recorded else None
+            found.nothing = str(nothing) if recorded and nothing else None
     still_open = [session_id for session_id, done in ended.items() if not done]
     found.open_round = still_open[-1] if still_open else None
     return found
@@ -237,7 +275,7 @@ def close_open_round(config: AgentConfig, log: ResearchLog) -> bool:
         event="end",
         stop_reason="the program was closed while this round was running",
         runs_used=runs if isinstance(runs, int) and not isinstance(runs, bool) else 0,
-        estimated_usd=_spend(note),
+        estimated_usd=spend_of(note),
         reported_usd=None,
     )
     return True
@@ -591,19 +629,48 @@ def _clock(epoch: float) -> str:
 
 
 # --- caps ----------------------------------------------------------------------------
-def cap_reached(state: SearchSoFar, config: AgentConfig) -> str | None:
-    """Why the search has reached a cap the person set, or None."""
+def earlier_data_note(state: SearchSoFar, tag: str | None) -> str:
+    """What of a search's totals was made on other data than ``tag``, in words, or "".
+
+    The caps are held against everything the search in this workspace has
+    used, also after the prices were downloaded again and its earlier runs
+    are no longer ranked. That is on purpose (the money is spent), but it
+    must be said: a search on the new data starts with those totals.
+    """
+    rounds, runs, usd = state.on_other_data(tag)
+    if not rounds:
+        return ""
+    return (
+        f"{rounds} of the {state.rounds} round(s), with {runs} training run(s) and about "
+        f"${usd:.2f}, were made on earlier data (other prices or data settings than now); "
+        "they count in these totals, and their runs are not ranked"
+    )
+
+
+def cap_reached(state: SearchSoFar, config: AgentConfig, tag: str | None = None) -> str | None:
+    """Why the search has reached a cap the person set, or None.
+
+    ``tag`` is the data the search is on now: when part of what is counted
+    was made on other data, the reason says so, and what to do about it.
+    """
+    reached = None
     if config.total_runs and state.runs >= config.total_runs:
-        return (
+        reached = (
             f"the cap on training runs was reached ({state.runs} of {config.total_runs}, "
             "--total-runs)"
         )
-    if config.total_budget_usd and state.usd >= config.total_budget_usd * CAP_REACHED_FRACTION:
-        return (
+    elif config.total_budget_usd and state.usd >= config.total_budget_usd * CAP_REACHED_FRACTION:
+        reached = (
             f"the cap on spend was reached (about ${state.usd:.2f} of "
             f"${config.total_budget_usd:.2f}, --total-budget)"
         )
-    return None
+    earlier = earlier_data_note(state, tag) if reached else ""
+    if earlier:
+        reached += (
+            f". Note: {earlier}. The caps cover the whole workspace: raise them, or give the "
+            "search on the new data a --workdir of its own"
+        )
+    return reached
 
 
 def round_config(config: AgentConfig, state: SearchSoFar) -> AgentConfig:
@@ -981,11 +1048,45 @@ def report_lines(session: Session) -> list[str]:
         f"{state.runs} training run(s) and about ${state.usd:.2f} of model spend over all of "
         "them, at API prices. "
     )
+    try:
+        tag = session.data_tag()
+    except Exception:  # no prices to tell by; the line is written without the note
+        tag = None
+    earlier = earlier_data_note(state, tag)
+    if earlier:
+        text += f"Of these, {earlier}. "
+    # What has been scored on validation is read from the runs, not taken from
+    # where the search stands: a search can be finished, carried on and paused
+    # again, and a session that was not a round can have scored a shortlist here.
+    looked = (
+        [r for r in on_data(session.log.runs(), tag).values() if r.validated and not r.baseline]
+        if tag is not None
+        else []
+    )
     if state.finished:
-        text += f"Finished {state.finished[:16].replace('T', ' ')} UTC: {state.reason}. " + (
-            "The shortlist was scored on validation then."
-            if session.config.shortlist
-            else "Nothing was scored on validation (shortlist 0)."
+        text += f"Finished {state.finished[:16].replace('T', ' ')} UTC: {state.reason}. "
+        if state.scored:
+            text += "The shortlist was scored on validation then."
+        elif state.scored is not None:
+            text += f"Nothing was scored on validation then: {state.nothing or 'no reason given'}."
+        else:  # a finish from before the log said what the look came to
+            text += (
+                "The shortlist was scored on validation then."
+                if session.config.shortlist
+                else "Nothing was scored on validation (shortlist 0)."
+            )
+    elif looked:
+        text += (
+            f"Paused {state.paused[:16].replace('T', ' ')} UTC: {state.reason}. "
+            if state.paused
+            else "Still running when this was written. "
+        )
+        text += (
+            f"{len(looked)} configuration(s) here were scored on validation before the rounds "
+            "that followed (when the search was finished earlier, or by a session that was not "
+            "a round); nothing has been scored since. Finishing the search"
+            + (" (`--finish`)" if state.paused else "")
+            + " scores the shortlist as it then stands, which is another look at the same years."
         )
     elif state.paused:
         text += (
@@ -1000,11 +1101,31 @@ def report_lines(session: Session) -> list[str]:
     return [text]
 
 
-def mark_finished(session: Session, reason: str) -> None:
-    """Record that a search was finished by a command other than its own loop."""
+def unfinished_search(log: ResearchLog, tag: str | None = None) -> SearchSoFar | None:
+    """The search in this log that has rounds and was not finished, or None.
+
+    Paused, or cut off in mid-round. With ``tag``, only a search with rounds
+    on that data: one whose rounds were all made on earlier data can be
+    neither carried on from them nor finished, and stands in nobody's way.
+    """
+    state = so_far(log)
+    if not state.rounds or state.finished:
+        return None
+    if tag is not None and state.on_other_data(tag)[0] == state.rounds:
+        return None
+    return state
+
+
+def mark_finished(session: Session, reason: str, scoring: dict[str, Any] | None = None) -> None:
+    """Record that a search was finished by a command other than its own loop.
+
+    ``scoring`` is what the look at validation came to (``scored`` and
+    ``nothing``, see ``agent.run._score_shortlist``), which the report words
+    the finish by.
+    """
     state = so_far(session.log)
     if state.rounds and not state.finished:
-        session.log.append("search", event="finish", reason=reason)
+        session.log.append("search", event="finish", reason=reason, **(scoring or {}))
 
 
 # --- the loop -------------------------------------------------------------------------
@@ -1018,9 +1139,11 @@ class Ending:
     by_person: bool = False  # asked for by the person, who may still change their mind
 
 
-def natural_end(state: SearchSoFar, config: AgentConfig, dry: int) -> Ending | None:
+def natural_end(
+    state: SearchSoFar, config: AgentConfig, dry: int, tag: str | None = None
+) -> Ending | None:
     """The search has reached a cap, or the researcher has run out of ideas."""
-    reached = cap_reached(state, config)
+    reached = cap_reached(state, config, tag)
     if reached:
         return Ending(True, reached)
     if dry >= MAX_DRY_ROUNDS:
@@ -1169,6 +1292,12 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
             f"training run(s) and about ${before.usd:.2f} so far"
             + (f" ({before.state}: {before.reason})" if before.reason else "")
         )
+        earlier = earlier_data_note(before, base.data_tag())
+        if earlier:
+            console.say(
+                f"[harness] note: {earlier}. --total-runs and --total-budget are held against "
+                "all of it; a search on the new data alone needs a --workdir of its own."
+            )
     looked = [
         r for r in on_data(log.runs(), base.data_tag()).values() if r.validated and not r.baseline
     ]
@@ -1205,6 +1334,7 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
     outcome: dict[str, Any] = {}
     ending: Ending | None = None
     failures = limits = dry = idle = 0
+    idle_why = ""  # how the last round that could not get to a run ended, in words
     limited_since: float | None = None
 
     def asked() -> Ending:
@@ -1220,7 +1350,7 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
             if stop.requested:
                 ending = asked()
                 break
-            ending = natural_end(state, config, dry)
+            ending = natural_end(state, config, dry, base.data_tag())
             if ending is not None:
                 break
             problem = disk_problem(config)
@@ -1273,17 +1403,31 @@ def _search(config: AgentConfig, transport: Any) -> tuple[Session, dict[str, Any
             if kind == "ok":
                 failures = limits = 0
                 limited_since = None
+                # Whether a training run could still have started when the
+                # round ended. A researcher that ends its turn because the
+                # round's dollars are nearly gone was told to (the tool
+                # refuses to train and says "finish"): it did not choose to
+                # stop, and has not said that nothing is left to try.
+                blocked = current.budget.training_blocked_reason()
+                chose_to = outcome.get("stop_reason") == driver.STOP_REASONS["success"]
                 if trained:
                     dry = idle = 0
-                elif outcome.get("stop_reason") == driver.STOP_REASONS["success"]:
+                elif chose_to and blocked is None:
                     dry, idle = dry + 1, 0  # it chose to stop without a run
                 else:
                     idle += 1  # it ran out of budget or turns before its first run
+                    idle_why = str(outcome.get("stop_reason"))
+                    if chose_to:
+                        idle_why = (
+                            "the round's dollars were nearly used before its first training "
+                            f"run, about ${current.budget.spent_usd:.2f} of "
+                            f"${current.budget.max_usd:.2f}, so none could start"
+                        )
                 if idle >= MAX_IDLE_ROUNDS:
                     ending = Ending(
                         False,
                         f"{idle} rounds in a row ended without a single training run "
-                        f"({outcome.get('stop_reason')}). The limits of a round are too small "
+                        f"({idle_why}). The limits of a round are too small "
                         "for this model to get as far as a run: raise --budget or --max-turns",
                         failed=True,
                     )
@@ -1414,8 +1558,23 @@ def _end(
                 f"\n[harness] the search ends: {ending.reason}. Scoring the shortlist on "
                 "validation now, once"
             )
-            driver.score_and_audit(session, outcome, console)
-            log.append("search", event="finish", reason=ending.reason)
+            scoring = driver.score_and_audit(session, outcome, console)
+            if scoring is None:
+                # The look was not taken (the scoring broke off), so the
+                # search is not finished: `--finish` takes it later.
+                finish = False
+                log.append(
+                    "search",
+                    event="pause",
+                    reason=f"{ending.reason}; the shortlist could not be scored on validation, "
+                    "so the search is not finished",
+                )
+                console.say(
+                    "[harness] the search is paused, not finished: its shortlist could not be "
+                    "scored on validation (see above)."
+                )
+            else:
+                log.append("search", event="finish", reason=ending.reason, **scoring)
         else:
             log.append("search", event="pause", reason=ending.reason)
             console.say(
@@ -1436,7 +1595,8 @@ def _end(
         console.say(
             "[harness] to carry on, run the same command again. To finish instead (score the "
             f"shortlist on validation, final report): python -m agent.run --workdir "
-            f"{shown(cfg.workdir)} --finish"
+            f"{shown(cfg.workdir)} --finish (it ranks by --rank-by {cfg.rank_by} and scores "
+            f"--shortlist {cfg.shortlist}, as this search does, unless you give it other flags)"
         )
     return session, outcome
 
@@ -1456,6 +1616,8 @@ __all__ = [
     "request_stop",
     "run_keep_going",
     "so_far",
+    "spend_of",
+    "unfinished_search",
     "wait_after",
     "write_history",
 ]

@@ -50,6 +50,12 @@ class GroupSpec:
     load: str
     # The command that adds the table to the cache.
     build: str
+    # What the table is made from, after "They are built from".
+    built_from: str
+    # The whole command that builds the table again for the prices now in the
+    # cache, from what was downloaded before. Messages print it as it is, so
+    # it must run as written.
+    rebuild: str
     # Where the table of the demo comes from.
     demo_source: str
     # Where the table comes from when meta.json does not say.
@@ -72,6 +78,8 @@ SPECS: dict[str, GroupSpec] = {
             has="has_fundamentals",
             load="load_fundamentals",
             build="python -m data.sharadar --add-fundamentals",
+            built_from="Sharadar's fundamentals table",
+            rebuild="python -m data.sharadar --add-fundamentals --skip-download",
             demo_source="simulated company reports (not real companies)",
             default_source="company reports in the price cache",
             note="Money is in US dollars.",
@@ -87,6 +95,8 @@ SPECS: dict[str, GroupSpec] = {
             has="has_events",
             load="load_events",
             build="python -m data.sharadar --add-events",
+            built_from="Sharadar's events and insiders tables",
+            rebuild="python -m data.sharadar --add-events --skip-download",
             demo_source="simulated filings and insider trades (not real companies)",
             default_source="company filings in the price cache",
         ),
@@ -101,6 +111,12 @@ SPECS: dict[str, GroupSpec] = {
             has="has_announcements",
             load="load_announcements",
             build="python -m data.edgar --build",
+            built_from=(
+                "press releases downloaded from the SEC (python -m data.edgar) and scored by a "
+                "language model (python -m agent.text_scoring)"
+            ),
+            # It has no --skip-download: it never downloads, and says what is missing.
+            rebuild="python -m data.edgar --build",
             demo_source="simulated scores (no text was read and no model was asked)",
             default_source="company press releases scored by a language model",
             caution=HINDSIGHT_NOTE + ".",

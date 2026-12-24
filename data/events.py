@@ -52,9 +52,9 @@ The columns
 -----------
 ``COLUMNS`` lists them. Counts and dollars are true zeros when nothing was
 filed. They are missing where the source cannot say: before it begins, for a
-company it has no record of at all, and on days after its last record
-(``Coverage``). A zero there would claim "nothing was filed" of a company
-nobody looked at.
+company it has no record of at all, and on the rows that would need a day of
+filings it ends before (``Coverage``). A zero there would claim "nothing was
+filed" of a company nobody looked at.
 """
 
 from __future__ import annotations
@@ -63,6 +63,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import USFederalHolidayCalendar
 
 # An event shows in the ``days_since_`` columns for this many calendar days.
 EVENT_MEMORY_DAYS = 365
@@ -158,6 +159,12 @@ def _columns() -> dict[str, str]:
 # Every column of the daily table, with what it means. The research agent is
 # shown this text, so it is written for someone who will write code from it.
 COLUMNS: dict[str, str] = _columns()
+# The columns made from the insider trades, and those made from the filings.
+# Each set comes from one source and is blank where that source cannot speak.
+TRADE_COLUMNS = tuple(name for name in COLUMNS if name.startswith("insider_"))
+FILING_COLUMNS = tuple(
+    name for name in COLUMNS if name not in TRADE_COLUMNS and name not in GROUP_COLUMNS
+)
 
 # How a row comes to hold a record, in one sentence, for prompts and reports.
 RULE = (
@@ -184,16 +191,46 @@ class Coverage:
     every company is then taken as covered. ``until``: the last day the source
     has a record of, for any company. None when it has no end.
 
-    A company outside ``tickers`` gets blanks, and so does every row more
-    than a day after ``until``: the source ends there, and "no filing since"
-    is not something it can say. Both are facts about the source as a whole.
-    They are given from outside and never worked out from the records passed
-    to ``build_panel``, so that hiding later records (``check_point_in_time``)
-    cannot change them.
+    A company outside ``tickers`` gets blanks, and so does every row that
+    would need a day of filings the source does not have. A row dated t
+    counts the filings made before t, and the source has those of every day
+    up to ``until``. So the rows up to the first day after ``until`` on which
+    companies can file (``next_filing_day``) are complete: over a weekend or
+    a holiday nothing was filed that the source could lack, and the row of
+    the Monday after a file that ends on Friday is as good as Friday's. The
+    rows after that day would need its filings too, and "no filing since" is
+    not something the source can say of a day it ends before.
+
+    Both are facts about the source as a whole. They are given from outside
+    and never worked out from the records passed to ``build_panel``, so that
+    hiding later records (``check_point_in_time``) cannot change them.
     """
 
     tickers: frozenset[str] | None = None
     until: pd.Timestamp | None = None
+
+
+def next_filing_day(day) -> pd.Timestamp:
+    """The first day after ``day`` on which the SEC takes filings.
+
+    Its filing system is open on weekdays that are not federal holidays, and
+    a filing is dated by such a day. That is not the stock market's calendar:
+    companies file on Good Friday, when the market is closed, and cannot on
+    Columbus Day or Veterans Day, when it is open. A holiday this calendar
+    does not know of (one declared for a single year) counts as a day with
+    filings, which errs towards a blank.
+    """
+    day = pd.Timestamp(day).normalize()
+    week = pd.Timedelta(days=7)
+    closed = USFederalHolidayCalendar().holidays(day - week, day + 2 * week)
+    # From the last open day up to ``day``, one open day on.
+    following = np.busday_offset(
+        day.to_numpy().astype("datetime64[D]"),
+        1,
+        roll="backward",
+        holidays=closed.to_numpy(dtype="datetime64[D]"),
+    )
+    return pd.Timestamp(following)
 
 
 def _day_numbers(values) -> np.ndarray:
@@ -396,7 +433,10 @@ def build_panel(
         if cover.tickers is not None:
             out |= ~rows.names.isin(list(cover.tickers))[rows.code]
         if cover.until is not None:
-            out |= rows.day > int(_day_numbers([cover.until])[0]) + 1
+            # Not "more than a day after": that blanks every Monday after a
+            # file that ends on Friday, and with it the row a prediction is
+            # made from.
+            out |= rows.day > int(_day_numbers([next_filing_day(cover.until)])[0])
         return out
 
     filings = filings.drop_duplicates()
