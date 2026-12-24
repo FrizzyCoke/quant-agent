@@ -21,6 +21,14 @@ data/live/
 .env.*
 !.env.example
 
+# Research workspaces (`python -m agent.run --workdir runs/...`) and the sanity
+# check's folder. They hold daily returns and scores made from the licensed price
+# data, and in a finished search the validation results: never commit them.
+/runs/
+/agent_workspace/
+/demo_workspace/
+/sanity_check/
+
 # The library of all research (agent/library.py): generated code and results.
 research_memory/
 

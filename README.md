@@ -626,10 +626,16 @@ counted in `warnings`, and a position is closed when its ticker drops off. A sto
 trading while it is held is marked at its last price, and one that failed gets one more bar that
 books the loss.
 
-**Missing prices.** A ticker needs a price on the signal day to be held. If a bar is missing
-while a position is open, the position is marked at the last known price, so the move across the
-hole is booked on the day the price comes back. Zero or negative prices are treated as missing.
-Both cases are reported in `warnings`.
+**Missing prices.** A ticker needs a price on the signal day to be held. On a day without a bar
+inside a stock's life (a trading halt) nothing can be bought or sold, so an order for that day is
+filled at the next real close, and the position is marked there too. Whoever holds the stock
+going into the hole therefore earns the whole move across it, booked on the first day without a
+bar. A position asked for during the hole is opened at the price the stock comes back at and
+earns nothing of that move. Where there is no later price (the stock has stopped trading) the
+last known price is used. The same goes for a hole that is still open on the day the last
+position of the scored window is marked: no price after that day is used, so a result never
+depends on what happened after its window. Zero or negative prices are treated as missing. Both
+cases are reported in `warnings`.
 
 **Costs.** A cost per dollar traded. The amount traded each day is the distance between the
 target weights and the weights that yesterday's portfolio drifted to. What a dollar costs

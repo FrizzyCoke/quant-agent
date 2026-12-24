@@ -224,8 +224,14 @@ def read_key(env_file: Path = ENV_FILE) -> str | None:
             # Windows editors and PowerShell's ">" may write a byte order mark,
             # or UTF-16. Either would otherwise hide the first line, or all of them.
             utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
-            lines = raw.decode("utf-16" if utf16 else "utf-8-sig").splitlines()
-        except (OSError, UnicodeDecodeError):
+            try:
+                text = raw.decode("utf-16" if utf16 else "utf-8-sig")
+            except UnicodeDecodeError:
+                # The machine's own code page (PowerShell's Set-Content, with an accent
+                # somewhere in the file). Plain letters are the same bytes in all of them.
+                text = raw.decode("latin-1")
+            lines = text.splitlines()
+        except OSError:
             lines = []
         for line in lines:
             name, _, value = line.strip().partition("=")

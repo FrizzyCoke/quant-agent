@@ -1027,12 +1027,19 @@ def forward_returns(prices: pd.DataFrame, horizon: int) -> pd.DataFrame:
     """Return from the close of t+1 to the close of t+1+horizon, dates x tickers.
 
     The one-day skip matches the referee, where a score dated t trades at the
-    close of t+1. So does the handling of a stock that stops trading inside
-    the horizon: it is marked at its last price from then on, so the label is
-    the return up to its last bar. Leaving such rows without a label would
-    train the model only on the stocks that survived the month.
+    close of t+1. So does the handling of days without a bar, which is the
+    referee's own (``referee.engine.fill_prices``). A stock that stops
+    trading inside the horizon is marked at its last price from then on, so
+    the label is the return up to its last bar. Leaving such rows without a
+    label would train the model only on the stocks that survived the month.
+    And a trade that falls into a trading halt is done at the price the stock
+    comes back at. That price is looked up in ``prices`` only, which end with
+    the window the model is fitted on.
     """
-    marks = prices["close"].unstack("ticker").ffill()
+    from referee.engine import fill_prices
+
+    close = prices["close"].unstack("ticker")
+    marks = fill_prices(close.where(np.isfinite(close) & (close > 0)))
     return marks.shift(-(horizon + 1)) / marks.shift(-1) - 1
 
 
@@ -1640,6 +1647,7 @@ def _run_job(job: dict[str, Any], ticker_seed: int, held: dict[str, Any]) -> dic
     import sklearn.pipeline
     import sklearn.preprocessing  # noqa: F401
 
+    import referee.engine  # noqa: F401  (used by forward_returns, once the guard is on)
     from referee.lookahead import check_no_lookahead as referee_replay_check
 
     if model == "lightgbm":

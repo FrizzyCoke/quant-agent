@@ -147,6 +147,12 @@ which this project calls validation, is looked at once, at the end.)
 | Changing your mind while the run in progress finishes | The careful request wins. `--pause` after `--stop` pauses. `--stop` after `--pause` stays a pause (finish it afterwards with `--finish`). Ctrl+C after `--stop` asks you. |
 | Closing the window, a crash, a power cut | Nothing is lost that was logged. The round that was cut off is closed the next time the search starts. A training run that was in progress has to be trained again. |
 
+**Finishing later.** `--finish` (like `--score-shortlist` and
+`--report-only`) judges the runs the way the search did: it takes the ranking
+metric, the length of the shortlist, the baseline, the audit switches and the
+library from the log. A flag you type still wins, and the command says where
+it differs from the search.
+
 **Finish** means: the shortlist (the best `--shortlist` distinct
 configurations on dev, over all rounds) and the baseline are scored on
 validation, the auditor reviews them, and the report is final. **Pause** means:
@@ -169,6 +175,12 @@ normal session, `--rerun`, `--score-shortlist`, `--audit-shortlist` and
 `--finish` in the same `--workdir` are refused with a message (exit code 2),
 because they would take run numbers from the same log or look at validation in
 mid-search. `--report-only` and the dashboard only read, and work.
+
+A search that is paused, or was cut off, is protected too: a normal session or
+a `--rerun` in its `--workdir` is refused, because it would score validation
+when it ends, and that is the look the search takes when it is finished. The
+message names the ways on: the same command with `--keep-going`, `--finish`, or
+another `--workdir`.
 
 **When it ends by itself.** It finishes (scores validation, writes the final
 report) when a cap on the whole search is reached, or when the researcher has
@@ -334,7 +346,7 @@ that is good at saying which stocks to avoid earns nothing in a buy-only book.
 session's data, like the universe: buy-only runs are ranked and shortlisted
 with buy-only runs only. A workspace made before there was a choice is
 long-short, and the commands that read a workspace (`--report-only`,
-`--score-shortlist`, `--audit-shortlist`) take its book from its log.
+`--score-shortlist`, `--audit-shortlist`, `--finish`) take its book from its log.
 `--rerun` takes the book of the session that made the run it repeats. Start a
 buy-only session in a new `--workdir`.
 
@@ -1028,9 +1040,14 @@ def build_model(params):
 - `predict` is never handed more than one day. The harness calls it once for
   each day, in date order, with the rows of that day only. So whatever a
   model does with the rows it is given, a day's scores cannot depend on a
-  later day: that holds by construction, not by a test. What it remembers from
-  call to call is the past. The price is a few thousand calls per training
-  run, a few seconds for the example files.
+  later day: that holds by construction, not by a test. Only stocks with at
+  least one feature that day are in the rows; the others get no score.
+- `predict` must give the same answer for the same rows whenever it is called,
+  and keep nothing from one call to the next (no running mean, no counter, no
+  random draw). The look-ahead check calls it a second time on the fitted
+  model and refuses the run if a score comes out different. The price of the
+  daily calls is a few thousand calls per training run, a few seconds for the
+  example files.
 - The harness seeds Python's, numpy's and PyTorch's random generators before
   it builds each model, so the same file and settings give the same scores.
 - The model is fitted once per dev period and again for validation, each time
@@ -1232,7 +1249,7 @@ ranking, and a comparison with a size-weighted index.
 | Events and insider trades used before they were public, or a sector picked by name | With `--events`, the harness builds the columns: a row counts only filings made before that day, never by the day of the event or the trade, and the build tests this on the finished table by hiding later filings and comparing. The replay checks above cover the columns in a training run. Sector and industry reach strategy code as numbers reshuffled for every strategy file, so a sector cannot be picked by its number. Telling sectors apart by their data is not prevented by code: the researcher's rules forbid it and the auditor looks for it. |
 | Announcement scores given with hindsight | With `--announcements`, the dates are guarded like any other column: a row counts only announcements filed before that day, and the build tests the finished table by hiding later ones. What the scoring model knew is not something code can check. The company's names, symbols, links and calendar years are replaced before a text is sent, as far as plain rules can find them (`python -m agent.text_scoring --check-hiding` counts what still shows of the names and four-digit years it knows), the scorer gets no tools and no date, and each text is a request of its own. What remains is said out loud: the researcher's rules, the auditor's checks (leakage is at least a concern for a result that rests on these columns) and a caution in the report. |
 | A leaky label | The agent cannot define the label. For every period, labels are built from prices inside the window that period's model is fitted on, which ends a purge gap before the period, so nothing from the days a model scores enters its fit. |
-| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any value of any feature changes. A power of two changes no digit of a number, so honest features come out the same to the last bit and nothing has to be allowed for. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. A restatement by powers of two cannot see one thing: the digits of an adjusted price or volume. A price that was never adjusted sits on whole cents and its volume is a whole number of shares; one that has been multiplied by the factor of a later dividend is neither. So "is this a whole number of cents" says whether a dividend or a split is still to come, and a power of two leaves that property standing. The harness therefore builds the features a third time, on prices multiplied by a constant per ticker that is not a power of two (between a tenth and double away from 1), which scrambles every digit. Here honest features are no longer equal to the last bit: a close that sat exactly half way between the high and the low may land a hair to one side, two stocks with exactly the same return stop being tied in a ranking, and a feature worked out in single precision (PyTorch's default) carries the rounding in its seventh digit. So in this pass a value counts as moved only when it moves by more than a thousandth, and a feature is refused only when more than 5% of its values move. On simulated prices that sit on whole cents, honest comparisons of that kind move 0.2% to 1.3% of their values and features that read digits 36% to 100%. The two passes together: what the future put into an adjusted price is one constant per ticker, and a feature that is the same whatever that constant is cannot carry it. What gets by: digits used on fewer than 5% of a feature's rows, and a digit signal added to an honest feature at under a thousandth of its size, both of which the auditor is told to look for. |
+| The level of an adjusted price | The cached prices are adjusted backwards: after a split or a dividend every earlier price of the stock is scaled down. So how high a close stands on a day, or how many shares trade, depends on what happened to the stock afterwards, and the price file was already adjusted when the harness got it, so cutting history short shows nothing. The harness therefore builds the features a second time on prices restated as if every ticker had split its shares at some later date (each ticker's prices multiplied by its own power of two, its volume divided by it) and rejects the run if any value of any feature changes by more than rounding. A power of two changes no digit of a number, so honest features come out the same to the last bit. This is done in the process that scores dev and again in the one that scores validation, because code can count days and use a level only on days that dev does not have. Returns, ratios of a ticker's own prices or volumes, `close * volume` (the dollars traded) and `marketcap` pass. `close` or `volume` as a level, ranked across tickers or not, fails, and so does `marketcap / close`. In a Sharadar cache built with `dollar_volume` a dividend scales volume too, the opposite way to prices, so `close * volume` is exactly the dollars traded. In any other cache (Yahoo, or Sharadar built before that column) a dividend scales earlier prices and not volume, so `close * volume` understates the dollars traded a little for stocks that paid dividends later; the check lets that through knowingly, because it is small next to the spread of trading volume across stocks and refusing it would leave no measure of liquidity. A restatement by powers of two cannot see one thing: the digits of an adjusted price or volume. A price that was never adjusted sits on whole cents and its volume is a whole number of shares; one that has been multiplied by the factor of a later dividend is neither. So "is this a whole number of cents" says whether a dividend or a split is still to come, and a power of two leaves that property standing. The harness therefore builds the features a third time, on prices multiplied by a constant per ticker that is not a power of two (between a tenth and double away from 1), which scrambles every digit. Here honest features are no longer equal to the last bit: a close that sat exactly half way between the high and the low may land a hair to one side, two stocks with exactly the same return stop being tied in a ranking, and a feature worked out in single precision (PyTorch's default) carries the rounding in its seventh digit. So in this pass a value counts as moved only when it moves by more than a thousandth, and a feature is refused only when more than 5% of its values move. On simulated prices that sit on whole cents, honest comparisons of that kind move 0.2% to 1.3% of their values and features that read digits 36% to 100%. The two passes together: what the future put into an adjusted price is one constant per ticker, and a feature that is the same whatever that constant is cannot carry it. What gets by: digits used on fewer than 5% of a feature's rows, and a digit signal added to an honest feature at under a thousandth of its size, both of which the auditor is told to look for. |
 | A result that one good stretch carries | Dev is scored in four periods with the model fitted again before each, and every result is shown period by period next to the baseline, with the number of periods it was ahead and the Sharpe ratio without its best period. The agent, the report and the auditor all get it; the auditor is told to weigh it under snooping. It is information, not a gate: see "Dev and validation, period by period". |
 | Reading or writing outside the sandbox | The guard hook resolves every path (including symlinks and `..`) and refuses anything outside the sandbox. The research log lives outside it and is only reachable through the log tools. |
 | Strategy code touching files or the network | Three layers: a static check of the code (limited imports, no `open`, `eval`, `query`, `read_*`, dunder access), restricted builtins when it runs, and a Python audit hook in the training process. The hook blocks sockets and process creation, allows writes only inside that run's own directory (its temp folder is in there too), and refuses reads of the price cache, the referee, the harness state, the repository, the home folder and other processes under `/proc`. The process gets no API keys in its environment. One layer is thinner for PyTorch: its own routines for saving and loading files are compiled code that the audit hook does not see, so they are closed by the static check alone, which refuses them by name (`save`, `load`, `torch.jit`, `torch.compile`, `from_file` and the like), refuses the known ways to fetch something by its name as text (`getattr`, `operator`, `inspect`, and `"...".format(...)`, whose templates can spell any attribute: an f-string does the same job as code the check can read), refuses the functions that evaluate text as code (`typing.get_type_hints`, `functools.singledispatch`), refuses the attributes that lead from a generator or a caught exception up the call stack to the harness's own variables (`gi_frame`, `f_back`, `f_locals` and the like), and allows a name that begins with an underscore on `self` only, which keeps strategy code out of the insides of the libraries it imports. Before the stack attributes were refused, a strategy file could read the real ticker names, the secret behind the relabelling and the sandbox object itself out of the frames of the harness: a test now holds that route shut. A check by name stops what it knows of; see the first limit below. |
@@ -1283,11 +1300,17 @@ Three honest limits:
   the log, and the auditor is told to read closely what passed after
   near-copies were refused. The comparisons also allow for rounding: two
   computations of a value count as the same when they agree to about six
-  digits, measured against the usual size of that feature's values (three
-  digits in the second price-level pass). Something written into the far
-  digits of a feature therefore passes, and a model of the researcher's own
-  could read it back. No honest code does that, and the auditor is told what
-  it looks like. The tripwires inside the referee's `evaluate` are
+  digits (three in the second price-level pass), measured against the size
+  of the values and also against how far they lie apart, so a signal cannot
+  hide under a constant added to it. What stays invisible is a change below
+  a billionth of a feature's usual size, where two honest computations differ
+  as well. Such a thing cannot rank stocks as it is: before scores are stored,
+  scores of one day that lie closer together than the replay can tell apart
+  are made equal. A look ahead that a model makes larger again changes the
+  replayed scores and is refused. A price level hidden that deep and made
+  larger again by a model is not, because the restated prices are not
+  replayed on the finished scores. No honest code does that, and the auditor
+  is told what it looks like. The tripwires inside the referee's `evaluate` are
   a further, independent check, and runs it marks `valid: False` are kept out
   of the ranking.
 - **The hindsight guards stop the obvious routes, not all of them.** With

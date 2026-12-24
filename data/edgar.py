@@ -160,8 +160,14 @@ def read_user_agent(env_file: Path = ENV_FILE) -> str | None:
             raw = Path(env_file).read_bytes()
             # Windows editors and PowerShell's ">" may write a byte order mark, or UTF-16.
             utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
-            lines = raw.decode("utf-16" if utf16 else "utf-8-sig").splitlines()
-        except (OSError, UnicodeDecodeError):
+            try:
+                text = raw.decode("utf-16" if utf16 else "utf-8-sig")
+            except UnicodeDecodeError:
+                # The machine's own code page (PowerShell's Set-Content, with an accent
+                # somewhere in the file). Plain letters are the same bytes in all of them.
+                text = raw.decode("latin-1")
+            lines = text.splitlines()
+        except OSError:
             lines = []
         for line in lines:
             name, _, rest = line.strip().partition("=")

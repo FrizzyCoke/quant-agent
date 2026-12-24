@@ -367,8 +367,10 @@ def daily_returns(close: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     """Close-to-close returns on the grid: (returns, where there is one, where the price is good).
 
     A return runs from the ticker's last good price, so the move across a
-    missing bar lands on the day the price comes back, as the referee books
-    it. The first price of a ticker has no return.
+    missing bar lands on the day the price comes back. (The referee books the
+    same move earlier, on the first day without a bar. Which day it is on
+    makes no difference here: these returns are shuffled among the tickers of
+    a day and put together again.) The first price of a ticker has no return.
     """
     good = np.isfinite(close) & (close > 0)
     marks = pd.DataFrame(np.where(good, close, np.nan)).ffill().to_numpy()
@@ -476,10 +478,12 @@ def planted_ic(
     price, as the referee counts. ``days`` picks the rows (days) to use.
     Returns (mean, t-statistic, number of days).
     """
+    from referee.engine import fill_prices
+
     good = np.isfinite(close) & (close > 0)
-    # As the referee books it: a position is marked at the last good price, so
-    # a missing bar, or a stock that has stopped trading, is a return of zero.
-    marks = pd.DataFrame(np.where(good, close, np.nan)).ffill().to_numpy()
+    # As the referee books it: on a day without a bar a position is marked at
+    # the next good price, or at the last one when the stock has stopped trading.
+    marks = fill_prices(pd.DataFrame(np.where(good, close, np.nan))).to_numpy()
     with np.errstate(invalid="ignore", divide="ignore"):
         returns = marks / _later(marks, 1) - 1.0
     outcome = np.full_like(returns, np.nan)
