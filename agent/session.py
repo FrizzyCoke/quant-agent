@@ -268,6 +268,21 @@ class Session:
             marker.write_text(owner)
         return path
 
+    def prompt_file(self, name: str, text: str) -> dict[str, str]:
+        """Instructions for a model, as the file Claude Code reads them from.
+
+        Given as text they would be an argument of the command that starts
+        Claude Code. Windows allows 32,767 characters for a whole command,
+        and the researcher's instructions are longer than that once it has
+        financials and events. The file lies in the state folder, out of
+        reach of the researcher and of strategy code.
+        """
+        folder = self.config.state_dir.resolve() / "prompts"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{self.session_id}-{name}.md"
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return {"type": "file", "path": str(path)}
+
     def protected_dirs(self) -> list[Path]:
         """Places a strategy subprocess must not read."""
         return [

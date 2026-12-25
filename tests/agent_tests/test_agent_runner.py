@@ -241,8 +241,9 @@ def attempt(label, fn):
         print(label, "BLOCKED")
     except Exception as exc:
         # urllib wraps the PermissionError it gets from the socket layer.
+        # On Windows it does not get that far: loading the certificates is refused.
         inner = getattr(exc, "reason", None)
-        if isinstance(inner, PermissionError):
+        if isinstance(inner, PermissionError) or type(exc).__name__ == "SSLError":
             print(label, "BLOCKED")
         else:
             print(label, "OTHER", type(exc).__name__)
