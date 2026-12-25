@@ -639,12 +639,11 @@ def _end_with_parent(fd: int) -> None:
 def _wait_for_hang_up(fd: int) -> None:
     """Return when the other end of the pipe ``fd`` is closed (or sends something)."""
     if sys.platform == "win32":
-        # Never a waiting read here. While one is under way Windows makes
-        # every other call on that pipe wait for it, a mere question about
-        # its kind included. The start-up code of a compiled library asks
-        # that of standard input, so a strategy that imports one (say,
-        # sklearn.tree) while this thread was waiting would never get past
-        # its import. So the pipe is looked at now and then.
+        # Never a waiting read here. While one is under way, whatever else
+        # touches the same open file in this process waits for it, and a
+        # compiled library does so as it is loaded: scipy's OpenBLAS never
+        # got past its start-up, so a strategy that imports sklearn.tree hung
+        # for good. So the pipe is looked at now and then.
         import _winapi
         import msvcrt
 

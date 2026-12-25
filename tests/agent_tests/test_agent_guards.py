@@ -660,6 +660,18 @@ def all_specs(panel):
 
 
 def gone(pid: int) -> bool:
+    if sys.platform == "win32":
+        # Not os.kill(pid, 0): on Windows signal 0 is a Ctrl+C for the whole console.
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x1000, False, pid)  # may ask for its exit code
+        except OSError:
+            return True
+        try:
+            return _winapi.GetExitCodeProcess(handle) != _winapi.STILL_ACTIVE
+        finally:
+            _winapi.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
