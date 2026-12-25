@@ -1348,7 +1348,10 @@ How the workers are started depends on the system:
   run's temp folder (closed to strategy code, removed afterwards). A new
   Python has to load its libraries, which takes a few seconds, so the worker
   that will be asked next is told to load them while the one before it
-  computes. See "Run time" above for what is left of the cost.
+  computes. See "Run time" above for what is left of the cost. While it
+  computes, a worker looks five times a second whether the training process
+  is still there. On Windows it must not simply wait on the pipe for that: a
+  waiting read made the loading of scipy's math library hang for good.
 
 If the workers cannot be started at all (no interpreter to start, a pipe that
 does not carry bytes unchanged, no answer within two minutes), the run is not
