@@ -1,0 +1,41 @@
+# Temporary: what the all-features session does on Windows.
+name: windows trial
+on:
+  push:
+    branches: [claude/project-thread-0gbo9v]
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -q -e ".[dev,agent]" pytest-timeout
+      - name: driver
+        run: |
+          $env:PYTHONPATH = "$pwd;$pwd\tests;$pwd\tests\agent_tests"
+          $env:PYTHONIOENCODING = "utf-8"
+          @'
+          import sys, os
+          sys.argv = ["driver", os.path.join(os.environ["RUNNER_TEMP"], "w")]
+          sys.path.insert(0, os.path.join(os.getcwd(), "tests"))
+          sys.path.insert(0, os.getcwd())
+          from agent_tests import together_driver as d
+          call = d.Researcher.__call__
+          def shown(self, body):
+              out = call(self, body)
+              for r in d.last_tool_results(body)[:1]:
+                  print("RESULT", r["text"][:700].replace("\n", " | "), flush=True)
+              print("NEXT", str(out)[:200], flush=True)
+              return out
+          d.Researcher.__call__ = shown
+          d.main()
+          '@ | Set-Content -Encoding utf8 $env:RUNNER_TEMP\drive.py
+          python $env:RUNNER_TEMP\drive.py
