@@ -1651,7 +1651,9 @@ def test_output_the_terminal_cannot_show_does_not_stop_the_command(tmp_path, mon
     import io
     import sys
 
-    out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")  # errors="strict", as a pipe has
+    out = io.TextIOWrapper(
+        io.BytesIO(), encoding="ascii", newline="\n"
+    )  # errors="strict", as a pipe has
     monkeypatch.setattr(sys, "stdout", out)
     assert predict.main(["--workdir", str(tmp_path / "nothing here"), "--status"]) == 0
     print("r\u00e9sum\u00e9 \u2014 saved")

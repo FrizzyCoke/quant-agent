@@ -179,7 +179,10 @@ def test_full_session_with_guards(tmp_path):
         "snooping": "concern",
         "bugs": "ok",
     }
-    assert [Path(name).as_posix() for name in audit["case_files"]] == ["audits/r002/case.md", "audits/r002/code.py"]
+    assert [Path(name).as_posix() for name in audit["case_files"]] == [
+        "audits/r002/case.md",
+        "audits/r002/code.py",
+    ]
     done = summary["outcome"]["audit"]
     assert done["audited"] == ["r002"] and done["errors"] == {}
     # Six responses of 1000 tokens in and 200 out, at Opus 5.5 prices.
