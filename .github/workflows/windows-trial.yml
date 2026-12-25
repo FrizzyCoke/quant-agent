@@ -1,0 +1,73 @@
+# Temporary: finds out on a real Windows machine why the sanity check hangs.
+name: windows trial
+on:
+  push:
+    branches: [claude/project-thread-0gbo9v]
+permissions:
+  contents: read
+jobs:
+  sanity:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.code == 'before' && 'ef4686ba597a4cfca89a3a9801425048c674b6a8' || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: install in a venv, as the README says
+        run: |
+          python -m venv .venv
+          .venv\Scripts\Activate.ps1
+          pip install -q -e ".[dev,agent]" py-spy
+      - name: sanity check
+        timeout-minutes: 12
+        run: |
+          .venv\Scripts\Activate.ps1
+          $env:PYTHONUNBUFFERED = "1"
+          $p = Start-Process python -ArgumentList "-m agent.sanity --demo --models ridge --workdir $env:RUNNER_TEMP\s" -NoNewWindow -PassThru
+          if (-not $p.WaitForExit(300000)) {
+            Write-Output "=== STILL RUNNING AFTER 5 MINUTES ==="
+            Get-CimInstance Win32_Process -Filter "Name='python.exe'" | ForEach-Object {
+              Write-Output "--- $($_.ProcessId) parent $($_.ParentProcessId): $($_.CommandLine)"
+              py-spy dump --native --pid $_.ProcessId 2>&1 | Select-Object -First 60
+            }
+            Get-Process python | Stop-Process -Force
+            exit 1
+          }
+          exit $p.ExitCode
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [guards, agent-a, agent-b, rest]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: install
+        run: pip install -q -e ".[dev,agent]" pytest-timeout
+      - name: tests
+        run: |
+          $agent = Get-ChildItem tests\agent_tests\test_*.py | Sort-Object Name | ForEach-Object { $_.FullName }
+          $files = switch ("${{ matrix.part }}") {
+            "guards" { $agent | Where-Object { $_ -match "guards|runner|sanity" } }
+            "agent-a" { $agent | Where-Object { $_ -notmatch "guards|runner|sanity" -and $_ -match "test_agent_[a-k]" } }
+            "agent-b" { $agent | Where-Object { $_ -notmatch "guards|runner|sanity" -and $_ -notmatch "test_agent_[a-k]" } }
+            "rest" { Get-ChildItem tests\test_*.py | ForEach-Object { $_.FullName } }
+          }
+          python -m pytest $files -n 4 -q -rfE --timeout 600 --timeout-method thread -p no:cacheprovider

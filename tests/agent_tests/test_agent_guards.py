@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -869,6 +870,53 @@ def test_a_worker_that_has_answered_ends_cleanly_and_at_once(prices, mode, tmp_p
         there.close()
     assert [worker.exit_code for worker in started] == [0] * 5
     assert not list(tmp_path.iterdir())
+
+
+# A part of scikit-learn that only the strategy's own import loads: compiled
+# code that starts up in the middle of the computation, while the worker
+# watches the pipe for the runner to go. On Windows a library that asks what
+# standard input is waited for ever when that watching was a waiting read.
+LOADS_A_LIBRARY_LATE = """
+import pandas as pd
+from sklearn.tree import DecisionTreeRegressor
+
+def build_features(prices):
+    rows = prices[["open", "close"]].iloc[:200]
+    DecisionTreeRegressor(max_depth=2).fit(rows, rows["close"])
+    return prices[["close"]].groupby(level="ticker").pct_change()
+"""
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_a_library_can_be_loaded_while_the_computation_runs(prices, mode, tmp_path):
+    specs = [{"kind": "full"}]
+    there = isolated.Isolated(
+        prices, LOADS_A_LIBRARY_LATE, specs, mode=mode, out_dir=tmp_path, protected=[], private=[]
+    )
+    process = next(iter(there._workers.values()))
+    answer: list = []
+    asking = threading.Thread(target=lambda: answer.append(there.full()), daemon=True)
+    asking.start()
+    asking.join(120)
+    if asking.is_alive() and process.process is not None:
+        process.process.kill()  # lets the thread and the folder go
+    assert answer, "the worker never answered"
+    assert len(answer[0]) == len(prices)
+    there.close()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="reads /proc")
+def test_the_standard_input_of_a_spawned_worker_is_not_its_pipe_to_the_runner(prices, tmp_path):
+    there = workers(prices, PLAIN, [{"kind": "full"}], "spawn", tmp_path)
+    try:
+        (worker,) = there._workers.values()  # it has said hello, so it is set up
+        for standard in (0, 1):
+            assert os.readlink(f"/proc/{worker.pid or worker.process.pid}/fd/{standard}") == (
+                os.devnull
+            )
+        assert len(there.full()) == len(prices)
+    finally:
+        there.close()
 
 
 def loaded(pid: int, library: str) -> bool:

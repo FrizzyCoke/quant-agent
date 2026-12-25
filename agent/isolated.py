@@ -102,6 +102,8 @@ EXIT_TIMEOUT_S = 10.0
 # killed, and how much of what it wrote to standard error is passed on.
 GONE_TIMEOUT_S = 2.0
 LAST_WORDS_BYTES = 600
+# How often a worker on Windows looks whether the runner is still there.
+HANG_UP_LOOK_S = 0.2
 PANEL_FILE = "panel.parquet"
 # What a run's result says under ``isolation``. The text is kept to what
 # happened. What it means for the checks is said to the auditor and in the
@@ -628,16 +630,39 @@ def _end_with_parent(fd: int) -> None:
     """End this process the moment the runner closes the pipe or dies.
 
     A worker in the middle of a long computation would otherwise go on, for
-    nobody, after the run was timed out or stopped. The read is on the bare
-    descriptor: a thread waiting inside Python's buffered reader holds that
-    reader's lock, and an interpreter that shuts down while a thread holds it
-    ends with a fatal error instead of an exit code.
+    nobody, after the run was timed out or stopped.
     """
+    _wait_for_hang_up(fd)
+    os._exit(0 if _ANSWERED.is_set() else 1)
+
+
+def _wait_for_hang_up(fd: int) -> None:
+    """Return when the other end of the pipe ``fd`` is closed (or sends something)."""
+    if sys.platform == "win32":
+        # Never a waiting read here. While one is under way Windows makes
+        # every other call on that pipe wait for it, a mere question about
+        # its kind included. The start-up code of a compiled library asks
+        # that of standard input, so a strategy that imports one (say,
+        # sklearn.tree) while this thread was waiting would never get past
+        # its import. So the pipe is looked at now and then.
+        import _winapi
+        import msvcrt
+
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+            while _winapi.PeekNamedPipe(handle, 0)[0] == 0:
+                time.sleep(HANG_UP_LOOK_S)
+        except OSError:
+            pass  # closed: a broken pipe
+        return
+    # The read is on the bare descriptor: a thread waiting inside Python's
+    # buffered reader holds that reader's lock, and an interpreter that shuts
+    # down while a thread holds it ends with a fatal error instead of an exit
+    # code.
     try:
         os.read(fd, 1)
     except OSError:
         pass
-    os._exit(0 if _ANSWERED.is_set() else 1)
 
 
 def _die_with_parent(runner_pid: int) -> None:
@@ -763,14 +788,17 @@ def serve(requests: Any, out: Any, get_prices: Any, setup: dict[str, Any], runne
 
 def main() -> int:
     """A spawned worker: ``python -m agent.isolated``, set up by its first line of input."""
-    requests = sys.stdin.buffer
-    # The answer goes out where standard output went. Standard output itself
-    # is pointed at nothing, so that a print in strategy code cannot land in
-    # the middle of the numbers.
-    out = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
-    nowhere = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(nowhere, sys.stdout.fileno())
-    os.close(nowhere)
+    # The requests come in where standard input was, and the answer goes out
+    # where standard output went. Both of those are pointed at nothing: a
+    # print in strategy code cannot land in the middle of the numbers, and no
+    # library that looks at standard input touches the pipe to the runner
+    # (see ``_wait_for_hang_up``).
+    requests = os.fdopen(os.dup(0), "rb")
+    out = os.fdopen(os.dup(1), "wb")
+    for standard, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY)):
+        nowhere = os.open(os.devnull, flags)
+        os.dup2(nowhere, standard)
+        os.close(nowhere)
     line = requests.readline()
     if not line.strip():
         return 0
