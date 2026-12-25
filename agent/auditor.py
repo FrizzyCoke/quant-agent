@@ -556,7 +556,9 @@ def build_options(
     cfg = session.config
     return ClaudeAgentOptions(
         model=cfg.audit_model,
-        system_prompt=system_prompt(session, blend=blend),
+        system_prompt=session.prompt_file(
+            "auditor-of-a-blend" if blend else "auditor", system_prompt(session, blend=blend)
+        ),
         # No built-in tools at all: the case file is in the prompt.
         tools=[],
         disallowed_tools=[*NEVER_TOOLS, *FILE_TOOLS],

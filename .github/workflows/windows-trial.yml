@@ -1,4 +1,4 @@
-# Temporary: what the all-features session does on Windows.
+# Temporary: the parts of the suite that failed on Windows, and what was changed since.
 name: windows trial
 on:
   push:
@@ -6,36 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
-  driver:
+  tests:
     runs-on: windows-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: pwsh
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        files:
+          - test_agent_together.py test_agent_settings.py test_agent_audit.py
+          - test_agent_e2e.py test_agent_dashboard.py test_agent_keepgoing_e2e.py test_agent_keepgoing.py
+          - test_agent_predict.py test_agent_guards.py
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: pip install -q -e ".[dev,agent]" pytest-timeout
-      - name: driver
+      - shell: bash
         run: |
-          $env:PYTHONPATH = "$pwd;$pwd\tests;$pwd\tests\agent_tests"
-          $env:PYTHONIOENCODING = "utf-8"
-          @'
-          import sys, os
-          sys.argv = ["driver", os.path.join(os.environ["RUNNER_TEMP"], "w")]
-          sys.path.insert(0, os.path.join(os.getcwd(), "tests"))
-          sys.path.insert(0, os.getcwd())
-          from agent_tests import together_driver as d
-          call = d.Researcher.__call__
-          def shown(self, body):
-              out = call(self, body)
-              for r in d.last_tool_results(body)[:1]:
-                  print("RESULT", r["text"][:700].replace("\n", " | "), flush=True)
-              print("NEXT", str(out)[:200], flush=True)
-              return out
-          d.Researcher.__call__ = shown
-          d.main()
-          '@ | Set-Content -Encoding utf8 $env:RUNNER_TEMP\drive.py
-          python $env:RUNNER_TEMP\drive.py
+          cd tests/agent_tests
+          python -m pytest ${{ matrix.files }} -n 4 -q -rfEs --timeout 900 --timeout-method thread -p no:cacheprovider
