@@ -17,6 +17,9 @@ What it relies on:
   of metrics including ``valid`` and ``flags``. It accepts ``"dev"`` and
   ``"validation"``. Given ``returns_path=...`` it also saves the daily returns
   behind the metrics there, for ``referee.evaluate.read_daily_returns``.
+  Given ``rules=...`` (trade rules, see ``referee.portfolio``) it builds the
+  book those describe instead of its own, and the result has ``rules`` and
+  ``book``.
 * ``referee.splits`` exports ``TEST_START`` and ``get_split_dates()``, whose
   result has the keys ``train``, ``fit``, ``dev`` and ``validation``, and
   ``get_walk_forward()``, which lists the periods of ``dev`` and of
@@ -32,12 +35,26 @@ What it relies on:
   its prices (``data.store.UNIVERSE_COLUMN``) and says so in ``meta.json``,
   read with ``data.store.read_meta()``: ``kind`` is ``"point_in_time"`` and
   ``universe_note`` describes the list in a sentence.
-* A cache may hold company financials. ``data.store.has_fundamentals()`` says
-  whether it does, ``data.loader.load_fundamentals`` takes the arguments of
+* A cache whose prices have a ``dollar_volume`` column
+  (``data.store.has_dollar_volume()``) is scored with a trading cost per
+  stock, and ``referee.costs.describe()`` gives the rule in one sentence.
+  Without the column every trade costs the same.
+* A cache may hold more tables with one row per price row: company financials
+  and company events (``agent.column_groups`` lists them). For the
+  financials, ``data.store.has_fundamentals()`` says whether the cache has
+  them, ``data.loader.load_fundamentals`` takes the arguments of
   ``load_prices`` and returns a float table on the same (date, ticker) rows,
   and ``data.fundamentals`` has ``COLUMNS`` (name to meaning) and ``RULE``
   (one sentence on when a report reaches a row). ``meta.json`` names their
-  source under ``fundamentals``.
+  source under ``fundamentals``. The events are the same with ``events`` in
+  place of ``fundamentals``.
+* For daily predictions only (``agent.predict``): ``data.loader.load_recent(
+  table, tickers=None, start=None)`` returns a cached table (``"prices"`` or
+  the name of a group) up to its latest day, test period included, and
+  ``referee.splits.live_period(day)`` says which window the model that makes
+  the scores of a day after validation is fitted on. Neither scores anything.
+* For messages only: ``data.sharadar.rebuild_command(meta)`` gives the command
+  that builds a Sharadar cache again with the stock list ``meta.json`` records.
 """
 
 from __future__ import annotations
@@ -54,8 +71,17 @@ import pandas as pd
 # One exception class for "that is the sealed test period", shared with the
 # data layer, so a refusal from either side is handled the same way.
 from data.seal import SealedTestError
+from data.store import DATA_DIR_ENV_VAR
 
-from .config import DEFAULT_UNIVERSE, UNIVERSE_CHOICES, UNIVERSE_NOTES, Period, Splits
+from .column_groups import SPECS, GroupSpec
+from .config import (
+    COLUMN_GROUPS,
+    DEFAULT_UNIVERSE,
+    UNIVERSE_CHOICES,
+    UNIVERSE_NOTES,
+    Period,
+    Splits,
+)
 
 
 class BackendError(RuntimeError):
@@ -100,6 +126,22 @@ def _every_ticker_is_a_stock(ticker: str, group: str) -> bool:
     return group == "stocks"
 
 
+@dataclass(frozen=True)
+class ColumnGroup:
+    """A group of columns the cache has, ready to be joined to the prices.
+
+    The loader takes the arguments of ``load_fn`` of the backend and returns
+    a table on the same rows. ``columns`` maps each column to its meaning and
+    ``rule`` says, in a sentence, what keeps them free of look-ahead.
+    """
+
+    spec: GroupSpec
+    load_fn: Callable[..., pd.DataFrame]
+    source: str
+    columns: dict[str, str]
+    rule: str
+
+
 @dataclass
 class Backend:
     """Sealed-test-safe access to prices and to the referee."""
@@ -116,17 +158,53 @@ class Backend:
     # is made. The prices then have an ``in_universe`` column. Empty for a
     # fixed list.
     changing_list: str = ""
-    # Company financials, when the data has them: the loader (same arguments
-    # and rows as ``load_fn``), where they come from, the columns with their
-    # meaning, and the rule that keeps them free of look-ahead.
-    load_fundamentals_fn: Callable[..., pd.DataFrame] | None = None
-    fundamentals_source: str = ""
-    fundamentals_columns: dict[str, str] = field(default_factory=dict)
-    fundamentals_rule: str = ""
+    # Set when the prices have a ``dollar_volume`` column and the referee
+    # therefore charges a trading cost per stock: the rule in one sentence.
+    # Empty when every trade costs the same.
+    cost_note: str = ""
+    # The groups of columns the data has besides the prices, by the name of
+    # their switch (``agent.column_groups``). A session reads one only when
+    # it asks for it.
+    groups: dict[str, ColumnGroup] = field(default_factory=dict)
+    # For daily predictions only (``agent.predict``): reads a cached table up
+    # to its latest day, test period included, as inputs; and says which
+    # walk-forward period a day after validation falls in. None when the data
+    # layer or the referee has no such function.
+    recent_fn: Callable[..., pd.DataFrame] | None = None
+    live_period_fn: Callable[[Any], dict[str, Any]] | None = None
 
     @property
     def has_fundamentals(self) -> bool:
-        return self.load_fundamentals_fn is not None
+        return "fundamentals" in self.groups
+
+    @property
+    def fundamentals_source(self) -> str:
+        return self.groups["fundamentals"].source if self.has_fundamentals else ""
+
+    def _how_to_build(self, spec: GroupSpec, *, again: bool) -> str:
+        """How a group's table gets into the cache this backend reads, as a sentence.
+
+        ``again`` when the cache has the table, built for other prices. A
+        backend for daily predictions reads the cache its own update fills
+        (``data/live/cache``), and the commands of the research cache would
+        act on the wrong one, so it names the update instead.
+        """
+        if self.recent_fn is not None:
+            return (
+                "The --update of agent.predict builds them with the prices it downloads, into "
+                "the cache the predictions are made from: run `python -m agent.predict "
+                "--workdir <workdir> --update` again. (For a cache you named with --data-dir, "
+                f"which --update does not touch: `{spec.rebuild if again else spec.build}` with "
+                f"{DATA_DIR_ENV_VAR} set to that folder.)"
+            )
+        if again:
+            return f"Build them again: `{spec.rebuild}`."
+        return f"They are built from {spec.built_from}: `{spec.build}`."
+
+    def active_groups(self, keys) -> list[ColumnGroup]:
+        """The groups named in ``keys`` that the data has, in the fixed order."""
+        wanted = set(keys)
+        return [self.groups[key] for key in COLUMN_GROUPS if key in wanted and key in self.groups]
 
     def universe_note(self, universe: str) -> str:
         """What a session on ``universe`` ranks, for the prompt, the tools and the report."""
@@ -156,7 +234,7 @@ class Backend:
         start: str | None = None,
         end: str | None = None,
         universe: str = DEFAULT_UNIVERSE,
-        fundamentals: bool = False,
+        groups: tuple[str, ...] = (),
     ) -> pd.DataFrame:
         """Prices of one universe up to the end of validation. Never returns test-period rows.
 
@@ -166,9 +244,10 @@ class Backend:
         against ETFs, never one against the other. ``tickers`` narrows the
         universe further; naming a ticker of the other kind is an error.
 
-        With ``fundamentals`` the panel has the company financials as further
-        columns, on the same rows. Without, it is exactly the price panel:
-        nothing about the financials is read.
+        ``groups`` names the groups of columns to add (``"fundamentals"``,
+        ``"events"``, ``"announcements"``): the panel then has them as further columns, on the
+        same rows, in the fixed order of ``COLUMN_GROUPS``. Without, it is
+        exactly the price panel: nothing else is read.
         """
         if universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
@@ -193,43 +272,126 @@ class Backend:
         if outside and len(outside) == len(member):
             raise BackendError(f"the price data holds no {universe}")
         prices = prices[names.isin([ticker for ticker, inside in member.items() if inside])]
-        if fundamentals:
-            prices = self._with_fundamentals(prices, tickers, start, end_stamp)
+        unknown = sorted(set(groups) - set(COLUMN_GROUPS))
+        if unknown:
+            raise ValueError(f"groups must be among {COLUMN_GROUPS}, got {unknown}")
+        for key in COLUMN_GROUPS:
+            if key in groups:
+                prices = self._with_group(key, prices, tickers, start, end_stamp)
         return prices
 
-    def _with_fundamentals(
+    def _with_group(
         self,
+        key: str,
         prices: pd.DataFrame,
         tickers: list[str] | None,
         start: str | None,
         end: pd.Timestamp,
     ) -> pd.DataFrame:
-        """``prices`` with the company financials of the same rows as further columns."""
-        if self.load_fundamentals_fn is None:
+        """``prices`` with one group's columns of the same rows as further columns."""
+        spec = SPECS[key]
+        group = self.groups.get(key)
+        if group is None:
             raise BackendError(
-                "this session asks for company financials (--fundamentals, or fundamentals = "
-                "true in the settings file), and the price cache has none. They are built "
-                "from Sharadar's fundamentals table: python -m data.sharadar "
-                "--add-fundamentals. Or run without them."
+                f"this session asks for {spec.label} (--{key}, {key} = true in the settings "
+                f"file, or the workspace's earlier session had them), and the price cache has "
+                f"none. {self._how_to_build(spec, again=False)} Or run without them (--no-{key})."
             )
-        table = self.load_fundamentals_fn(tickers=tickers, start=start, end=end.date().isoformat())
+        table = group.load_fn(tickers=tickers, start=start, end=end.date().isoformat())
         if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
-            raise BackendError("load_fundamentals must return a frame indexed by (date, ticker)")
+            raise BackendError(f"{spec.load} must return a frame indexed by (date, ticker)")
         dates = table.index.get_level_values("date")
         table = table[dates <= end]  # belt and braces, as for the prices
         clash = sorted(set(map(str, table.columns)) & set(map(str, prices.columns)))
         if clash:
-            raise BackendError(f"the financials repeat columns of the prices: {clash}")
-        # The financials are built for one set of prices, row for row. A price
-        # row without one means they belong to other prices; joining anyway
-        # would fill the gap with missing values and hide that.
+            raise BackendError(f"the {spec.label} repeat columns already in the panel: {clash}")
+        # The table is built for one set of prices, row for row. A price row
+        # without one means it belongs to other prices; joining anyway would
+        # fill the gap with missing values and hide that.
         if not prices.index.isin(table.index).all():
             raise BackendError(
-                "the company financials in the cache were built for other prices than the "
-                "ones in it now. Build them again: python -m data.sharadar "
-                "--add-fundamentals --skip-download."
+                f"the {spec.label} in the cache were built for other prices than the ones in "
+                f"it now. {self._how_to_build(spec, again=True)}"
             )
         return prices.join(table.reindex(prices.index))
+
+    def load_recent_prices(
+        self,
+        tickers: list[str] | None = None,
+        start: str | None = None,
+        universe: str = DEFAULT_UNIVERSE,
+        groups: tuple[str, ...] = (),
+    ) -> pd.DataFrame:
+        """The panel of ``load_prices`` carried on to the latest day in the cache.
+
+        The rows after validation lie in the sealed test period. They are
+        returned here as inputs for a prediction and for nothing else: to
+        build the features of the latest day, and to fit the model again
+        when its turn comes. Nothing that calls this may score a prediction
+        on them; this class still has no way to (``evaluate`` and ``window``
+        refuse the test split). Only ``agent.predict`` calls it, and every
+        read of a sealed file is written to the cache's access log.
+        """
+        if self.recent_fn is None:
+            raise BackendError(
+                "this backend was not given the data layer's load_recent, which only daily "
+                "predictions (agent.predict) read the latest prices with"
+            )
+        if universe not in UNIVERSE_CHOICES:
+            raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}, got {universe!r}")
+        self.check_date(start, "start")
+        unknown = sorted(set(groups) - set(COLUMN_GROUPS))
+        if unknown:
+            raise ValueError(f"groups must be among {COLUMN_GROUPS}, got {unknown}")
+        prices = validate_prices(self.recent_fn("prices", tickers=tickers, start=start))
+        names = prices.index.get_level_values("ticker")
+        member = {ticker: bool(self.in_group_fn(ticker, universe)) for ticker in names.unique()}
+        outside = sorted(ticker for ticker, inside in member.items() if not inside)
+        if tickers is not None and outside:
+            raise ValueError(f"{outside} are not {universe}")
+        if outside and len(outside) == len(member):
+            raise BackendError(f"the price data holds no {universe}")
+        prices = prices[names.isin([ticker for ticker, inside in member.items() if inside])]
+        for key in COLUMN_GROUPS:
+            if key not in groups:
+                continue
+            spec = SPECS[key]
+            if key not in self.groups:
+                raise BackendError(
+                    f"the model that is followed reads the {spec.label}, and the price cache "
+                    "the predictions are made from has none. "
+                    f"{self._how_to_build(spec, again=False)}"
+                )
+            table = self.recent_fn(key, tickers=tickers, start=start)
+            if not isinstance(table, pd.DataFrame) or list(table.index.names) != ["date", "ticker"]:
+                raise BackendError(f"the {spec.label} must be a frame indexed by (date, ticker)")
+            clash = sorted(set(map(str, table.columns)) & set(map(str, prices.columns)))
+            if clash:
+                raise BackendError(f"the {spec.label} repeat columns already in the panel: {clash}")
+            if not prices.index.isin(table.index).all():
+                raise BackendError(
+                    f"the {spec.label} in the cache were built for other prices than the ones in "
+                    f"it now. {self._how_to_build(spec, again=True)}"
+                )
+            prices = prices.join(table.reindex(prices.index))
+        return prices
+
+    def live_period(self, day: Any) -> Period:
+        """The walk-forward period a day after validation falls in, as ``Period``.
+
+        The model that makes the scores of ``day`` is fitted on everything up
+        to its ``fit_end``. For daily predictions; nothing is scored there.
+        """
+        if self.live_period_fn is None:
+            raise BackendError(
+                "the referee's splits have no live_period, which says what a model that is "
+                "followed day by day is fitted on"
+            )
+        try:
+            part = self.live_period_fn(day)
+            return Period(_iso(part["fit_end"]), _iso(part["start"]), _iso(part["end"]))
+        except (KeyError, TypeError) as exc:
+            raise BackendError(f"referee.splits.live_period is not as expected: {exc!r}") from exc
 
     def window(self, split: str) -> tuple[pd.Timestamp, pd.Timestamp]:
         """Inclusive bounds of the two windows this backend can score."""
@@ -250,6 +412,7 @@ class Backend:
         split: str,
         returns_path: Path | None = None,
         start: str | None = None,
+        rules: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Score predictions on dev or on validation. There is no other split here.
 
@@ -260,6 +423,11 @@ class Backend:
         ``start`` is for dev only: the first day of the first dev period the
         session can use, when its prices begin too late for the earlier ones
         (``Session.dev_periods``). Validation is always scored whole.
+
+        ``rules`` are the trade rules that turn the scores into positions
+        (``referee/portfolio.py``). Without them the referee builds its own
+        long-short book. A backend has no book of its own: the session that
+        asks says which rules a run is scored with (``Session.rules_for``).
         """
         first, end = self.window(split)
         later = start is not None and pd.Timestamp(start) != first
@@ -280,6 +448,8 @@ class Backend:
         extra: dict[str, Any] = {} if returns_path is None else {"returns_path": returns_path}
         if later:
             extra["start"] = first
+        if rules is not None:
+            extra["rules"] = rules
         raw = self.evaluate_fn(predictions.rename("score"), split=split, **extra)
         if not isinstance(raw, dict):
             raise BackendError(f"evaluate returned {type(raw).__name__}, expected a dict")
@@ -328,19 +498,49 @@ def read_splits(referee_splits: Any = None) -> Splits:
         raise BackendError(f"referee.splits does not look as expected: {exc!r}") from exc
 
 
-def load_backend(demo_cache: Path | None = None) -> Backend:
+def _rebuild_hint(store: Any) -> str:
+    """The command that builds the price cache again, with the stock list it has.
+
+    Without --start, --size and --watchlist the loader builds its default
+    list, which for a cache made with other values is another set of stocks.
+    The cache records its own in meta.json; when it does not, the reader is
+    told to repeat them.
+    """
+    try:
+        import data.sharadar as sharadar
+
+        meta = store.read_meta()
+        recorded = [meta.get(name) for name in ("start", "universe_size", "watchlist_size")]
+        if all(value is not None for value in recorded):
+            return str(sharadar.rebuild_command(meta))
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    return (
+        "`python -m data.sharadar --skip-download`, with the --start, --size and --watchlist "
+        "the cache was built with (it does not record them; left out, the loader builds its "
+        "default list, which may be another set of stocks)"
+    )
+
+
+def load_backend(demo_cache: Path | None = None, *, with_recent: bool = False) -> Backend:
     """Wire up the data layer and the referee.
 
     With ``demo_cache`` set, simulated prices are written there and the data
     layer is pointed at them for this process. The loader and the referee are
     the real ones either way.
+
+    ``with_recent`` is for ``agent.predict`` alone: it gives the backend the
+    function that reads prices up to the latest day, test period included, as
+    inputs for a prediction. A research session's backend does not have it.
     """
     try:
-        import data.fundamentals as financials
+        import importlib
+
         import data.loader as loader
         import data.seal as seal
         import data.store as store
         import data.universe as universe
+        import referee.costs as referee_costs
         import referee.evaluate as referee_evaluate
         import referee.splits as referee_splits
     except ImportError as exc:
@@ -379,21 +579,42 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         if meta.get("kind") == "point_in_time":
             changing_list = str(meta.get("universe_note") or "The tradable list changes over time")
 
-    # Company financials, when the cache has them. Read only by a session
-    # that asks for them.
-    with_financials: dict[str, Any] = {}
-    if store.has_fundamentals():
+    cost_note = ""
+    if store.has_dollar_volume():
+        if not store.volume_matches_prices():
+            raise BackendError(
+                "The price cache has a `dollar_volume` column but does not say that its volume "
+                "goes with its prices, so it was built by an unfinished version of the loader: "
+                "on it, close * volume / dollar_volume shows which stocks paid dividends later. "
+                f"Build it again from the files you have: {_rebuild_hint(store)}."
+            )
+        cost_note = str(referee_costs.describe())
+
+    # The groups of columns the cache has besides the prices. Each is read
+    # only by a session that asks for it.
+    groups: dict[str, ColumnGroup] = {}
+    for key, spec in SPECS.items():
+        has = getattr(store, spec.has, None)
+        if not callable(has) or not has():
+            continue
         if demo_cache is not None:
-            source = "simulated company reports (not real companies)"
+            source = spec.demo_source
         else:
-            recorded = store.read_meta().get("fundamentals")
+            recorded = store.read_meta().get(key)
             source = str((recorded if isinstance(recorded, dict) else {}).get("source") or "")
-        with_financials = {
-            "load_fundamentals_fn": loader.load_fundamentals,
-            "fundamentals_source": source or "company reports in the price cache",
-            "fundamentals_columns": dict(financials.COLUMNS),
-            "fundamentals_rule": str(financials.RULE),
-        }
+        try:
+            described = importlib.import_module(spec.module)
+            groups[key] = ColumnGroup(
+                spec=spec,
+                load_fn=getattr(loader, spec.load),
+                source=source or spec.default_source,
+                columns=dict(described.COLUMNS),
+                rule=str(described.RULE),
+            )
+        except (ImportError, AttributeError) as exc:
+            raise BackendError(
+                f"the data layer's side of the {spec.label} does not look as expected: {exc!r}"
+            ) from exc
 
     # Places strategy code must never read: the price cache (which holds the
     # sealed test file) and the referee's own code and logs.
@@ -413,5 +634,8 @@ def load_backend(demo_cache: Path | None = None) -> Backend:
         protected_dirs=protected,
         in_group_fn=universe.in_group,
         changing_list=changing_list,
-        **with_financials,
+        cost_note=cost_note,
+        groups=groups,
+        recent_fn=getattr(loader, "load_recent", None) if with_recent else None,
+        live_period_fn=getattr(referee_splits, "live_period", None),
     )

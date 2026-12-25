@@ -210,7 +210,8 @@ def test_a_log_from_before_the_library_is_placed_by_what_its_session_recorded(tm
     assert len(snapshot["notes"]) == 1
     line = library.dataset_line(dataset)
     assert line == (
-        "simulated demo prices, stocks; about 40 tickers a day; 40 of today's large stocks; "
+        "simulated demo prices, stocks; long-short book; about 40 tickers a day; "
+        "40 of today's large stocks; "
         "scored the earlier way: one model, fitted on 2010-01-01 to 2016-11-26 and scored on "
         "2017-01-01 to 2019-11-26 only, never fitted again"
     )
@@ -401,7 +402,7 @@ def test_validation_looks_from_before_the_periods_still_count_on_the_same_prices
     assert train_one(session, {"m9": 1.0}, "nine months").ok
     report = build_report(session)
     assert "real1: 3 on this data" in report
-    assert "2 of those validation scores were made on this same data" in report
+    assert "2 of those validation scores were made on these same prices" in report
 
     # Other prices (more tickers, another start) are other data, as before.
     other = elsewhere(tmp_path, earlier, name="new2")
@@ -472,8 +473,9 @@ def test_validation_looks_on_the_same_data_elsewhere_are_reported(earlier, tmp_p
     report = build_report(session)
     assert "real1: 3 on this data" in report and "2 of them scored on validation too" in report
     assert (
-        "2 of those validation scores were made on this same data, in another workspace: add "
-        "them to the validation count above." in report
+        "2 of those validation scores were made on these same prices (in another workspace, "
+        "or with another kind of book or cost rule): add them to the validation count above."
+        in report
     )
 
 
@@ -584,9 +586,14 @@ def test_recall_shows_earlier_research_and_never_a_validation_result(earlier, tm
     assert earlier_search(later).shown
 
 
+def switched_on(session) -> list[str]:
+    """What prepare_sandbox wrote because a switch asked for it (every session gets examples/)."""
+    return [line for line in prepare_sandbox(session) if not line.startswith("examples/")]
+
+
 def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     session = elsewhere(tmp_path, earlier, references=True)
-    assert prepare_sandbox(session) == ["references/ (ideas.md)"]
+    assert switched_on(session) == ["references/ (ideas.md)"]
     assert (session.config.sandbox_dir / "references" / MARK).is_file()
     copied = session.config.sandbox_dir / "references" / "ideas.md"
     assert copied.read_text() == (REPO / "agent" / "references" / "ideas.md").read_text()
@@ -595,7 +602,7 @@ def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     assert "- Reading list: given to the researcher (`--references`)." in build_report(session)
 
     off = Session.create(dataclasses.replace(session.config, references=False))
-    assert prepare_sandbox(off) == [] and not copied.exists()
+    assert switched_on(off) == [] and not copied.exists()
     assert "Reading list" not in system_prompt(off)
 
     # A folder of that name that the researcher made itself is never deleted: it is left
@@ -603,8 +610,8 @@ def test_the_reading_list_is_given_only_when_asked_for(earlier, tmp_path):
     own = session.config.sandbox_dir / "references"
     own.mkdir()
     (own / "mine.md").write_text("my own notes")
-    assert prepare_sandbox(off) == [] and (own / "mine.md").is_file()
-    assert prepare_sandbox(session) == ["references/ (ideas.md)"]
+    assert switched_on(off) == [] and (own / "mine.md").is_file()
+    assert switched_on(session) == ["references/ (ideas.md)"]
     assert copied.is_file() and not (own / "mine.md").exists()
     assert (session.config.sandbox_dir / "references_own" / "mine.md").read_text() == "my own notes"
 
@@ -660,7 +667,8 @@ def test_a_rerun_is_counted_with_the_search_it_was_chosen_from(earlier, tmp_path
     assert "These figures count the tries in the tables of this report only" in report
 
     # The auditor's case file says the same, as arithmetic.
-    config = config_from(parse_args(arguments))
+    # (The rerun took the long-short book from the workspace the run comes from.)
+    config = config_from(parse_args([*arguments, "--book", "long_short"]))
     session = Session.create(config)
     attach(session)
     case = build_case(session, session.log.runs()["r002"])

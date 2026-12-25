@@ -28,6 +28,7 @@ from referee.engine import performance
 from referee.evaluate import read_daily_returns
 from referee.significance import best_lead_test, lead_needed, sharpe_lead_test
 
+from .book import is_long_only
 from .config import AgentConfig
 from .research_log import RunRecord
 from .session import Session
@@ -159,6 +160,38 @@ def best_of(
     return dict(found) if found is not None else None
 
 
+def typical_lead_error(
+    session: Session, records: list[RunRecord], baseline: RunRecord | None, split: str = "dev"
+) -> float | None:
+    """The standard error of a Sharpe lead over the baseline that is typical of a search.
+
+    For a buy-only session only, else None. Buy-only books all carry the
+    market, so their Sharpe ratios differ from the market's, and from each
+    other's, by far less than those of unrelated strategies do: the error of
+    a lead is a fraction of the error of a Sharpe ratio on its own, and how
+    large a fraction depends on how far the books stray from the market. It
+    is measured by the paired test of each run against the baseline, and the
+    middle one of the runs given stands for the search, so that every place
+    that says how much luck lifts the best of N tries says the same.
+
+    None also when no run has a paired test: the callers then fall back on
+    the error of a Sharpe ratio from the day count, which is too large for
+    buy-only books and so errs on the side of doubt.
+    """
+    if not is_long_only(session.config.book) or baseline is None:
+        return None
+    errors = []
+    for record in records:
+        test = lead_test(session, record, baseline, split)
+        if test is not None and isinstance(test.get("se"), (int, float)) and test["se"] > 0:
+            errors.append(float(test["se"]))
+    if not errors:
+        return None
+    errors.sort()
+    middle = len(errors) // 2
+    return errors[middle] if len(errors) % 2 else (errors[middle - 1] + errors[middle]) / 2
+
+
 def tries_tested(best: dict[str, Any]) -> str:
     """ "4 tries", and how many more were left out for being the baseline itself."""
     text = f"{best['n_candidates']} tries"
@@ -175,4 +208,5 @@ __all__ = [
     "returns_path",
     "stored_returns",
     "tries_tested",
+    "typical_lead_error",
 ]

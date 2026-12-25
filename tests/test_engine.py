@@ -412,18 +412,24 @@ def test_ticker_without_a_price_on_the_signal_day_is_not_held():
 # --- holes and errors in the price data ------------------------------------------------
 def test_a_move_across_a_missing_bar_is_still_booked():
     # The price drops 10% while one bar is missing. The loss must not vanish.
+    # (Longer holes, and the other books, are in tests/test_engine_holes.py.)
     close = table({"A": [100, 100, np.nan, 90, 90, 90, 90]})
     weights = table({"A": [1.0] * 7})
 
-    result = score_predictions(weights, close, close.index[0], mode="weights", cost_bps=0)
+    result, daily = score_with_daily_returns(
+        weights, close, close.index[0], mode="weights", cost_bps=0
+    )
 
-    # Day 0: in from close 1 to close 2. No bar on day 2, marked at the last price: 0%.
-    # Day 1: in from close 2 (last known price 100) to close 3 (90): -10%.
+    # Day 0: in from close 1 to close 2. No bar on day 2, so the position is
+    # marked at the next real close, 90 on day 3: -10%.
+    # Day 1: asked for at close 2, filled at the next real close (90) and
+    # marked at close 3 (90): 0%.
     # Day 2: no price on the signal day, so in cash. Days 3 and 4: flat at 90.
     assert result["n_days"] == 5
+    assert daily["gross"].tolist() == pytest.approx([-0.1, 0.0, 0.0, 0.0, 0.0])
     assert (1 + result["cagr_gross"]) ** (5 / 252) == pytest.approx(0.9)
     assert result["max_drawdown"] == pytest.approx(-0.1)
-    assert any("last known price" in w for w in result["warnings"])
+    assert any("2 ticker-days had no price bar" in w for w in result["warnings"])
 
 
 def test_non_positive_prices_are_treated_as_missing():

@@ -364,7 +364,7 @@ function renderPairs(studies) {
         el("div", { class: "who", text: row.study.label + (row.study.demo ? " (simulated prices)" : "") }), el("div")));
       continue;
     }
-    const name = row.base ? "baseline (12-1 momentum)" : row.run.id + (row.run.id === row.study.pick ? ", the pick" : "");
+    const name = row.base ? "baseline (" + baselineName(row.study) + ")" : row.run.id + (row.run.id === row.study.pick ? ", the pick" : "");
     const plot = el("div", { class: "pair-plot" }, grid());
     if (row.dev != null && row.val != null) {
       const a = Math.min(row.dev, row.val), b = Math.max(row.dev, row.val);
@@ -440,6 +440,8 @@ function dataLine(study) {
   else if (d.universe) bits.push(d.universe);
   if (d.list) bits.push("a list that changes over time");
   if (d.fundamentals) bits.push("with company financials");
+  if (d.events) bits.push("with company events");
+  if (d.announcements) bits.push("with announcement scores");
   return bits.join(", ") || "data not recorded by the session";
 }
 
@@ -608,7 +610,7 @@ function renderCharts(study) {
 function renderLegend(study) {
   const picked = state.picked[study.id];
   const box = el("div", { class: "legend" });
-  if (study.baseline) box.append(el("span", { class: "item" }, el("span", { class: "key-line" }), "baseline (12-1 momentum)"));
+  if (study.baseline) box.append(el("span", { class: "item" }, el("span", { class: "key-line" }), "baseline (" + baselineName(study) + ")"));
   for (const run of study.runs) {
     if (picked[run.id] == null) continue;
     box.append(el("span", { class: "picked" }, el("span", { class: "key-line", css: "border-color:" + colorOf(study, run.id) }),
@@ -745,7 +747,7 @@ function renderStudy() {
       tile("Ideas tried", String(study.tries), study.failed ? study.failed + " more failed to run" : "all scored on dev"),
       tile("Best model-selection score (dev)", best ? num(sharpe(best, "dev")) : "n/a", best ? "Sharpe of " + best.id + "; baseline " + num(sharpe(base, "dev")) : null),
       tile("The pick on held-out data", pick ? num(sharpe(pick, "validation")) : "not tested", pick ? "validation Sharpe of " + pick.id : "nothing scored on validation"),
-      tile("Baseline on held-out data", base && base.results.validation ? num(sharpe(base, "validation")) : "n/a", "validation Sharpe of 12-1 momentum"),
+      tile("Baseline on held-out data", base && base.results.validation ? num(sharpe(base, "validation")) : "n/a", "validation Sharpe of " + baselineName(study)),
       tile("p-value of the lead", p == null ? "n/a" : num(p), p == null ? "no paired test on record"
         : pick.noise && pick.noise.state === "behind" ? "the pick is not ahead of the baseline"
         : p <= 0.05 ? "0.05 or less: significant" : "above 0.05: within noise")),
@@ -781,13 +783,19 @@ function choose(studyId, runId) {
   document.getElementById("detail").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+// What a study's baseline is. Studies filed before there was a choice used 12-1 momentum.
+function baselineName(study) {
+  return (study && study.baseline_name) || "12-1 momentum";
+}
+
 function renderWords() {
   const words = [
-    ["Baseline", "12-1 momentum: prefer the stocks that rose most over the past year, leaving out the latest month, and bet against those that fell most. A simple, well-known strategy. A new idea is only interesting if it beats this, because the baseline costs nothing to find."],
-    ["Sharpe ratio", "Return a year divided by how much the result swings. 0 means nothing was earned. 0.5 is modest, 1 is good, and above 2 in a backtest usually means a mistake. Over three or four years it is uncertain by about half a point either way, so small differences mean little."],
+    ["Baseline", "What a new idea has to beat, because it costs nothing to find. In a buy-only study it is the market: every stock on the list held in equal amounts, with no picking at all. In a long-short study it is 12-1 momentum: prefer the stocks that rose most over the past year, leaving out the latest month, and bet against those that fell most."],
+    ["Buy-only and long-short", "A buy-only study buys the stocks its model ranks best and holds nothing else. Its Sharpe ratio includes the moves of the whole market, so what counts is its lead over the baseline. A long-short study also bets against the stocks ranked worst, so the market's moves cancel out and the result is the picking alone."],
+    ["Sharpe ratio", "Return a year divided by how much the result swings. 0 means nothing was earned. 0.5 is modest, 1 is good, and above 2 in a backtest usually means a mistake. Over three or four years it is uncertain by about half a point either way, so small differences mean little. In a buy-only study most of it is the market's own, which the baseline has too: there, read the lead over the baseline."],
     ["Growth of $1", "What $1 would have become by following the strategy through the period, after trading costs."],
     ["Worst drop (max drawdown)", "The largest fall from a high point to a later low. It says how painful holding on would have been."],
-    ["Long-short", "Each strategy here buys the stocks it ranks highest and bets against the ones it ranks lowest, the same amount on each side. It earns the gap between the two, not the rise of the market. Returns of a few percent a year are normal for this, and it is why an index like the S&P 500 is not a fair comparison."],
+    ["Long-short", "A strategy in a long-short study buys the stocks it ranks highest and bets against the ones it ranks lowest, the same amount on each side. It earns the gap between the two, not the rise of the market. Returns of a few percent a year are normal for this, and it is why an index like the S&P 500 is not a fair comparison for such a study."],
     ["Lead over baseline, and its p-value", "The lead is the idea's Sharpe ratio minus the baseline's. Daily returns are noisy, so a Sharpe ratio measured on a few years has a large variance. The p-value answers: if the idea were in truth no better than the baseline, how often would that variance alone give a lead at least this large? 0.05 or less (1 time in 20) is read as significant. 0.40 means it would happen 4 times in 10 with no real edge, so the lead is within noise."],
     ["The pick", "The idea that was best on dev among those tested on validation. Its validation score is an unbiased estimate because it was selected before validation was looked at. Selecting the best by its validation score would overfit validation, the same way tuning on a test set does."],
     ["Audit", "A second model reviews each tested idea for leaks of future data, for overfitting to dev, and for bugs. Together with the p-value of the lead that gives pass, caution or reject. Caution is the normal outcome for a weak result."],

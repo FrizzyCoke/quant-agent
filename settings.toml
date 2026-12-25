@@ -12,7 +12,7 @@
 # Every value below is the built-in default, so deleting a line changes nothing.
 
 # What the agent should try to achieve. Usually given per run with --goal.
-# goal = "beat 12-1 momentum after costs"
+# goal = "beat holding the market after costs"
 
 # Where the sandbox, the research log and the report are written.
 workdir = "agent_workspace"
@@ -36,15 +36,28 @@ max_turns = 200
 # How many trading days ahead the label looks, 1 to 21.
 horizon = 21
 # What ranks configurations on dev and picks the shortlist: "sharpe", "ic" or "cagr".
+# "ic" only with book = "long_short": the market a buy-only session is measured
+# against has no IC.
 rank_by = "sharpe"
 # How many configurations, the best on dev, are scored on validation at the
 # end. Each one is a look at validation, so keep it small. 0 scores none.
 shortlist = 3
 # Seconds allowed for each of the two phases of a training run (dev, then
 # validation). A run fits the model before every period: four times for dev.
-train_timeout_s = 900
-# Train the 12-1 momentum baseline first. Runs are judged against it.
+train_timeout_s = 1800
+# Train the baseline first (the market when buy-only, else 12-1 momentum).
+# Runs are judged against it.
 baseline = true
+
+[trading]
+# What the scores are turned into.
+#   "long_only"   buy the best of the ranking and never sell short. The bar to
+#                 beat is holding every stock on the list in equal amounts.
+#   "long_short"  every stock weighted by rank, the upper half bought and the
+#                 lower half sold short. The bar is 12-1 momentum.
+# Results of the two are never ranked together. Use a new --workdir when you
+# change this.
+book = "long_only"
 
 [data]
 # What is ranked: "stocks" or "etfs". Never both in one session.
@@ -57,6 +70,21 @@ universe = "stocks"
 # cache must have them (`python -m data.sharadar --add-fundamentals`). A
 # session with them counts as another dataset than one without.
 fundamentals = false
+# Give the researcher the company events next to the prices: days since the
+# company last announced results or reported another material event, how the
+# price reacted to the results, how many directors and officers bought or sold
+# its shares, as they were known on each day, and its sector and industry.
+# The cache must have them (`python -m data.sharadar --add-events`). Like the
+# financials, a session with them counts as another dataset than one without.
+events = false
+# Give the researcher the scores of company announcements next to the prices:
+# what a language model read in each company's results press release (tone,
+# surprise, outlook, hype, risk), as known on each day. The cache must have
+# them: `python -m data.edgar`, `python -m agent.text_scoring`, then
+# `python -m data.edgar --build`. The model that gave the scores may know how
+# these companies fared later, so a result that rests on them can look better
+# than it is; the report and the auditor say so. Another dataset, as above.
+announcements = false
 
 [audit]
 # A second model reviews the shortlist for leaks, snooping and bugs.
@@ -75,3 +103,22 @@ dir = "research_memory"
 recall = false
 # Give the researcher the reading list of published ideas (agent/references/).
 references = false
+
+[keep_going]
+# Keep researching until you stop it: one researcher session ("round") after
+# another, each with the limits under [researcher] and a fresh context. Only
+# dev is used while it runs. The shortlist is scored on validation once, when
+# the search ends. Usually switched on per run with --keep-going.
+# To stop: Ctrl+C in its window, or `python -m agent.run --stop` in another.
+enabled = false
+# Caps on the whole search, over every round and every restart in the same
+# workspace. 0 means no cap. The dollars are what the tokens would cost at
+# API prices, also when a Claude subscription pays for them.
+total_budget_usd = 0.0
+total_runs = 0
+# End the search this many hours after the command was started. 0: no limit.
+max_hours = 0.0
+# Pause when the disk has less than this many gigabytes free: every run keeps
+# its scores, about 10 to 15 MB each on 500 stocks and about three times that
+# on the default list of 1,500. 0: never check.
+min_free_gb = 5.0

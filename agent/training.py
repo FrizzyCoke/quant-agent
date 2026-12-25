@@ -7,8 +7,10 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,12 +18,25 @@ from typing import Any
 
 import pandas as pd
 
+from referee.portfolio import check_rules
+
+from .book import (
+    MARKET_FILE,
+    MARKET_LABEL,
+    MARKET_PARAMS,
+    MARKET_RULES,
+    MARKET_SOURCE,
+    is_long_only,
+    run_fingerprint,
+)
 from .config import MAX_HORIZON, TARGET_CHOICES
 from .interfaces import BackendError
-from .modelspec import validate_params
+from .isolated import MODES as ISOLATION_MODES
+from .isolated import is_off
+from .modelspec import missing_packages, validate_params
 from .paired import fresh_returns_path, stored_returns
 from .research_log import RunRecord, fingerprint
-from .runner import DEV_PREDICTIONS, VALIDATION_PREDICTIONS
+from .runner import DEV_PREDICTIONS, ID_ORDER, VALIDATION_PREDICTIONS
 from .session import Session
 from .strategy_check import StrategyError, check_source
 
@@ -34,19 +49,64 @@ MAX_SMOOTH_HALFLIFE = 63.0
 UNFITTED_TARGET = "(not fitted)"
 UNFITTED_HORIZON = 0
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
+# How the training process starts the processes that compute the features
+# (``agent/isolated.py``): "fork", "spawn" or "off". Not set, the system
+# decides, which is what a run should use. The setting is for finding out
+# whether those processes are behind a problem, and "off" gives up a guard.
+ISOLATION_ENV_VAR = "QUANT_AGENT_ISOLATION"
 
-# The strategy subprocess gets a minimal environment: no API keys.
+# The strategy subprocess gets a minimal environment: no API keys. Every name
+# here holds a folder, a search path or a setting of the machine, never a
+# secret.
 _ENV_ALLOWLIST = (
     "PATH",
-    "SYSTEMROOT",
     "LANG",
     "LC_ALL",
     "HOME",
-    "USERPROFILE",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
+    # Where packages installed for one user live (`pip install --user`, and
+    # pip's "Defaulting to user installation"). Python works the folder out
+    # from PYTHONUSERBASE when it is set, on Windows otherwise from APPDATA,
+    # and the Python of the Microsoft Store keeps its packages under
+    # LOCALAPPDATA. Without them the child looks in the wrong place and
+    # `python -m agent.runner` ends with ModuleNotFoundError for numpy.
+    "PYTHONUSERBASE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    # Windows. SYSTEMROOT and WINDIR: without them the system's own libraries
+    # are not found (sockets, random numbers, and the DLLs numpy, lightgbm
+    # and torch load). USERPROFILE, or HOMEDRIVE with HOMEPATH, is the home
+    # folder. COMSPEC and PATHEXT are what Python needs to start a system
+    # command, which a library may do while it is imported.
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "COMSPEC",
+    "PATHEXT",
+    # What the machine is, where a library reads it from the environment:
+    # `platform.machine()` on Windows, and numexpr (which pandas uses when it
+    # is installed) counts the processors from it and takes one if it is gone.
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "NUMBER_OF_PROCESSORS",
+    # Where torch on Windows looks for NVIDIA's libraries next to its own.
+    "PROGRAMFILES",
+    # A conda Python on Windows finds the DLLs of its packages through PATH
+    # only when this says so.
+    "CONDA_DLL_SEARCH_MODIFICATION_ENABLE",
+    # Set by people whose conda environment has two copies of Intel's OpenMP
+    # library (numpy's and torch's, typically): without it the process that
+    # loads both stops with "OMP: Error #15". The child loads what the
+    # parent loads, so it needs the same permission.
+    "KMP_DUPLICATE_LIB_OK",
+    # Which graphics cards PyTorch may use, for a custom model that asks for one.
+    "CUDA_VISIBLE_DEVICES",
 )
 
 BASELINE_FILE = "strategies/baseline_momentum_12_1.py"
@@ -80,6 +140,10 @@ class TrainRequest:
     smooth_halflife: float = 0.0
     hypothesis: str = ""
     baseline: bool = False
+    # Trade rules of its own for this run (referee/portfolio.py). None: the
+    # session's standard book. The researcher's train_model never sets this;
+    # the baseline and a rerun of a run that had rules do.
+    trade_rules: dict[str, Any] | None = None
 
 
 @dataclass
@@ -118,6 +182,11 @@ def _validate(request: TrainRequest) -> dict[str, Any]:
         raise RequestError("smooth_halflife must be a number of days")
     if not 0 <= smooth <= MAX_SMOOTH_HALFLIFE:
         raise RequestError(f"smooth_halflife must be between 0 and {MAX_SMOOTH_HALFLIFE:g}")
+    if request.trade_rules is not None:
+        try:
+            request.trade_rules = check_rules(request.trade_rules)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
     return params
 
 
@@ -176,33 +245,209 @@ def ticker_seed(session: Session, source: str) -> int:
     return int(digest[:15], 16)
 
 
+def isolation_setting() -> str | None:
+    """What ``QUANT_AGENT_ISOLATION`` asks for, or None when it is not set.
+
+    Read before a run is counted, so that a misspelt value costs nothing.
+    """
+    value = os.environ.get(ISOLATION_ENV_VAR, "").strip().lower()
+    if not value:
+        return None
+    if value not in ISOLATION_MODES:
+        raise RequestError(
+            f"the environment variable {ISOLATION_ENV_VAR} is {value!r}; it must be one of "
+            f"{', '.join(ISOLATION_MODES)}, or not set"
+        )
+    return value
+
+
+# How long to wait for the pipes of a training process that was killed.
+KILLED_WAIT_S = 10.0
+_WARNED_NOT_ISOLATED = False
+
+
+def _warn_if_not_isolated(note: Any) -> None:
+    """Tell the person, once, that a guard is not in force on this machine."""
+    global _WARNED_NOT_ISOLATED
+    if _WARNED_NOT_ISOLATED or not is_off(note):
+        return
+    _WARNED_NOT_ISOLATED = True
+    print(
+        "WARNING: the features of a strategy are being computed in one process instead of a "
+        f"process of its own for every computation ({note}). The look-ahead checks still run, "
+        "but code that keeps a result from one call to the next can get past them. Runs "
+        "trained this way are marked in the report and for the auditor. See 'A process for "
+        "every computation' in agent/README.md.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+# Training processes in flight, and which of them a stop has ended. A stop
+# comes from another thread than the one waiting for the process.
+_RUNNING: dict[int, subprocess.Popen] = {}
+_CUT_SHORT: set[int] = set()
+_RUNNING_LOCK = threading.Lock()
+# Set by a stop, so that a run caught between its two phases does not start
+# the second one. Cleared when training is wanted again.
+_HALTED = threading.Event()
+
+CUT_SHORT = (
+    "cut short: the search was stopped while this run was training. Nothing is known to be "
+    "wrong with the configuration; train it again to get its result"
+)
+# How a phase ended, as this side saw it: the keys of a phase's result that
+# say a stop ended its process, or that it ran out of time. Only
+# ``_run_phase`` sets them. Everything else in a result was written by a
+# process that ran strategy code, and an error text there is that code's own
+# words (it can raise an error of any name with any message, the text of
+# ``CUT_SHORT`` included). So whoever needs to know how a phase ended asks
+# ``was_cut_short`` or ``ran_out_of_time``, and never reads it from a text.
+CUT_SHORT_KEY = "cut_short"
+TIMED_OUT_KEY = "timed_out"
+_PARENT_KEYS = (CUT_SHORT_KEY, TIMED_OUT_KEY)
+# A result file larger than this was not written by the runner.
+MAX_RESULT_BYTES = 20_000_000
+
+
+def was_cut_short(result: dict[str, Any]) -> bool:
+    """Whether a stop ended the process of this phase (``_run_phase`` said so)."""
+    return result.get(CUT_SHORT_KEY) is True
+
+
+def ran_out_of_time(result: dict[str, Any]) -> bool:
+    """Whether the process of this phase was ended for taking too long."""
+    return result.get(TIMED_OUT_KEY) is True
+
+
+# Whether training processes are started out of reach of Ctrl+C. Off, a
+# training process is in the terminal's group like any other child and dies
+# with the harness when the human presses the key, as it always did. A search
+# that keeps going switches it on (``shield_from_console``): there Ctrl+C is
+# a request, and the harness decides what becomes of the run in progress.
+_SHIELDED = False
+
+
+def shield_from_console(on: bool) -> None:
+    """Start training processes where Ctrl+C in the terminal does not reach them, or stop to."""
+    global _SHIELDED
+    _SHIELDED = bool(on)
+
+
+def _apart_from_the_console() -> dict[str, Any]:
+    """How to start a training process so that Ctrl+C in the terminal does not reach it.
+
+    Ctrl+C goes to every process of the terminal at once, not only to the
+    harness. A training process that took it would die half way and leave a
+    failed run behind whenever the human pressed the key, also when all they
+    asked for was a stop after the run in progress. So the process is put in
+    a group of its own, and it is the harness that ends it, when it has to
+    (``stop_training``).
+    """
+    if not _SHIELDED:
+        return {}
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _end(process: subprocess.Popen) -> None:
+    """Kill a training process, and on POSIX whatever it started."""
+    try:
+        if os.name == "nt" or os.getpgid(process.pid) != process.pid:
+            process.kill()  # it shares the harness's group: only the process itself
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass  # already gone
+
+
+def training_in_flight() -> bool:
+    """Whether a training process is running right now."""
+    with _RUNNING_LOCK:
+        return bool(_RUNNING)
+
+
+def stop_training() -> int:
+    """End the training processes in flight. Returns how many there were.
+
+    Their runs are recorded as failed, with ``CUT_SHORT`` as the reason, by
+    the thread that was waiting for them. No training process starts after
+    this until ``allow_training`` is called.
+    """
+    _HALTED.set()
+    with _RUNNING_LOCK:
+        processes = list(_RUNNING.values())
+        _CUT_SHORT.update(process.pid for process in processes)
+    for process in processes:
+        _end(process)
+    return len(processes)
+
+
+def allow_training() -> None:
+    """Let training processes start again after a ``stop_training``."""
+    _HALTED.clear()
+
+
 def _launch(
     job_path: Path, timeout_s: int, n_jobs: int, tmp_dir: Path, seed: int = 0
-) -> tuple[int | None, str]:
-    """Run the runner. Returns (exit code or None on timeout, tail of stderr)."""
+) -> tuple[int | None, str, bool]:
+    """Run the runner. Returns (exit code or None on timeout, tail of stderr, cut short)."""
+    if _HALTED.is_set():
+        return None, "", True
+    process = subprocess.Popen(
+        [sys.executable, "-m", "agent.runner", str(job_path)],
+        cwd=PACKAGE_PARENT,
+        env=_runner_env(n_jobs, tmp_dir),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        **_apart_from_the_console(),
+    )
+    with _RUNNING_LOCK:
+        _RUNNING[process.pid] = process
+        halted = _HALTED.is_set()  # a stop that came while the process was starting
+        if halted:
+            _CUT_SHORT.add(process.pid)
+    if halted:
+        _end(process)
     try:
-        done = subprocess.run(
-            [sys.executable, "-m", "agent.runner", str(job_path)],
-            cwd=PACKAGE_PARENT,
-            env=_runner_env(n_jobs, tmp_dir),
+        try:
             # The relabelling seed goes in on standard input, not in the job
             # file, which strategy code could reach in its run directory.
-            input=json.dumps({"ticker_seed": seed}),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        return None, ""
-    return done.returncode, (done.stderr or "")[-2000:]
+            _, stderr = process.communicate(json.dumps({"ticker_seed": seed}), timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _end(process)
+            try:
+                # Not for ever: whatever the process started may hold its
+                # pipes open for a while after it is gone.
+                process.communicate(timeout=KILLED_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
+            return None, "", False
+        except BaseException:
+            _end(process)
+            process.wait()
+            raise
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING.pop(process.pid, None)
+            cut_short = process.pid in _CUT_SHORT
+            _CUT_SHORT.discard(process.pid)
+    return process.returncode, (stderr or "")[-2000:], cut_short
 
 
 def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str, Any], float]:
     """Run one phase of a training run in its own process. Returns (result, seconds).
 
-    The result always has ``ok``; when that is False it has ``error`` too.
+    The result always has ``ok``; when that is False it has ``error`` too. It
+    always has ``CUT_SHORT_KEY`` and ``TIMED_OUT_KEY``, set here from what
+    this side saw happen to the process, whatever the result file said.
     """
     out_dir = Path(job["out_dir"])
     tmp_dir = out_dir / "tmp"
@@ -211,25 +456,52 @@ def _run_phase(job: dict[str, Any], timeout_s: int, seed: int) -> tuple[dict[str
     job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
     started = time.monotonic()
     try:
-        code, stderr_tail = _launch(job_path, timeout_s, int(job["n_jobs"]), tmp_dir, seed)
+        code, stderr_tail, cut_short = _launch(
+            job_path, timeout_s, int(job["n_jobs"]), tmp_dir, seed
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     duration = round(time.monotonic() - started, 1)
 
+    timed_out = code is None and not cut_short
     result: dict[str, Any] = {}
-    result_path = out_dir / "result.json"
-    if code is None:
+    if cut_short:
+        # Whatever it had written is not a result: it was ended from outside.
+        result = {"ok": False, "error": CUT_SHORT}
+    elif timed_out:
         result = {"ok": False, "error": f"training timed out after {timeout_s}s"}
-    elif result_path.is_file():
-        try:
-            loaded = json.loads(result_path.read_text(encoding="utf-8"))
-            result = loaded if isinstance(loaded, dict) else {}
-        except json.JSONDecodeError:
-            result = {}
+    else:
+        result = _read_result(out_dir / "result.json")
     if not result:
         message = f"the training process exited with code {code} and no result. {stderr_tail}"
         result = {"ok": False, "error": message.strip()}
+    # Last, so that nothing the file held under these names survives.
+    result[CUT_SHORT_KEY] = cut_short
+    result[TIMED_OUT_KEY] = timed_out
     return result, duration
+
+
+def _read_result(path: Path) -> dict[str, Any]:
+    """What the runner wrote as its result, or nothing when that cannot be read. Never raises.
+
+    The folder was writable for strategy code. Should the runner die before
+    it writes its result, whatever that code left under the name is what is
+    found here: a link, a file too large to hold, bytes that are not text, or
+    brackets nested too deep to parse. None of it may stop the caller with an
+    error, which after the validation phase would be a message from that
+    phase to the researcher.
+    """
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RESULT_BYTES:
+            return {}
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError, MemoryError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    for key in _PARENT_KEYS:
+        loaded.pop(key, None)
+    return loaded
 
 
 # What is kept, for the human, from the phase that scores validation.
@@ -237,6 +509,7 @@ _VALIDATION_FIT_KEYS = (
     "n_train_rows",
     "n_train_days",
     "lookahead_check",
+    "isolation",
     "n_pred_rows",
     "pred_days",
     "validation_days",
@@ -258,11 +531,13 @@ def _validation_phase(
     directory. On success the scores are moved up beside the dev scores. On
     failure there are none, the run cannot be shortlisted, and the report
     says why. The return value is for the log and the report; the researcher
-    is never shown it.
+    is never shown it. ``CUT_SHORT_KEY`` is in it, and true, only when this
+    side saw a stop end the phase: ``train`` goes by that key alone.
     """
     run_dir = Path(dev_job["out_dir"])
     work = run_dir / VALIDATION_WORK_DIR
     final = run_dir / VALIDATION_PREDICTIONS
+    result: dict[str, Any] = {}
     try:
         shutil.rmtree(work, ignore_errors=True)
         final.unlink(missing_ok=True)
@@ -286,11 +561,84 @@ def _validation_phase(
             error = str(result.get("error") or "no validation scores were produced")
             summary = {"ok": False, "error": error[:1000]}
         summary["duration_s"] = duration
-    except OSError as exc:
-        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        # What goes into the log has to be writable there. If it is not, the
+        # log would refuse the whole run after its dev phase was done.
+        json.dumps({"run": {"train": {"validation_fit": summary}}}, default=str)
+    except Exception as exc:
+        # Not only a failed file operation: anything that went wrong here
+        # went wrong after strategy code had seen validation prices, and an
+        # error that left this function would be shown to the researcher in
+        # place of "Trained".
+        summary = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:1000]}"}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    # Set from what ``_run_phase`` saw happen to the process. No other key of
+    # the summary can have these names: the ones copied above are a fixed list.
+    for key in _PARENT_KEYS:
+        if result.get(key) is True:
+            summary[key] = True
     return summary
+
+
+def dev_job(
+    session: Session,
+    *,
+    prices_path: Path,
+    strategy_path: Path,
+    out_dir: Path,
+    model: str,
+    params: dict[str, Any],
+    target: str,
+    horizon: int,
+    smooth_halflife: float,
+    isolation: str | None = None,
+    id_order: str | None = None,
+) -> dict[str, Any]:
+    """The job file of the dev phase of a training run: what the runner is told.
+
+    One place says what a training process gets, so that whatever trains a
+    configuration again (the ablation report, ``agent/ablation.py``) trains
+    it the way ``train`` did: the same periods, the same seed, the same places
+    out of reach. ``isolation`` is what ``isolation_setting()`` returned, read
+    by the caller before anything is counted.
+    ``id_order`` is how the hidden ticker ids are dealt out: a run trained
+    before ids were keyed is fitted again with the order it had
+    (``train["id_order"]`` of its record), or its rows would be in another
+    order and a model that depends on row order would not come out the same.
+    """
+    job: dict[str, Any] = {
+        "phase": "dev",
+        "prices_path": str(prices_path),
+        "strategy_path": str(strategy_path),
+        "out_dir": str(out_dir),
+        "model": model,
+        "params": params,
+        "target": target,
+        "horizon": horizon,
+        "smooth_halflife": smooth_halflife,
+        "seed": 0,
+        "id_order": id_order or ID_ORDER,
+        "n_jobs": max(1, min(4, os.cpu_count() or 1)),
+        "splits": {
+            "train_start": session.splits.train_start,
+            "fit_end": session.splits.fit_end,
+            "dev_start": session.splits.dev_start,
+            "train_end": session.splits.train_end,
+            "validation_start": session.splits.validation_start,
+            "validation_end": session.splits.validation_end,
+        },
+        # The periods each phase walks through. A model is fitted for every
+        # one of them, on what came before it.
+        "periods": {
+            "dev": [period._asdict() for period in session.dev_periods()],
+            "validation": [period._asdict() for period in session.validation_periods()],
+        },
+        "protected_dirs": [str(p) for p in session.protected_dirs()],
+        "private_dirs": [str(p) for p in _private_dirs()],
+    }
+    if isolation:
+        job["isolation"] = isolation
+    return job
 
 
 def train(session: Session, request: TrainRequest, source: str | None = None) -> TrainOutcome:
@@ -314,6 +662,13 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     else:
         strategy_file = request.strategy_file
     check_source(source)
+    isolation = isolation_setting()
+    for package, how in missing_packages(source).items():
+        raise RequestError(
+            f"this strategy imports {package}, which is not installed on this machine "
+            f"({how}). Nobody can install it while you work, so write the model with numpy, "
+            "scipy, sklearn or lightgbm instead."
+        )
 
     smooth = float(request.smooth_halflife)
     data_tag = session.data_tag()
@@ -331,6 +686,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         smooth,
         data_tag,
     )
+    scores_mark = mark
+    mark = run_fingerprint(cfg.book, scores_mark, request.trade_rules)
     previous = session.log.find_fingerprint(mark)
     if previous is not None:
         same_labels = (previous.target, previous.horizon) == (request.target, request.horizon)
@@ -358,36 +715,18 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
     run_id, out_dir = _claim_run_dir(session)
     snapshot = out_dir / "strategy.py"
     snapshot.write_text(source, encoding="utf-8")
-    n_jobs = max(1, min(4, os.cpu_count() or 1))
-    job = {
-        "phase": "dev",
-        "prices_path": str(prices_path),
-        "strategy_path": str(snapshot),
-        "out_dir": str(out_dir),
-        "model": request.model,
-        "params": params,
-        "target": request.target,
-        "horizon": request.horizon,
-        "smooth_halflife": smooth,
-        "seed": 0,
-        "n_jobs": n_jobs,
-        "splits": {
-            "train_start": session.splits.train_start,
-            "fit_end": session.splits.fit_end,
-            "dev_start": session.splits.dev_start,
-            "train_end": session.splits.train_end,
-            "validation_start": session.splits.validation_start,
-            "validation_end": session.splits.validation_end,
-        },
-        # The periods each phase walks through. A model is fitted for every
-        # one of them, on what came before it.
-        "periods": {
-            "dev": [period._asdict() for period in session.dev_periods()],
-            "validation": [period._asdict() for period in session.validation_periods()],
-        },
-        "protected_dirs": [str(p) for p in session.protected_dirs()],
-        "private_dirs": [str(p) for p in _private_dirs()],
-    }
+    job = dev_job(
+        session,
+        prices_path=prices_path,
+        strategy_path=snapshot,
+        out_dir=out_dir,
+        model=request.model,
+        params=params,
+        target=request.target,
+        horizon=request.horizon,
+        smooth_halflife=smooth,
+        isolation=isolation,
+    )
     seed = ticker_seed(session, source)
 
     if not request.baseline:
@@ -406,16 +745,27 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
             error += "\n" + str(result["traceback"])
         error = error[:3000]
 
-    train_info = {
-        k: v for k, v in result.items() if k not in ("ok", "error", "traceback", "error_type")
-    }
+    left_out = ("ok", "error", "traceback", "error_type", *_PARENT_KEYS)
+    train_info = {k: v for k, v in result.items() if k not in left_out}
     train_info["duration_s"] = duration
+    _warn_if_not_isolated(train_info.get("isolation"))
+    # How the hidden ids were dealt out, for whoever fits this run again.
+    train_info["id_order"] = ID_ORDER
     if ok:
         # Phase two: the same on validation, period by period, in a process
         # and a folder of its own. Whatever happens there is kept for
         # the shortlist and the human's report. It is not part of the outcome
         # returned below, which the researcher reads.
         train_info["validation_fit"] = _validation_phase(job, source, cfg.train_timeout_s, seed)
+        if was_cut_short(train_info["validation_fit"]):
+            # A stop ended the second phase. Kept as trained, the run could
+            # never be shortlisted (it has no validation scores) and never be
+            # trained again (it would be answered from the log as a repeat).
+            # So the whole run counts as cut short. This is decided by what
+            # the harness did, never by the phase's error text: that text is
+            # the strategy code's, and a run that failed or passed according
+            # to it would tell the researcher something about validation.
+            ok, error = False, CUT_SHORT
     session.log.append(
         "run",
         run_id=run_id,
@@ -432,6 +782,8 @@ def train(session: Session, request: TrainRequest, source: str | None = None) ->
         baseline=request.baseline,
         error=error,
         train=train_info,
+        trade_rules=request.trade_rules,
+        scores_fingerprint=scores_mark if request.trade_rules is not None else None,
     )
     record = session.log.runs()[run_id]
     if ok:
@@ -473,6 +825,14 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
     Raises RequestError if the run cannot be evaluated.
     """
     record = _trained_run(session, run_id)
+    if record.data_tag != session.data_tag():
+        # A workspace can hold runs of other prices, other columns or the other
+        # kind of book. Scored or shown here, such a run would stand next to
+        # this session's baseline and be described by this session's rules.
+        raise RequestError(
+            f"{run_id} was made on other data than this session's, or as the other kind of "
+            "book, so it cannot be scored or compared here. Train it again in this session."
+        )
     if record.evaluated:
         _restore_dev_returns(session, record)
         return record, True
@@ -483,6 +843,7 @@ def evaluate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         "dev",
         returns_path=fresh_returns_path(session.config, run_id, "dev"),
         start=session.dev_start(),
+        rules=session.rules_for(record.trade_rules),
     )
     session.log.append("eval", run_id=run_id, split="dev", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -505,6 +866,7 @@ def _restore_dev_returns(session: Session, record: RunRecord) -> None:
             "dev",
             returns_path=fresh_returns_path(session.config, record.run_id, "dev"),
             start=session.dev_start(),
+            rules=session.rules_for(record.trade_rules),
         )
     except (BackendError, ValueError, KeyError, OSError, RuntimeError):
         pass  # the result on record stands; only the paired test goes without
@@ -525,6 +887,7 @@ def validate_run(session: Session, run_id: str) -> tuple[RunRecord, bool]:
         predictions,
         "validation",
         returns_path=fresh_returns_path(session.config, run_id, "validation"),
+        rules=session.rules_for(record.trade_rules),
     )
     session.log.append("eval", run_id=run_id, split="validation", metrics=metrics)
     return session.log.runs()[run_id], False
@@ -535,29 +898,53 @@ def prediction_similarity(session: Session, run_a: str, run_b: str) -> float | N
 
     Close to 1 means the two are the same bet under different names.
     """
-    from .runner import daily_rank_ic
+    from . import similarity
 
+    runs_dir = session.config.runs_dir
     try:
-        value, _ = daily_rank_ic(load_predictions(session, run_a), load_predictions(session, run_b))
+        value, _ = similarity.between_files(
+            runs_dir / run_a / _PREDICTION_FILES["dev"], runs_dir / run_b / _PREDICTION_FILES["dev"]
+        )
     except (OSError, ValueError, KeyError):
         return None
     return value
 
 
 def ensure_baseline(session: Session) -> RunRecord | None:
-    """Train 12-1 momentum once, outside the run budget, and score it on dev."""
+    """Train the session's baseline once, outside the run budget, and score it on dev.
+
+    In a buy-only session the baseline is the market: every stock on the list
+    held in equal amounts (see agent/book.py). In a long-short session it is
+    12-1 momentum. The momentum file is written to the sandbox either way: it
+    is the example the researcher starts from.
+    """
     target = session.config.sandbox_dir / BASELINE_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(BASELINE_SOURCE, encoding="utf-8")
-    request = TrainRequest(
-        strategy_file=BASELINE_FILE,
-        model="signal",
-        target="xs_demean",
-        horizon=session.config.horizon,
-        hypothesis="Baseline: 12-1 momentum, the benchmark to beat.",
-        baseline=True,
-    )
-    outcome = train(session, request, source=BASELINE_SOURCE)
+    if is_long_only(session.config.book):
+        (session.config.sandbox_dir / MARKET_FILE).write_text(MARKET_SOURCE, encoding="utf-8")
+        source = MARKET_SOURCE
+        request = TrainRequest(
+            strategy_file=MARKET_FILE,
+            model="signal",
+            params=dict(MARKET_PARAMS),
+            target="xs_demean",
+            horizon=session.config.horizon,
+            hypothesis=f"Baseline: {MARKET_LABEL}. The benchmark to beat.",
+            baseline=True,
+            trade_rules=dict(MARKET_RULES),
+        )
+    else:
+        source = BASELINE_SOURCE
+        request = TrainRequest(
+            strategy_file=BASELINE_FILE,
+            model="signal",
+            target="xs_demean",
+            horizon=session.config.horizon,
+            hypothesis="Baseline: 12-1 momentum, the benchmark to beat.",
+            baseline=True,
+        )
+    outcome = train(session, request, source=source)
     if not outcome.ok or outcome.record is None:
         return outcome.record
     record, _ = evaluate_run(session, outcome.record.run_id)
@@ -566,15 +953,25 @@ def ensure_baseline(session: Session) -> RunRecord | None:
 
 __all__ = [
     "BASELINE_FILE",
+    "CUT_SHORT",
+    "CUT_SHORT_KEY",
+    "TIMED_OUT_KEY",
     "RequestError",
     "StrategyError",
     "TrainOutcome",
     "TrainRequest",
+    "allow_training",
+    "dev_job",
     "ensure_baseline",
     "evaluate_run",
     "load_predictions",
     "prediction_similarity",
+    "ran_out_of_time",
     "resolve_in_sandbox",
+    "shield_from_console",
+    "stop_training",
     "train",
+    "training_in_flight",
     "validate_run",
+    "was_cut_short",
 ]

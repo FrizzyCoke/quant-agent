@@ -82,7 +82,7 @@ def test_full_research_round(tools, session):
     assert "Trained r002" in body and 'run_id="r002"' in body and "Look-ahead check: passed" in body
     assert "Price-level check: passed" in body
     assert "1/5 training runs used" in body
-    assert "features at 4 cut dates, finished scores at 2" in body
+    assert "features at 5 cut dates; 2 of them are days inside the scored periods" in body
     assert "validation_fit" not in body
     # No backtest result of any kind is in the training output.
     assert "sharpe" not in body.lower()
@@ -96,7 +96,9 @@ def test_full_research_round(tools, session):
     assert "sharpe" in body and "turnover" in body
     assert f"Baseline {baseline.run_id}" in body and "Best so far" in body
     assert "rank correlation of these scores with the baseline" in body
-    assert "scored on the same dev data" in body and "is what luck alone produces" in body
+    assert "scored on the same dev data" in body
+    # One try next to the baseline: there is no best of several yet, so no figure for it.
+    assert "is what luck alone produces" not in body
     assert "You will not see those results" in body
     # The run has scores stored for validation, but nothing has looked at them.
     record = session.log.runs()["r002"]

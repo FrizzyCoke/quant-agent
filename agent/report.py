@@ -22,13 +22,26 @@ from .audit import (
     overall_verdict,
     validation_noise,
 )
-from .library import EarlierSearch, earlier_search, earlier_way_note, sources, was_shown
+from .blend import BLEND_FILE, asked_for_text, check_lines, composition_lines
+from .book import baseline_label, rules_text
+from .column_groups import SPECS
+from .isolated import is_off
+from .keepgoing import report_lines as search_lines
+from .library import (
+    EarlierSearch,
+    ablation_here_count,
+    earlier_search,
+    earlier_way_note,
+    sources,
+    was_shown,
+)
 from .noise import luck_allowance, sharpe_standard_error
-from .paired import best_of, lead_test, tries_tested
+from .paired import best_of, lead_test, tries_tested, typical_lead_error
 from .rerun import reruns_by_run
-from .research_log import RunRecord, latest_baseline, on_data, ranked
+from .research_log import RunRecord, latest_baseline, on_data, own_rules_note, ranked
 from .session import Session
 from .shortlist import contenders
+from .traderules import report_section as trade_rules_section
 
 
 def _num(value: float | None, digits: int = 3) -> str:
@@ -50,7 +63,7 @@ def _params(record: RunRecord) -> str:
     bits = [f"{k}={v}" for k, v in sorted(used.items())]
     if record.smooth_halflife:
         bits.append(f"smooth_halflife={record.smooth_halflife:g}")
-    return ", ".join(bits) or "defaults"
+    return (", ".join(bits) or "defaults") + own_rules_note(record)
 
 
 def _versus(record: RunRecord, baseline: RunRecord | None, metric: str, split: str) -> str:
@@ -197,6 +210,51 @@ def _period_table(
     return lines
 
 
+def _blend_section(runs: dict[str, RunRecord]) -> list[str]:
+    """Every blend: what was asked for, and how the two checks on the last dev period came out."""
+    blends = [r for r in runs.values() if r.blend is not None and r.status != "failed"]
+    if not blends:
+        return []
+    lines = [
+        "## Blends",
+        "",
+        "A blend is the average of several runs' scores, made by the harness from a recipe "
+        "the researcher gave: the pool of runs, whether all are kept or the best few, the "
+        "weights, the smoothing. Where a recipe leaves a choice to results (the best few, "
+        "fitted weights), the harness made that choice again before each dev period, from the "
+        "periods before it, and for validation from all of dev. The last dev period then "
+        "serves as the check: a recipe that is not ahead of the plain mean of its pool there "
+        "is replaced by the plain mean, and a blend that is not ahead of its best member "
+        "there takes no place on the shortlist. Every blend counts as a try. What the checks "
+        "cannot cover: the researcher chose each pool having seen every member's result in "
+        "every dev period.",
+        "",
+    ]
+    for record in blends:
+        lines.append(f"- **{record.run_id}**: {_cell(asked_for_text(record), 500)}.")
+        lines += [f"  - {line}" for line in check_lines(record)]
+    lines.append("")
+    return lines
+
+
+def _run_identity(record: RunRecord) -> list[str]:
+    """What a run is, for its entry under run details."""
+    if record.blend is None:
+        return [
+            f"- Strategy: `{record.strategy_file}`, code as run in "
+            f"`state/runs/{record.run_id}/strategy.py`",
+            f"- Model: {record.model} ({_cell(_params(record), 300)})",
+            f"- Label: {record.target}, {record.horizon}-day horizon",
+        ]
+    return [
+        f"- A blend of other runs: {_cell(asked_for_text(record), 500)}. The record of what "
+        f"the harness made of it is in `state/runs/{record.run_id}/{BLEND_FILE}`.",
+        "- Who was in it, and with what weight:",
+        *(f"  {line}" for line in composition_lines(record)),
+        *(f"- {line}" for line in check_lines(record)),
+    ]
+
+
 def _validation_section(
     session: Session,
     order: list[RunRecord],
@@ -294,8 +352,8 @@ def _validation_section(
         lines.append(
             f"{called} On validation its {metric} is "
             f"{_num(pick.metric(metric, 'validation'))}, against "
-            f"{_num(baseline.metric(metric, 'validation'))} for the 12-1 momentum baseline "
-            f"({baseline.run_id})."
+            f"{_num(baseline.metric(metric, 'validation'))} for the baseline "
+            f"({baseline_label(baseline)}, {baseline.run_id})."
         )
     elif pick.validation_valid:
         lines.append(
@@ -576,10 +634,53 @@ def _earlier_research(session: Session, search: EarlierSearch | None) -> str | N
     same = sum(count for _, same_data, count in memory.looks if same_data)
     if same:
         text += (
-            f" {same} of those validation scores were made on this same data, in another "
-            "workspace: add them to the validation count above."
+            f" {same} of those validation scores were made on these same prices (in another "
+            "workspace, or with another kind of book or cost rule): add them to the validation "
+            "count above."
         )
     return text
+
+
+def _ablation_line(
+    session: Session, tries: list[RunRecord], baseline: RunRecord | None, dev_days: int | None
+) -> str | None:
+    """The variants the ablation report scored on dev, and what they do to the count of tries.
+
+    None of them is in a table of this report: a variant is a run trained
+    again with a group of inputs scrambled (``agent/ablation.py``), it cannot
+    be picked, and no researcher saw it. But a table of them is made to
+    choose the inputs of a search, which is a choice made on dev.
+    """
+    search = earlier_search(session, dev_days)
+    here = search.ablation_here if search is not None else ablation_here_count(session)
+    before = search.ablation_earlier if search is not None else 0
+    if not here + before:
+        return None
+    where = []
+    if here:
+        where.append(f"{here} in this workspace on this data")
+    if before:
+        where.append(f"{before} in earlier research on file in the library")
+    runs = search.total if search is not None else len(tries)
+    total = runs + here + before
+    if search is not None:
+        allowance = search.allowance_with_ablation
+    else:
+        allowance = luck_allowance(total, dev_days, typical_lead_error(session, tries, baseline))
+    text = (
+        f"- Input comparisons: `python -m agent.ablation` scored {here + before} variant(s) of "
+        f"a run on dev, each with a group of inputs scrambled ({', '.join(where)}). None of "
+        "them could be picked or shortlisted and no researcher was shown them, so they are not "
+        "among the tries counted above. If the inputs of this search were chosen from such a "
+        f"table, they are tries all the same: with them, {total} configurations have been "
+        "scored on dev over these years"
+    )
+    if allowance is not None:
+        text += (
+            f", and the best of {total} with no real edge lands about {allowance:.2f} Sharpe "
+            "above the typical one"
+        )
+    return text + "."
 
 
 def _trust_section(
@@ -657,12 +758,21 @@ def _trust_section(
                 "one idea count as alike.)"
             )
         else:
-            luck = luck_allowance(len(tries), dev_days)
+            # In a buy-only session, the error of a lead over the market where
+            # some of the tries have a paired test (see agent/paired.py).
+            lead_error = typical_lead_error(session, tries, baseline)
+            luck = luck_allowance(len(tries), dev_days, lead_error)
+            scale = (
+                f"a lead over the market has a standard error of about {lead_error:.2f} "
+                "(buy-only books all move with the market, so far less than a Sharpe ratio "
+                "on its own)"
+                if lead_error is not None
+                else f"a Sharpe has a standard error of about {dev_error:.2f}"
+            )
             search = (
-                f"On that window ({dev_days} trading days) a Sharpe has a standard error of "
-                f"about {dev_error:.2f}, and the best of {len(tries)} tries with no real edge "
-                f"would still come out about {luck:.2f} above the typical one (less if the "
-                "tries are variations of one idea)."
+                f"On that window ({dev_days} trading days) {scale}, and the best of "
+                f"{len(tries)} tries with no real edge would still come out about {luck:.2f} "
+                "above the typical one (less if the tries are variations of one idea)."
             )
         before = earlier_search(session, dev_days)
         longer = (
@@ -678,12 +788,18 @@ def _trust_section(
     research = _earlier_research(session, earlier_search(session, dev_days))
     if research:
         lines.append(research)
+    ablated = _ablation_line(session, tries, baseline, dev_days)
+    if ablated:
+        lines.append(ablated)
     # This workspace's own runs on other data are part of that research when
     # the library could place them. The rest are counted here as before.
     on_file = session.memory.own_run_ids() if session.memory is not None else set()
     earlier = _earlier_looks([r for r in left_out or [] if r.run_id not in on_file])
     if earlier:
         lines.append(earlier)
+    not_isolated = _not_isolated_line(order)
+    if not_isolated:
+        lines.append(not_isolated)
     lines += [
         "- Hindsight: the LLM has read about these years. Its code never saw a ticker name "
         "and was not allowed to name a date, which stops the obvious ways of using that. It "
@@ -702,6 +818,37 @@ def _trust_section(
     return lines
 
 
+def _not_isolated_line(records: list[RunRecord]) -> str | None:
+    """A caveat for runs whose features were all computed in one process, if there are any."""
+    marked = [
+        record.run_id
+        for record in records
+        if is_off(record.train.get("isolation"))
+        or is_off((record.train.get("validation_fit") or {}).get("isolation"))
+    ]
+    if not marked:
+        return None
+    first = next(
+        note
+        for record in records
+        for note in (
+            record.train.get("isolation"),
+            (record.train.get("validation_fit") or {}).get("isolation"),
+        )
+        if is_off(note)
+    )
+    shown = ", ".join(marked[:12]) + (f" and {len(marked) - 12} more" if len(marked) > 12 else "")
+    return (
+        f"- A guard was not in force for {len(marked)} of the runs above ({shown}): their "
+        "features were computed in one process, not in a process of its own for every "
+        f"computation ({first}). The look-ahead checks ran, but in one process code that keeps "
+        "a result from one call to the next can pass them. The auditor was told for each run "
+        "it read. If that was not meant, see 'A process for every computation' in "
+        "agent/README.md, and run `python -m agent.sanity`, whose last cheat shows whether "
+        "the processes work on this machine."
+    )
+
+
 def _dev_periods_line(session: Session) -> str:
     """The dev periods this session scored, or why that cannot be said."""
     try:
@@ -712,6 +859,14 @@ def _dev_periods_line(session: Session) -> str:
     return "; ".join(f"{p.start} to {p.end} (model fitted up to {p.fit_end})" for p in used) + (
         f". {note}." if note else "."
     )
+
+
+def costs_line(session: Session) -> str:
+    """What a trade costs in this session's backtests, for the head of the report."""
+    note = session.backend.cost_note
+    if not note:
+        return "the same for every stock (the referee's flat rate per dollar traded)."
+    return f"by stock: {note}."
 
 
 def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str:
@@ -738,7 +893,9 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         f"- Written: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Data: {session.backend.name}",
         f"- Universe: {session.backend.universe_note(cfg.universe)}.",
-        f"- Company financials: {financials_line(session)}",
+        f"- Book: {rules_text(cfg.book, None)}. Baseline: {baseline_label(baseline, cfg.book)}.",
+        *column_group_lines(session),
+        f"- Trading costs: {costs_line(session)}",
         f"- Splits: {splits.describe()}",
         f"- Dev periods: {_dev_periods_line(session)}",
         f"- Model: {cfg.model}",
@@ -780,6 +937,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         lines.append("- Reading list: given to the researcher (`--references`).")
     if outcome.get("stop_reason"):
         lines.append(f"- Session ended: {outcome['stop_reason']}")
+    lines += search_lines(session)
     lines.append("")
 
     reruns = reruns_by_run(session.log)
@@ -790,6 +948,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
     )
     for run_id, error in (outcome.get("shortlist_errors") or {}).items():
         lines += [f"Could not score {run_id} on validation: {_cell(error, 300)}", ""]
+    lines += trade_rules_section(session, order, baseline)
     lines += _audit_section(session, order, baseline, cfg.audit, audit_outcome)
     left_out = [record for run_id, record in all_runs.items() if run_id not in runs]
     lines += _trust_section(session, order, baseline, splits.test_start, left_out)
@@ -827,14 +986,17 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
         if baseline is not None and best.run_id != baseline.run_id:
             lines.append(
                 f"Best on dev: **{best.run_id}** with {metric} {_num(best.metric(metric))}, "
-                f"against {_num(baseline.metric(metric))} for the 12-1 momentum baseline "
-                f"({baseline.run_id})."
+                f"against {_num(baseline.metric(metric))} for the baseline "
+                f"({baseline_label(baseline)}, {baseline.run_id})."
             )
         elif baseline is not None:
-            lines.append("Nothing tried so far beats the 12-1 momentum baseline on dev.")
+            lines.append(
+                f"Nothing tried so far beats the baseline ({baseline_label(baseline)}) on dev."
+            )
         lines.append("")
         lines += _period_table(session, order, baseline, metric, "dev")
 
+    lines += _blend_section(runs)
     flagged = [r for r in runs.values() if r.evaluated and not r.valid]
     if flagged:
         lines += ["## Flagged invalid by the referee (not ranked)", ""]
@@ -919,10 +1081,7 @@ def build_report(session: Session, outcome: dict[str, Any] | None = None) -> str
                 f"### {record.run_id}{' (baseline)' if record.baseline else ''}",
                 "",
                 f"- Status: {status}",
-                f"- Strategy: `{record.strategy_file}`, code as run in "
-                f"`state/runs/{record.run_id}/strategy.py`",
-                f"- Model: {record.model} ({_cell(_params(record), 300)})",
-                f"- Label: {record.target}, {record.horizon}-day horizon",
+                *_run_identity(record),
             ]
             if features:
                 lines.append(f"- Features ({len(features)}): {_cell(', '.join(features), 400)}")
@@ -1006,15 +1165,22 @@ def set_aside_report(session: Session) -> Path | None:
     return kept
 
 
-def financials_line(session: Session) -> str:
-    """Whether strategies could read the company financials, and under which rule."""
-    backend = session.backend
-    if not session.config.fundamentals:
-        return "not used. Strategies saw prices and volume only."
-    return (
-        f"available to strategies, next to prices and volume. {backend.fundamentals_rule}. "
-        f"Source: {backend.fundamentals_source.rstrip('.')}."
-    )
+def column_group_lines(session: Session) -> list[str]:
+    """Per group of columns: whether strategies could read it, and under which rule."""
+    active = {group.spec.key: group for group in session.column_groups()}
+    lines = []
+    for key, spec in SPECS.items():
+        label = f"{spec.label[0].upper()}{spec.label[1:]}"
+        if key not in active:
+            lines.append(f"- {label}: not used.")
+            continue
+        group = active[key]
+        caution = f" **Caution.** {spec.caution}" if spec.caution else ""
+        lines.append(
+            f"- {label}: available to strategies, next to prices and volume. {group.rule}. "
+            f"Source: {group.source.rstrip('.')}.{caution}"
+        )
+    return lines
 
 
 def write_report(session: Session, outcome: dict[str, Any] | None = None) -> str:

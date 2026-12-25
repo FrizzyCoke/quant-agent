@@ -9,8 +9,9 @@ import pytest
 import agent.run
 import agent.settings
 from agent.config import AgentConfig
-from agent.run import config_from, main, parse_args
+from agent.run import build_options, config_from, main, parse_args, tool_timeout_ms
 from agent.runner import SandboxGuard
+from agent.session import Session
 from agent.settings import (
     API_KEY_VAR,
     LAYOUT,
@@ -20,6 +21,7 @@ from agent.settings import (
     load_settings,
     read_env_file,
 )
+from agent_tests.helpers import make_config
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULTS = {f.name: f.default for f in dataclasses.fields(AgentConfig)}
@@ -88,6 +90,9 @@ max_runs = 8
 [search]
 shortlist = 2
 baseline = false
+
+[trading]
+book = "long_short"
 
 [data]
 universe = "etfs"
@@ -235,6 +240,41 @@ def test_env_file_lines_are_read_the_usual_way(tmp_path):
     }
 
 
+# What Windows writes. "echo NAME=value > .env" in Windows PowerShell 5.1 gives
+# UTF-16 with a byte order mark, PowerShell 7 and some editors give UTF-8 with a
+# byte order mark, and Set-Content in 5.1 gives the machine's own code page.
+WINDOWS_FILES = {
+    "utf-16, as Windows PowerShell 5.1 writes with >": "utf-16",
+    "utf-16 little endian without a byte order mark": "utf-16-le",
+    "utf-8 with a byte order mark": "utf-8-sig",
+    "the Windows code page": "cp1252",
+}
+
+
+@pytest.mark.parametrize("encoding", WINDOWS_FILES.values(), ids=WINDOWS_FILES.keys())
+def test_an_env_file_written_on_windows_is_read_like_any_other(tmp_path, monkeypatch, encoding):
+    monkeypatch.delenv(API_KEY_VAR, raising=False)
+    path = tmp_path / ".env"
+    # The key is the first line, where a byte order mark would stick to its name,
+    # and the lines end the way Windows ends them.
+    text = f"{API_KEY_VAR}={FAKE_KEY}\r\nSEC_USER_AGENT=José Ribeiro jose@mail.test\r\nOTHER=1\r\n"
+    path.write_bytes(text.encode(encoding))
+    found = read_env_file(path)
+    assert list(found) == [API_KEY_VAR, "SEC_USER_AGENT", "OTHER"]
+    assert found[API_KEY_VAR] == FAKE_KEY
+    assert found["SEC_USER_AGENT"].endswith("jose@mail.test") and found["OTHER"] == "1"
+    assert load_api_key(path) == ("file", path.resolve())
+    assert os.environ[API_KEY_VAR] == FAKE_KEY
+
+
+def test_an_env_file_that_is_not_text_holds_no_key_and_stops_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv(API_KEY_VAR, raising=False)
+    path = tmp_path / ".env"
+    path.write_bytes(b"\xff\xfe" + bytes(range(1, 40)))  # a byte order mark, then an odd count
+    assert API_KEY_VAR not in read_env_file(path)
+    assert load_api_key(path) == ("none", None)
+
+
 def test_the_key_is_taken_from_the_env_file_when_the_environment_has_none(tmp_path, monkeypatch):
     monkeypatch.delenv(API_KEY_VAR, raising=False)
     path = write(tmp_path / ".env", f"{API_KEY_VAR}={FAKE_KEY}\nQUANT_UNSEAL_TEST=1\n")
@@ -290,3 +330,19 @@ def test_a_run_uses_the_key_file_without_ever_showing_the_key(tmp_path, monkeypa
     assert main(["--goal", "g", "--demo", "--workdir", str(tmp_path / "ws")]) == 0
     assert env_file.resolve() in seen["config"].protected_dirs
     assert f"from the {API_KEY_VAR} environment variable" in capsys.readouterr().out
+
+
+# --- how long one tool call may take --------------------------------------------------
+
+
+def test_a_tool_call_may_last_as_long_as_both_phases_of_a_training_run():
+    """A run that stays inside its limit in each phase is never given up on."""
+    cfg = dataclasses.replace(config_for("--goal", "g"), train_timeout_s=1000)
+    assert tool_timeout_ms(cfg) == (1000 + 1000 + 120) * 1000
+    assert tool_timeout_ms(config_for("--goal", "g")) >= 2 * DEFAULTS["train_timeout_s"] * 1000
+
+
+def test_the_session_is_started_with_that_wait(tmp_path):
+    session = Session.create(make_config(tmp_path, train_timeout_s=77))
+    options = build_options(session, server=None)
+    assert options.env["MCP_TOOL_TIMEOUT"] == str((77 + 77 + 120) * 1000)

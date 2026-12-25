@@ -29,7 +29,10 @@ failed if it did, and the notes the researcher wrote. It never holds a
 validation result, the shortlist, the auditor's review, or anything from a
 report: all of those were written with validation in view. The one thing it
 keeps about validation is a number per dataset, how many configurations were
-scored there, and that number goes to the human's report only.
+scored there, and that number goes to the human's report only. The same goes
+for the ablation report (``agent/ablation.py``): of the variants it scored on
+dev the library keeps how many there were per dataset, for the human's report
+and the auditor, and none of their results.
 
 So a run that was picked, scored on validation and found wanting looks, in
 the library, exactly like one that was picked and held up. That is on
@@ -66,13 +69,33 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from referee.portfolio import check_rules
+
 from . import config as config_module
-from .config import DEFAULT_MEMORY_DIR, UNIVERSE_CHOICES, AgentConfig, Splits
+from .book import LONG_ONLY_STANDARD, LONG_SHORT_PLAIN, fingerprint_with_rules
+from .column_groups import SPECS
+from .config import (
+    BLEND_MODEL,
+    COLUMN_GROUPS,
+    DEFAULT_MEMORY_DIR,
+    UNIVERSE_CHOICES,
+    AgentConfig,
+    Splits,
+)
 from .interfaces import BackendError
 from .noise import luck_allowance
-from .paired import lead_test
+from .paired import lead_test, typical_lead_error
 from .rerun import reruns_by_run
-from .research_log import ResearchLog, RunRecord, fingerprint, latest_baseline, on_data, ranked
+from .research_log import (
+    ResearchLog,
+    RunRecord,
+    ablation_tries,
+    fingerprint,
+    latest_baseline,
+    on_data,
+    ranked,
+    rules_note,
+)
 from .session import Session
 from .settings import SettingsError, find_settings, load_settings
 from .training import UNFITTED_HORIZON, UNFITTED_TARGET
@@ -159,7 +182,7 @@ def how_scored(recorded: Any, splits: Splits) -> str | None:
 
 # What has to agree for a dataset scored the earlier way to be taken as the
 # prices a session has now.
-_SAME_PRICES_FIELDS = ("universe", "demo", "tickers", "first", "last", "list", "fundamentals")
+_SAME_PRICES_FIELDS = ("universe", "demo", "tickers", "first", "last", "list")
 
 
 def same_prices(dataset: dict[str, Any], now: dict[str, Any]) -> bool:
@@ -169,13 +192,15 @@ def same_prices(dataset: dict[str, Any], now: dict[str, Any]) -> bool:
     tag before dev was walked through in periods and another after. For
     results from before, "the same data" is therefore judged by what a session
     recorded about its prices: the universe, the number of tickers, the first
-    and last day, the rule for the stock list, and whether financials were
-    loaded. That cannot tell a newer download of the same list apart, which
+    and last day, the rule for the stock list, and whether financials or
+    company events were loaded. That cannot tell a newer download of the same list apart, which
     errs on the side of counting a look at validation.
     """
     if not dataset.get("exact"):
         return False
-    return all(dataset.get(name) == now.get(name) for name in _SAME_PRICES_FIELDS)
+    # A dataset described before a group of columns existed had none of it.
+    same_groups = all(bool(dataset.get(key)) == bool(now.get(key)) for key in COLUMN_GROUPS)
+    return same_groups and all(dataset.get(name) == now.get(name) for name in _SAME_PRICES_FIELDS)
 
 
 def earlier_way_note(dataset: dict[str, Any]) -> str:
@@ -228,7 +253,7 @@ def idea_key(record: RunRecord, code: str) -> str:
     The same key on two datasets is one idea tried twice, and counts once.
     """
     fitted = record.model != "signal"
-    return fingerprint(
+    key = fingerprint(
         code,
         record.model,
         _plain_numbers(record.params),
@@ -237,6 +262,20 @@ def idea_key(record: RunRecord, code: str) -> str:
         float(record.smooth_halflife),
         "",
     )
+    rules = getattr(record, "trade_rules", None)
+    if rules and not _standard_book(rules):
+        # The same scores traded by other rules are another idea: another try.
+        key = fingerprint_with_rules(key, rules)
+    return key
+
+
+def _standard_book(rules: Any) -> bool:
+    """Whether ``rules`` are a session's standard book written out: no rules of its own."""
+    try:
+        full = check_rules(rules)
+    except (ValueError, TypeError):
+        return False
+    return full in (LONG_ONLY_STANDARD, LONG_SHORT_PLAIN)
 
 
 def run_code(config: AgentConfig, run_id: str) -> str | None:
@@ -261,6 +300,8 @@ def describe_dataset(session: Session) -> dict[str, Any]:
     return {
         "tag": session.data_tag(),
         "universe": session.config.universe,
+        # Buy-only or long-short: what the scores were turned into.
+        "book": session.config.book,
         "demo": bool(session.backend.synthetic),
         "splits": session.splits.describe(),
         # The dev periods the data was long enough for, as (first day, last day).
@@ -270,8 +311,8 @@ def describe_dataset(session: Session) -> dict[str, Any]:
         "last": dates.max().date().isoformat(),
         # One sentence on how the tradable list is made; empty for a fixed list.
         "list": str(session.backend.changing_list or ""),
-        # Whether strategies could read the company financials.
-        "fundamentals": bool(session.config.fundamentals),
+        # Whether strategies could read the company financials, the company events.
+        **{key: bool(getattr(session.config, key)) for key in COLUMN_GROUPS},
         "source": str(session.backend.name),
     }
 
@@ -280,6 +321,7 @@ def describe_dataset(session: Session) -> dict[str, Any]:
 _DATASET_FIELDS = (
     "tag",
     "universe",
+    "book",
     "demo",
     "splits",
     "dev_periods",
@@ -287,7 +329,7 @@ _DATASET_FIELDS = (
     "first",
     "last",
     "list",
-    "fundamentals",
+    *COLUMN_GROUPS,
 )
 
 
@@ -376,6 +418,13 @@ def _dev_result(metrics: dict[str, Any]) -> dict[str, Any] | None:
     return kept or None
 
 
+def _blend_status(record: RunRecord) -> dict[str, bool] | None:
+    info = record.blend
+    if info is None:
+        return None
+    return {"confirmed": info.get("confirmed") is True, "fell_back": bool(info.get("fell_back"))}
+
+
 def _run_entry(
     config: AgentConfig, record: RunRecord, baseline: RunRecord | None
 ) -> dict[str, Any]:
@@ -398,14 +447,21 @@ def _run_entry(
         "target": record.target,
         "horizon": record.horizon,
         "smooth_halflife": record.smooth_halflife,
+        # Trade rules of its own, and the run whose scores it trades, if any.
+        "trade_rules": record.trade_rules,
+        "based_on": record.based_on,
         "hypothesis": record.hypothesis,
         "features": [str(name) for name in (record.train.get("features") or [])[:MAX_FEATURES]],
         "train_ic": finite(record.train.get("train_ic")),
         "error": error,
         "dev": _dev_result(metrics),
         "dev_test": _dev_test(config, record, baseline),
+        # For a blend: how its checks on the last dev period came out. Dev only.
+        "blend": _blend_status(record),
         "code": code,
         # Without the code a run cannot be recognised elsewhere: it counts as itself.
+        # That holds for a blend too, which has none and names its members by
+        # run ids that mean something in its own workspace only.
         "idea": idea_key(record, code) if code is not None else None,
     }
 
@@ -481,6 +537,10 @@ def build_snapshot(config: AgentConfig, session: Session | None = None) -> dict[
         "runs": entries,
         "notes": notes,
         "validation_looks": dict(looks),
+        # Variants the ablation report scored on dev, per dataset: a count, never a result.
+        "ablation_tries": {
+            tag: count for tag, count in ablation_tries(events).items() if tag in datasets
+        },
         "unplaced": unplaced,
     }
 
@@ -588,6 +648,10 @@ class Past:
     # periods (see ``how_scored``): a try that counts, with a number that
     # cannot be set against a result of today's.
     earlier_way: bool = False
+    # Traded as the other kind of book than the asking session's (buy-only
+    # against long-short). A try that counts; its Sharpe ratio is on another
+    # scale, because a buy-only book carries the market's own rise.
+    other_book: bool = False
 
     @property
     def run_id(self) -> str:
@@ -623,6 +687,8 @@ class Memory:
     notes: list[dict[str, Any]] = field(default_factory=list)
     # (workspace label, made on this session's data, configurations scored on validation)
     looks: list[tuple[str, bool, int]] = field(default_factory=list)
+    # (workspace label, variants the ablation report scored on dev there)
+    ablations: list[tuple[str, int]] = field(default_factory=list)
     withheld: int = 0  # runs on file that do not bear on this session
     _ideas: dict[str, str | None] = field(default_factory=dict, repr=False)
 
@@ -710,6 +776,16 @@ def read_memory(session: Session) -> Memory:
         earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
         return earlier_way and same_prices(dataset, now)
 
+    def same_exam(data_tag: Any, dataset: dict[str, Any]) -> bool:
+        """Whether a validation score there was a look at this session's validation.
+
+        The same tag, or the same prices as far as their description tells
+        (see ``same_prices``). The tag also covers the book and the cost
+        rule, and a look at validation with another book or other costs is
+        still a look at the same years of the same stocks.
+        """
+        return data_tag == tag or same_prices(dataset, now)
+
     def bears(data_tag: Any) -> dict[str, Any] | None:
         dataset = datasets.get(str(data_tag))
         if (
@@ -737,7 +813,10 @@ def read_memory(session: Session) -> Memory:
                 continue  # in this workspace's own log, and counted there
             earlier_way = how_scored(dataset.get("splits"), splits) == EARLIER_WAY
             on_these = these_prices(run.get("data_tag"), dataset)
-            memory.past.append(Past(label, ident, run, dataset, on_these, mine, earlier_way))
+            other_book = book_of_dataset(dataset) != cfg.book
+            memory.past.append(
+                Past(label, ident, run, dataset, on_these, mine, earlier_way, other_book)
+            )
         for note in snapshot.get("notes") or []:
             if not isinstance(note, dict) or bears(note.get("data_tag")) is None:
                 continue
@@ -749,7 +828,12 @@ def read_memory(session: Session) -> Memory:
             dataset = bears(data_tag)
             if dataset is None or (mine and same) or not finite(count):
                 continue
-            memory.looks.append((label, these_prices(data_tag, dataset), int(count)))
+            memory.looks.append((label, same_exam(data_tag, dataset), int(count)))
+        for data_tag, count in (snapshot.get("ablation_tries") or {}).items():
+            # This workspace's own, on its current data, are in its own log.
+            if bears(data_tag) is None or (mine and data_tag == tag) or not finite(count):
+                continue
+            memory.ablations.append((label, int(count)))
     memory.past.sort(key=lambda p: (str(p.run.get("ts", "")), p.label, p.run_id))
     memory.notes.sort(key=lambda n: str(n.get("ts", "")))
     return memory
@@ -784,10 +868,22 @@ class EarlierSearch:
     reruns: list[str]
     shown: bool  # whether a researcher in this workspace was shown the earlier research
     allowance: float | None  # Sharpe the best of all of them gets from luck alone
+    # Variants the ablation report scored on dev (agent/ablation.py): this
+    # workspace's on this data, and those of earlier research. They are not
+    # among ``here`` and ``earlier``: none of them could be picked. They are
+    # tries when the inputs of a search were chosen from such a report.
+    ablation_here: int = 0
+    ablation_earlier: int = 0
+    # ``allowance`` with those counted in as well.
+    allowance_with_ablation: float | None = None
 
     @property
     def total(self) -> int:
         return self.here + self.earlier
+
+    @property
+    def ablation(self) -> int:
+        return self.ablation_here + self.ablation_earlier
 
     @property
     def builds_on_it(self) -> bool:
@@ -845,6 +941,9 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
     earlier = len(before - mine)
     as_now = {p.idea for p in memory.scored() if not p.earlier_way}
     rerun = reruns_by_run(session.log)
+    lead_error = typical_lead_error(session, here, latest_baseline(runs))
+    ablation_here = ablation_here_count(session)
+    ablation_earlier = sum(count for _, count in memory.ablations)
     return EarlierSearch(
         here=len(here),
         earlier=earlier,
@@ -852,8 +951,20 @@ def earlier_search(session: Session, n_days: int | None = None) -> EarlierSearch
         repeated=[r.run_id for r in here if ideas[r.run_id] in before],
         reruns=[r.run_id for r in here if r.run_id in rerun],
         shown=was_shown(session),
-        allowance=luck_allowance(len(here) + earlier, n_days),
+        # In a buy-only session the error of a lead over the market, as
+        # everywhere else that figure is given (see agent/paired.py).
+        allowance=luck_allowance(len(here) + earlier, n_days, lead_error),
+        ablation_here=ablation_here,
+        ablation_earlier=ablation_earlier,
+        allowance_with_ablation=luck_allowance(
+            len(here) + earlier + ablation_here + ablation_earlier, n_days, lead_error
+        ),
     )
+
+
+def ablation_here_count(session: Session) -> int:
+    """Variants the ablation report scored on dev in this workspace, on this session's data."""
+    return ablation_tries(session.log.events()).get(session.data_tag(), 0)
 
 
 # --- showing it ----------------------------------------------------------------------
@@ -868,10 +979,21 @@ def flat(text: Any, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
 
+def book_of_dataset(dataset: dict[str, Any]) -> str:
+    """The book of the sessions that ran on a dataset. One filed before a session had a
+    book was long-short."""
+    return "long_only" if dataset.get("book") == "long_only" else "long_short"
+
+
+def book_words(book: str) -> str:
+    return "buy-only book" if book == "long_only" else "long-short book"
+
+
 def dataset_line(dataset: dict[str, Any]) -> str:
     """One line on a dataset, from whatever is known of it."""
     kind = "simulated demo prices, " if dataset.get("demo") else ""
     parts = [f"{kind}{dataset.get('universe', 'unknown universe')}"]
+    parts.append(book_words(book_of_dataset(dataset)))
     if dataset.get("list"):
         parts.append(str(dataset["list"]).rstrip("."))
     elif dataset.get("tickers"):
@@ -880,8 +1002,7 @@ def dataset_line(dataset: dict[str, Any]) -> str:
         parts.append(f"about {dataset['about_per_day']} tickers a day")
     if dataset.get("first") and dataset.get("last"):
         parts.append(f"prices from {dataset['first']}")
-    if dataset.get("fundamentals"):
-        parts.append("with company financials")
+    parts += [f"with {spec.label}" for key, spec in SPECS.items() if dataset.get(key)]
     if dataset.get("note"):
         parts.append(str(dataset["note"]).rstrip("."))
     if not dataset.get("exact") and not dataset.get("note"):
@@ -893,10 +1014,22 @@ def dataset_line(dataset: dict[str, Any]) -> str:
 
 def settings_line(run: dict[str, Any]) -> str:
     text = str(run.get("model", ""))
-    if run.get("model") != "signal":
+    if run.get("model") == BLEND_MODEL:
+        # A blend has no label of its own; its members are runs of the same workspace.
+        text += f" of {run.get('strategy_file')}"
+        status = run.get("blend") or {}
+        if status.get("fell_back"):
+            text += " (replaced by the plain mean of its pool)"
+        if status and not status.get("confirmed"):
+            text += " (not confirmed against its best member)"
+    elif run.get("model") != "signal":
         text += f", {run.get('target')}, horizon {run.get('horizon')}"
     if finite(run.get("smooth_halflife")):
         text += f", smooth {float(run['smooth_halflife']):g}"
+    # Before the parameters and in few words: the lists this line goes into
+    # cut it short, and the rules are what tells such a run from the run
+    # whose scores it trades.
+    text += rules_note(run.get("trade_rules"), run.get("based_on"))
     if run.get("params"):
         text += f", {flat(json.dumps(run['params'], sort_keys=True, default=str), 120)}"
     return text
@@ -1004,6 +1137,11 @@ def main(argv: list[str] | None = None) -> int:
     remove = commands.add_parser("remove", help="Take a workspace out of the library.")
     remove.add_argument("name", help="Its folder name, or its id as `show` prints it.")
     args = parser.parse_args(argv)
+    # A console that cannot show a character (a Windows code page, when the
+    # output is piped or written to a file) must print "?" and carry on.
+    from data.edgar import plain_output
+
+    plain_output()
 
     try:
         memory_dir = _memory_dir(args.memory_dir, args.settings)

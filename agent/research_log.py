@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import BLEND_MODEL
+
 
 def fingerprint(
     source: str,
@@ -47,6 +49,41 @@ def fingerprint(
         default=str,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# Kind of the log event that records one variant scored by the ablation report
+# (``agent/ablation.py``): a run trained again with one group of inputs
+# scrambled. It is not a run: it has no run id, no result in the log, and
+# nothing that reads runs sees it. It is on record only to be counted.
+ABLATION_EVENT = "ablation"
+
+
+def ablation_key(event: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """What tells one ablated variant from another, or None for any other event.
+
+    The data it was made on, the configuration it was made from, the inputs
+    that were scrambled and the random draw.
+    """
+    if event.get("kind") != ABLATION_EVENT or not event.get("data_tag"):
+        return None
+    return (
+        str(event["data_tag"]),
+        str(event.get("fingerprint") or event.get("run_id")),
+        str(event.get("part")),
+        str(event.get("draw")),
+    )
+
+
+def ablation_tries(events: list[dict[str, Any]]) -> dict[str, int]:
+    """How many ablated variants were scored on dev, by the tag of the data they were made on.
+
+    A variant that was recorded twice counts once (see ``ablation_key``).
+    """
+    seen = {key for key in map(ablation_key, events) if key is not None}
+    counts: dict[str, int] = {}
+    for tag, _, _, _ in seen:
+        counts[tag] = counts.get(tag, 0) + 1
+    return counts
 
 
 # What is kept of an "audit" event on the run it is about.
@@ -79,6 +116,26 @@ class RunRecord:
     # The auditor's review (see agent/auditor.py). It is written after the
     # run was scored on validation, so the researcher never sees it either.
     audit: dict[str, Any] | None = None
+    # Trade rules of its own (see referee/portfolio.py), every key filled in.
+    # None: the run is scored with the standard book of its session.
+    trade_rules: dict[str, Any] | None = None
+    # For a run made by the trade_rules tool: the run whose stored scores it
+    # uses. Its own scores are a copy of that run's; only the rules differ.
+    based_on: str | None = None
+    # For a run with trade rules of its own: the fingerprint of the
+    # configuration that made its scores, rules apart.
+    scores_fingerprint: str | None = None
+
+    @property
+    def blend(self) -> dict[str, Any] | None:
+        """What the harness recorded about a blend when it made it; None for any other run.
+
+        A blend is several trained runs combined into one (``agent/blend.py``).
+        """
+        if self.model != BLEND_MODEL:
+            return None
+        info = self.train.get("blend")
+        return info if isinstance(info, dict) else {}
 
     @property
     def audited(self) -> bool:
@@ -243,6 +300,63 @@ def _by_period(record: RunRecord, metric: str) -> str:
     return f", {metric} by period " + " / ".join(_fmt(value, 2) for value in values)
 
 
+def own_rules_note(record: RunRecord) -> str:
+    """ ", trade rules: hold 0.1, keep 0.4, rank (scores of r003)" for a run with its own."""
+    return rules_note(record.trade_rules, record.based_on)
+
+
+def rules_note(rules: Any, based_on: Any = None) -> str:
+    """The same from the rules themselves, for a run that is on file as plain values."""
+    if not isinstance(rules, dict):
+        return ""
+
+    def number(key: str) -> str:
+        value = rules.get(key)
+        plain = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return f"{value:g}" if plain else str(value)
+
+    # A log can come from another version of the code: nothing here may fail on it.
+    bits = [f"hold {number('hold')}", f"keep {number('keep')}", str(rules.get("weighting"))]
+    if rules.get("risk") not in (None, "none"):
+        bits.append(str(rules["risk"]))
+    if rules.get("max_weight") is not None:
+        bits.append(f"max_weight {number('max_weight')}")
+    if rules.get("rebalance_every") not in (None, 1):
+        bits.append(f"every {number('rebalance_every')} days")
+    if rules.get("band"):
+        bits.append(f"band {number('band')}")
+    origin = f" (scores of {based_on})" if based_on else ""
+    return f", trade rules: {', '.join(bits)}{origin}"
+
+
+def _train_ic(record: RunRecord) -> str:
+    return f", train_ic {_fmt(record.train.get('train_ic'), 4)}"
+
+
+def _what(record: RunRecord) -> str:
+    """What a run is, in a few words: its model and file, or a blend's members and outcome."""
+    info = record.blend
+    if info is None:
+        return (
+            f"{record.model} on {record.strategy_file} "
+            f"(target {record.target}, horizon {record.horizon}, "
+            f"smooth {record.smooth_halflife:g})"
+        )
+    settings = {k: v for k, v in record.params.items() if k != "members"}
+    notes = []
+    if info.get("fell_back"):
+        notes.append("replaced by the plain mean of its pool")
+    notes.append(
+        "confirmed against its best member"
+        if info.get("confirmed")
+        else "NOT confirmed against its best member, so not for the shortlist"
+    )
+    return (
+        f"blend of {record.strategy_file} ({json.dumps(settings, sort_keys=True)}, "
+        f"smooth {record.smooth_halflife:g}; {'; '.join(notes)})"
+    )
+
+
 def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | None = None) -> str:
     """Compact text view of the log for the LLM. Dev results only.
 
@@ -265,13 +379,12 @@ def summarize(log: ResearchLog, metric: str, limit: int = 30, data_tag: str | No
     for record in order[:limit]:
         tag = " [baseline]" if record.baseline else ""
         lines.append(
-            f"- {record.run_id}{tag}: {record.model} on {record.strategy_file} "
-            f"(target {record.target}, horizon {record.horizon}, "
-            f"smooth {record.smooth_halflife:g}) "
+            f"- {record.run_id}{tag}: {_what(record)} "
             f"sharpe {_fmt(record.metric('sharpe'))}, ic {_fmt(record.metric('ic'), 4)}, "
             f"cagr {_fmt(record.metric('cagr'))}, maxdd {_fmt(record.metric('max_drawdown'))}, "
-            f"turnover {_fmt(record.metric('turnover'), 1)}, "
-            f"train_ic {_fmt(record.train.get('train_ic'), 4)}"
+            f"turnover {_fmt(record.metric('turnover'), 1)}"
+            + ("" if record.blend is not None else _train_ic(record))
+            + own_rules_note(record)
             + _by_period(record, metric)
             + (f" | {record.hypothesis[:120]}" if record.hypothesis else "")
         )

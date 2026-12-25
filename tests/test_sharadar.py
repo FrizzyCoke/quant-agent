@@ -8,6 +8,7 @@ grow into the list, and securities that must be left out.
 
 from __future__ import annotations
 
+import http.client
 import io
 import urllib.error
 import urllib.parse
@@ -234,11 +235,87 @@ def test_size_and_watchlist_are_checked():
         sharadar.point_in_time_universe(table, size=0, watchlist=2)
 
 
+# --- how much a stock is traded, as known on each day ----------------------------------------
+def test_the_known_dollar_volume_is_the_median_behind_the_last_ranking():
+    days = pd.bdate_range("2020-01-01", "2020-06-30")
+    climbing = np.arange(1.0, len(days) + 1)
+    table = volume_table({"UP": climbing, "FLAT": 7.0}, days)
+    known = sharadar.ranked_dollar_volume(table, window=40, min_days=10)
+    assert known.index.equals(days) and list(known.columns) == ["UP", "FLAT"]
+    # Nothing is known before the first ranking takes effect.
+    assert known.loc[:"2020-01-31"].isna().to_numpy().all()
+    assert (known["FLAT"].loc["2020-02-03":] == 7.0).all()
+    # All of April has the median of the 40 days that end on the last day of March.
+    march_end = days.get_loc("2020-03-31")
+    expected = np.median(climbing[march_end - 39 : march_end + 1])
+    assert (known.loc["2020-04-01":"2020-04-30", "UP"] == expected).all()
+    assert known.loc["2020-05-01", "UP"] > expected
+
+
+def test_a_stock_that_is_not_ranked_has_no_known_volume():
+    days = pd.bdate_range("2020-01-01", "2020-12-31")
+    new = np.where(days >= "2020-06-01", 100.0, np.nan)
+    gone = np.where(days <= "2020-08-14", 50.0, np.nan)
+    table = volume_table({"NEW": new, "GONE": gone, "OLD": 1.0}, days)
+    known = sharadar.ranked_dollar_volume(table, window=250, min_days=60, alive_days=5)
+    assert np.isnan(known.loc["2020-08-03", "NEW"]) and known.loc["2020-09-01", "NEW"] == 100.0
+    assert known.loc["2020-08-03", "GONE"] == 50.0 and np.isnan(known.loc["2020-09-01", "GONE"])
+
+
+def test_the_known_dollar_volume_never_depends_on_later_data():
+    rng = np.random.default_rng(0)
+    days = pd.bdate_range("2019-01-01", "2021-12-31")
+    table = pd.DataFrame(
+        np.exp(rng.normal(0, 1, (len(days), 30)).cumsum(axis=0) * 0.05),
+        index=days,
+        columns=[f"T{i:02d}" for i in range(30)],
+    )
+    table = table.mask(rng.random(table.shape) < 0.02)
+    full = sharadar.ranked_dollar_volume(table, window=120, min_days=60)
+    for cut in ("2020-03-13", "2020-06-30", "2021-02-01"):
+        part = sharadar.ranked_dollar_volume(table.loc[:cut], window=120, min_days=60)
+        pd.testing.assert_frame_equal(full.loc[:cut], part)
+
+
+def test_the_panel_says_how_much_each_stock_is_traded(built):
+    prices, summary = built
+    volume = prices[store.DOLLAR_VOLUME_COLUMN]
+    # The cast's usual dollar volumes, within the 5% they swing by.
+    for ticker in ("BIG0", "BIG4", "MID0", "NA"):
+        usual = CAST[ticker][1]
+        assert (rows_of(prices, ticker)[store.DOLLAR_VOLUME_COLUMN] / usual - 1).abs().max() < 0.06
+    # The same all month, a new number the first day of the next.
+    grow = rows_of(prices, "GROW")[store.DOLLAR_VOLUME_COLUMN]
+    assert grow.loc["2023-03-01":"2023-03-31"].nunique() == 1
+    assert grow.loc["2023-04-03"] > grow.loc["2023-03-31"]
+    # GROW's dollars on the day are far above what was known of it: the column
+    # is the median of the year before, not the day's own trading.
+    day = "2023-03-15"
+    raw_dollars = float(
+        np.exp(np.interp(DAYS.get_loc(day), [0, len(DAYS) - 1], np.log([1e5, 1e12])))
+    )
+    assert grow.loc[day] < 0.5 * raw_dollars
+    # Known for every row here, and on every tradable row of any build.
+    assert volume.notna().all() and (volume > 0).all()
+    # The four on the list are the four most traded of the day.
+    one_day = prices.xs(pd.Timestamp("2021-06-01"), level="date")
+    listed = one_day[one_day[store.UNIVERSE_COLUMN]]
+    assert (
+        listed[store.DOLLAR_VOLUME_COLUMN].min()
+        > one_day[~one_day[store.UNIVERSE_COLUMN]][store.DOLLAR_VOLUME_COLUMN].max()
+    )
+    # The summary gives the least traded and the middle stock of the list.
+    assert 1e9 < summary["dollar_volume_least_traded"] < summary["dollar_volume_middle"] < 1e11
+    assert "for the least traded stock on the list" in sharadar.format_summary(summary)
+
+
 # --- the build -----------------------------------------------------------------------------
 def test_the_panel_has_the_cache_columns_and_only_common_stocks(built):
     prices, summary = built
-    assert list(prices.columns) == [*store.COLUMNS, store.UNIVERSE_COLUMN]
+    extra = [store.UNIVERSE_COLUMN, store.DOLLAR_VOLUME_COLUMN]
+    assert list(prices.columns) == [*store.COLUMNS, *extra]
     assert prices[store.UNIVERSE_COLUMN].dtype == bool
+    assert prices[store.DOLLAR_VOLUME_COLUMN].dtype == "float64"
     assert list(prices.index.names) == store.INDEX_NAMES and prices.index.is_unique
     tickers = set(prices.index.unique("ticker"))
     # Funds, second share classes and foreign listings are never ranked, however heavily traded.
@@ -275,7 +352,7 @@ def test_a_ticker_named_na_is_read_as_a_ticker(built):
     assert "NA" in prices.index.unique("ticker")
 
 
-def test_prices_are_adjusted_for_dividends_and_volume_is_kept(built, raw):
+def test_prices_are_adjusted_for_dividends_and_volume_the_opposite_way(built, raw):
     prices, _ = built
     source = make_stocks().set_index(["ticker", "date"]).loc["BIG0"]
     day = "2021-06-01"
@@ -285,7 +362,103 @@ def test_prices_are_adjusted_for_dividends_and_volume_is_kept(built, raw):
     assert row["close"] == pytest.approx(src["closeadj"])
     for name in ("open", "high", "low"):
         assert row[name] == pytest.approx(src[name] * factor)
-    assert row["volume"] == pytest.approx(src["volume"])
+    assert row["volume"] == pytest.approx(src["volume"] / factor)
+
+
+def test_close_times_volume_is_the_dollars_traded_whatever_was_paid_out_later(built, raw):
+    """No trace of later dividends in close x volume: it is what Sharadar's file says was traded.
+
+    Were volume adjusted for splits only, close x volume of a stock that went
+    on to pay dividends would fall short by all of them, and dividing by
+    ``dollar_volume``, which is in true dollars, would show a strategy on any
+    day how much the stock was going to pay out.
+    """
+    prices, _ = built
+    source = make_stocks().assign(date=lambda t: pd.to_datetime(t["date"]))
+    source = source[source["date"].dt.dayofweek < 5].set_index(["date", "ticker"])
+    true_dollars = (source["close"] * source["volume"]).reindex(prices.index)
+    real = prices["volume"] > 0  # every bar but the two that book a failure
+    ours = (prices["close"] * prices["volume"])[real]
+    assert real.sum() == len(prices) - 2
+    np.testing.assert_allclose(ours, true_dollars[real], rtol=1e-9)
+    # BIG0 pays dividends: its adjusted close is well below its close in the
+    # past. Today's trading against the usual says nothing of that.
+    busy = ours / prices.loc[real, store.DOLLAR_VOLUME_COLUMN]
+    day = pd.Timestamp("2021-06-01")
+    payer, other = busy.loc[(day, "BIG0")], busy.loc[(day, "BIG1")]
+    paid_later = source.loc[(day, "BIG0"), "closeadj"] / source.loc[(day, "BIG0"), "close"]
+    assert paid_later < 0.95 and abs(payer / other - 1) < 0.02
+
+
+def test_volume_holds_through_splits_payouts_and_days_without_trading(tmp_path):
+    """A stock that split and paid out, days nothing traded, and a volume the file left empty."""
+    folder = write_raw(tmp_path / "raw", zipped=False)
+    stocks = pd.read_csv(folder / "stocks.csv", keep_default_na=False, na_values=[""])
+    day = pd.to_datetime(stocks["date"])
+    rank = day.rank(method="dense").to_numpy()
+    mixed = (stocks["ticker"] == "BIG1").to_numpy()
+    # BIG1 pays out all along and splits two for one in mid 2021. Sharadar's
+    # close and volume are restated for the split already, so only the price
+    # as it was quoted shows it; closeadj carries the payouts.
+    stocks.loc[mixed, "closeadj"] *= 0.7 + 0.3 * rank[mixed] / rank.max()
+    stocks.loc[mixed & (day < "2021-07-01"), "closeunadj"] *= 2
+    idle = mixed & day.isin(pd.to_datetime(["2021-02-10", "2021-02-11"]))
+    stocks.loc[idle, "volume"] = 0.0
+    empty = (stocks["ticker"] == "BIG2") & (day == "2021-02-10")
+    stocks.loc[empty, "volume"] = np.nan
+    stocks.to_csv(folder / "stocks.csv", index=False)
+
+    prices, _ = sharadar.build(folder, start=START, size=SIZE, watchlist=WATCHLIST)
+    source = stocks[day.dt.dayofweek < 5].assign(date=day).set_index(["date", "ticker"])
+    true_dollars = (source["close"] * source["volume"].fillna(0.0)).reindex(prices.index)
+    real = true_dollars.notna()  # every bar but the two that book a failure
+    assert real.sum() == len(prices) - 2
+    volume = prices["volume"]
+    assert np.isfinite(volume).all() and (volume >= 0).all()
+    np.testing.assert_allclose((prices["close"] * volume)[real], true_dollars[real], rtol=1e-9)
+    for when in ("2021-02-10", "2021-02-11"):
+        assert volume.loc[(pd.Timestamp(when), "BIG1")] == 0.0
+    assert volume.loc[(pd.Timestamp("2021-02-10"), "BIG2")] == 0.0
+    # The payouts are in the prices, so the test is not empty.
+    first = rows_of(prices, "BIG1").index[0]
+    assert prices.loc[(first, "BIG1"), "close"] < 0.9 * source.loc[(first, "BIG1"), "close"]
+
+
+def test_the_volume_of_earlier_versions_can_still_be_built(raw, built):
+    prices, summary = built
+    old, old_summary = sharadar.build(
+        raw, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    source = make_stocks().set_index(["ticker", "date"]).loc["BIG0"]
+    assert rows_of(old, "BIG0").loc["2021-06-01", "volume"] == pytest.approx(
+        source.loc["2021-06-01", "volume"]
+    )
+    # Nothing else differs, and each cache says which it is.
+    pd.testing.assert_frame_equal(old.drop(columns="volume"), prices.drop(columns="volume"))
+    assert summary["volume"] == sharadar.VOLUME_BASIS
+    assert old_summary["volume"] == sharadar.SPLIT_VOLUME_BASIS
+
+
+def test_the_summary_of_traded_dollars_leaves_out_the_sealed_period(built):
+    prices, summary = built
+    dates = prices.index.get_level_values("date")
+    listed = prices[store.UNIVERSE_COLUMN].to_numpy()
+
+    def middle(rows) -> float:
+        per_day = prices.loc[rows, store.DOLLAR_VOLUME_COLUMN].groupby(level="date").median()
+        return float(per_day.median())
+
+    assert summary["dollar_volume_middle"] == pytest.approx(middle(listed & (dates < TEST_START)))
+    # The fixture is such that the sealed months would move the number.
+    assert middle(listed) != pytest.approx(middle(listed & (dates < TEST_START)), rel=1e-3)
+
+
+def test_the_default_list_is_1500_stocks_with_500_more_in_view(raw, capsys):
+    assert sharadar.DEFAULT_SIZE == 1500 and sharadar.WATCHLIST_EXTRA == 500
+    _, summary = sharadar.build(raw, start=START)
+    assert summary["universe_size"] == 1500 and summary["watchlist_size"] == 2000
+    _, summary = sharadar.build(raw, start=START, size=3)
+    assert summary["universe_size"] == 3 and summary["watchlist_size"] == 503
 
 
 def test_rows_the_file_gets_wrong_are_repaired_or_dropped_and_counted(built):
@@ -328,6 +501,8 @@ def test_failures_end_with_a_bar_that_books_the_loss(built):
     assert final["open"] == final["high"] == final["low"] == final["close"]
     assert final["volume"] == 0 and not final[store.UNIVERSE_COLUMN]
     assert last[store.UNIVERSE_COLUMN]  # tradable up to its last real bar
+    # What was known of its trading on the last real bar stays with the stock.
+    assert final[store.DOLLAR_VOLUME_COLUMN] == last[store.DOLLAR_VOLUME_COLUMN] > 0
 
     kick = rows_of(prices, "KICK")
     assert kick.index[-1] == pd.Timestamp("2022-09-21")
@@ -342,6 +517,53 @@ def test_failures_end_with_a_bar_that_books_the_loss(built):
         "bankruptcyliquidation": ["BUST"],
         "regulatorydelisting": ["KICK"],
     }
+
+
+def test_an_action_long_after_the_last_bar_is_not_the_end_of_the_stock(
+    built, tmp_path, monkeypatch
+):
+    """A ticker's later record, even one of the sealed period, rewrites no return of the past."""
+    later = [
+        *ACTIONS,
+        ("2024-03-01", "bankruptcyliquidation", "KICK"),  # delisted in 2022, at -30%
+        ("2024-03-01", "bankruptcyliquidation", "SOLD"),  # taken over in 2021, at its last price
+    ]
+    monkeypatch.setitem(globals(), "ACTIONS", later)
+    prices, summary = sharadar.build(
+        write_raw(tmp_path), start=START, size=SIZE, watchlist=WATCHLIST
+    )
+    pd.testing.assert_frame_equal(prices, built[0])
+    assert summary["final_losses_before_test"] == built[1]["final_losses_before_test"]
+
+
+@pytest.mark.parametrize("days_after", [-32, -31, 0, 9, 31, 32])
+def test_a_delisting_counts_within_a_month_of_the_last_bar_on_either_side(days_after):
+    days = pd.bdate_range("2022-01-03", "2022-12-30")
+    last_bar = pd.Timestamp("2022-06-15")
+    index = pd.MultiIndex.from_tuples(
+        [(day, "LIVE") for day in days] + [(day, "GONE") for day in days[days <= last_bar]],
+        names=store.INDEX_NAMES,
+    )
+    prices = pd.DataFrame(
+        {name: 10.0 for name in ("open", "high", "low", "close", "volume")}, index=index
+    ).sort_index()
+    prices[store.UNIVERSE_COLUMN] = True
+    actions = pd.DataFrame(
+        {
+            "date": [last_bar + pd.Timedelta(days=days_after)],
+            "action": ["regulatorydelisting"],
+            "ticker": ["GONE"],
+        }
+    )
+    assert sharadar.DELISTING_MATCH_DAYS == 31
+    with_bars, losses = sharadar.add_delisting_bars(prices, actions, days)
+    if abs(days_after) <= 31:
+        assert list(losses["ticker"]) == ["GONE"]
+        final = rows_of(with_bars, "GONE").iloc[-1]
+        assert final.name == pd.Timestamp("2022-06-16") and final["close"] == pytest.approx(7.0)
+    else:
+        assert losses.empty
+        pd.testing.assert_frame_equal(with_bars, prices)
 
 
 def test_the_past_of_the_panel_does_not_change_when_the_files_end_earlier(built, tmp_path):
@@ -567,6 +789,55 @@ def test_a_cut_off_or_wrong_download_leaves_no_file_behind(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_download_that_stops_early_says_so_and_keeps_the_older_file(tmp_path):
+    """A connection closed halfway reads like the end of the file, without any error."""
+    older = zip_bytes("stocks.csv", "ticker,date\nAAA,2020-01-02\n")
+    (tmp_path / "stocks.csv.zip").write_bytes(older)
+    whole = zip_bytes("stocks.csv", "ticker,date\n" + "AAA,2024-01-02\n" * 500)
+
+    def half(request, timeout):
+        response = FakeResponse(whole[: len(whole) // 2])
+        response.headers = {"Content-Length": str(len(whole))}
+        return response
+
+    with pytest.raises(sharadar.SharadarError, match="download was cut off after") as caught:
+        sharadar.download_table("stocks", KEY, tmp_path, opener=half)
+    assert "run the same command again" in str(caught.value) and KEY not in str(caught.value)
+
+    # A server that gives no size: the half of a zip file is still not taken for a table.
+    def half_without_a_size(request, timeout):
+        return FakeResponse(whole[: len(whole) // 2])
+
+    with pytest.raises(sharadar.SharadarError, match="cut off; run the same command again"):
+        sharadar.download_table("stocks", KEY, tmp_path, opener=half_without_a_size)
+
+    # And one that sends in pieces, where Python itself notices the missing rest.
+    class Broken(FakeResponse):
+        def read(self, size=-1):
+            raise http.client.IncompleteRead(b"ticker,da", 1000)
+
+    for download in (
+        lambda: sharadar.download_table(
+            "stocks", KEY, tmp_path, opener=lambda r, timeout: Broken()
+        ),
+        lambda: sharadar.download_tickers(KEY, tmp_path, opener=lambda r, timeout: Broken()),
+    ):
+        with pytest.raises(sharadar.SharadarError, match="cut off; run the same command again"):
+            download()
+    # Nothing unfinished is left, and the file from before is the one the build reads.
+    assert [path.name for path in tmp_path.iterdir()] == ["stocks.csv.zip"]
+    assert (tmp_path / "stocks.csv.zip").read_bytes() == older
+
+    # The size is only checked against: a complete download passes with it.
+    def complete(request, timeout):
+        response = FakeResponse(whole)
+        response.headers = {"Content-Length": str(len(whole))}
+        return response
+
+    target = sharadar.download_table("stocks", KEY, tmp_path, opener=complete)
+    assert target.read_bytes() == whole
+
+
 # --- the command ---------------------------------------------------------------------------
 @pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
@@ -716,3 +987,12 @@ def test_real_problems_are_still_problems_on_a_changing_list(built):
     thin = prices[(dates != day) | (prices.index.get_level_values("ticker") == "BIG0")]
     report = check_prices(thin)
     assert report["thin_dates"] == [day.date().isoformat()] and not report["ok"]
+
+
+def test_a_printed_command_quotes_a_folder_with_a_space_in_its_name(tmp_path):
+    spaced, plain = tmp_path / "Jo Doe" / "raw", tmp_path / "raw"
+    meta = {"start": sharadar.DEFAULT_START, "universe_size": 1500, "watchlist_size": 500}
+    assert f'--raw-dir "{spaced}"`' in sharadar.rebuild_command(meta, raw=spaced)
+    assert f"--raw-dir {plain}`" in sharadar.rebuild_command(meta, raw=plain)
+    assert "--raw-dir" not in sharadar.rebuild_command(meta, raw=sharadar.raw_dir())
+    assert "--raw-dir" not in sharadar.rebuild_command(meta)

@@ -41,6 +41,18 @@ UNIVERSE_NOTES = {
     ),
 }
 
+# What kind of book a session builds from its scores (see referee/portfolio.py
+# and agent/book.py). "long_only" buys the best of the ranking and never sells
+# short; the bar it has to beat is holding every stock on the list. "long_short"
+# is the referee's dollar-neutral book, measured against 12-1 momentum. A
+# session has one book, and runs of different books are never compared.
+BOOK_CHOICES = ("long_only", "long_short")
+DEFAULT_BOOK = "long_only"
+
+# Groups of columns a session can add to the price panel, each behind a switch
+# of its name in AgentConfig (see agent/column_groups.py for what they are).
+COLUMN_GROUPS = ("fundamentals", "events", "announcements")
+
 # The auditor reviews the shortlist after the researcher has stopped. It reads
 # a few short case files, so a stronger model than the researcher's costs
 # little here, and a different model is less likely to share its blind spots.
@@ -54,10 +66,20 @@ DEFAULT_MEMORY_DIR = Path("research_memory")
 # library or the reading list. They are rewritten for every session.
 RECALL_FOLDER = "memory"
 REFERENCES_FOLDER = "references"
+# Example strategy files the harness puts in every sandbox (agent/examples/).
+EXAMPLES_FOLDER = "examples"
 
 # Tools the LLM can call. Anything else is refused by the guard hook.
 MCP_SERVER = "quant"
-RESEARCH_TOOLS = ("load_data", "train_model", "evaluate", "read_research_log", "write_research_log")
+RESEARCH_TOOLS = (
+    "load_data",
+    "train_model",
+    "evaluate",
+    "blend",
+    "trade_rules",
+    "read_research_log",
+    "write_research_log",
+)
 FILE_TOOLS = ("Read", "Write", "Edit", "Glob", "Grep")
 
 
@@ -89,6 +111,9 @@ AUDIT_TOOL = f"mcp__{AUDIT_SERVER}__submit_verdict"
 
 MODEL_CHOICES = ("signal", "linear", "ridge", "lasso", "elasticnet", "lightgbm", "mlp", "custom")
 TARGET_CHOICES = ("xs_demean", "xs_rank", "raw")
+# What a blend is logged as where other runs have their model. Not one of
+# MODEL_CHOICES: train_model cannot make one, only the blend tool (agent/blend.py).
+BLEND_MODEL = "blend"
 
 
 class Period(NamedTuple):
@@ -191,14 +216,23 @@ class AgentConfig:
     horizon: int = MAX_HORIZON
     rank_by: str = "sharpe"
     shortlist: int = DEFAULT_SHORTLIST
-    train_timeout_s: int = 900
+    train_timeout_s: int = 1800
     universe: str = DEFAULT_UNIVERSE
+    # Buy-only, or long and short (see BOOK_CHOICES).
+    book: str = DEFAULT_BOOK
     tickers: list[str] | None = None
     start: str | None = None
     # Give strategy code the company financials next to the prices (see
     # data/fundamentals.py). Off: the panel holds prices and volume only, and
     # is the same panel as before the financials existed.
     fundamentals: bool = False
+    # The same for company events, insider trades and industries (see
+    # data/events.py). The two combine.
+    events: bool = False
+    # The same for the scores a language model gave the companies' press
+    # releases (see data/announcements.py). Read the warning there before
+    # trusting a result that rests on them.
+    announcements: bool = False
     baseline: bool = True
     demo: bool = False
     quiet: bool = False
@@ -216,6 +250,19 @@ class AgentConfig:
     references: bool = False
     # Extra directories the strategy subprocess must never read.
     protected_dirs: list[Path] = field(default_factory=list)
+    # Keep researching until stopped (see agent/keepgoing.py): one researcher
+    # session after another, each with the limits above and a fresh context,
+    # and validation scored once, when the search ends.
+    keep_going: bool = False
+    # Caps on the whole search, over every round and every restart in this
+    # workspace: dollars of model spend and training runs. 0: no cap.
+    total_budget_usd: float = 0.0
+    total_runs: int = 0
+    # End the search this many hours after the command was started. 0: no limit.
+    max_hours: float = 0.0
+    # Pause the search when the disk of the workspace has less than this many
+    # gigabytes free: every run keeps its scores. 0: never check.
+    min_free_gb: float = 5.0
 
     def __post_init__(self) -> None:
         self.workdir = Path(self.workdir).resolve()
@@ -233,8 +280,19 @@ class AgentConfig:
             raise ValueError("shortlist must be 0 or more")
         if self.universe not in UNIVERSE_CHOICES:
             raise ValueError(f"universe must be one of {UNIVERSE_CHOICES}")
+        if self.book not in BOOK_CHOICES:
+            raise ValueError(f"book must be one of {BOOK_CHOICES}")
         if not 0 < self.audit_budget_usd < math.inf:
             raise ValueError("audit_budget_usd must be positive and finite")
+        for name in ("total_budget_usd", "max_hours", "min_free_gb"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be 0 (no limit) or a positive, finite number")
+        if self.total_runs < 0:
+            raise ValueError("total_runs must be 0 (no limit) or more")
+
+    def column_groups(self) -> tuple[str, ...]:
+        """The groups of columns this session adds to the prices, in a fixed order."""
+        return tuple(key for key in COLUMN_GROUPS if getattr(self, key))
 
     # The agent may read and write here, and nowhere else.
     @property
@@ -279,6 +337,13 @@ class AgentConfig:
     @property
     def report_path(self) -> Path:
         return self.workdir / "report.md"
+
+    # The record of daily predictions of the model that is followed here, for
+    # the human (see agent/predict.py). The agent has no file access here,
+    # and strategy code may not read it.
+    @property
+    def predictions_dir(self) -> Path:
+        return self.workdir / "predictions"
 
     def ensure_dirs(self) -> None:
         for path in (self.sandbox_dir / "strategies", self.runs_dir, self.prices_path.parent):

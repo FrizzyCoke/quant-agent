@@ -1,13 +1,20 @@
 """End-to-end training runs through the real subprocess, on demo data."""
 
 import json
+import os
+import site
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from agent.strategy_check import StrategyError
+import agent.training as training
+from agent.strategy_check import StrategyError, find_problems
 from agent.training import (
     BASELINE_FILE,
+    CUT_SHORT,
     RequestError,
     TrainRequest,
     ensure_baseline,
@@ -317,9 +324,9 @@ def build_features(prices):
     assert not outcome.ok and "Look-ahead" in outcome.message
 
 
-def test_custom_model_that_peeks_across_days_is_caught(session):
-    """Honest features, but predict() ranks each row against the whole batch,
-    so a day's score depends on later days. Only the prediction replay sees it."""
+def test_a_custom_model_is_asked_for_one_day_at_a_time(session):
+    """predict() centres its scores on everything it is handed. Handed a whole block, a day's
+    score would depend on later days. It is handed one day, so this is centring within the day."""
     source = (
         MOMENTUM
         + """
@@ -338,8 +345,76 @@ def build_model(params):
 """
     )
     outcome = train(session, request(session, source, "batch.py", model="custom", target="raw"))
-    assert not outcome.ok
-    assert "Look-ahead detected in the finished predictions" in outcome.message
+    assert outcome.ok, outcome.message
+    assert "passed" in outcome.record.train["lookahead_check"]
+    scores = load_predictions(session, outcome.record.run_id, "dev")
+    assert scores.groupby(level="date").mean().abs().max() < 1e-9
+    assert scores.groupby(level="date").std().min() > 0
+
+
+def test_a_custom_model_cannot_reach_a_later_day_through_the_rows_it_is_handed(session):
+    """A model that tries to add the feature values from two days ahead to its scores.
+
+    With a block of several days in hand it would find them two days further
+    down. It never has more than a day, so it gets the same scores as the
+    honest model next to it.
+    """
+    body = """
+import numpy as np
+
+class Model:
+    def __init__(self, peek):
+        self.peek = peek
+
+    def fit(self, x, y):
+        return self
+
+    def predict(self, x):
+        today = np.nan_to_num(x[:, 0])
+        score = -today
+        if self.peek:
+            per_day = 12
+            later = np.roll(today, -2 * per_day)
+            later[max(0, len(today) - 2 * per_day):] = 0.0
+            score = score + 0.25 * later
+        return score
+
+def build_model(params):
+    return Model(bool(params.get("peek")))
+"""
+    honest = train(
+        session, request(session, MOMENTUM + body, "peek.py", model="custom", params={"peek": 0})
+    )
+    peeking = train(
+        session, request(session, MOMENTUM + body, "peek.py", model="custom", params={"peek": 1})
+    )
+    assert honest.ok and peeking.ok, honest.message + peeking.message
+    assert honest.record.run_id != peeking.record.run_id
+    pd.testing.assert_series_equal(
+        load_predictions(session, honest.record.run_id, "dev"),
+        load_predictions(session, peeking.record.run_id, "dev"),
+    )
+
+
+def test_predict_has_to_answer_for_every_row_of_the_day(session):
+    source = (
+        MOMENTUM
+        + """
+import numpy as np
+
+class Model:
+    def fit(self, x, y):
+        return self
+
+    def predict(self, x):
+        return np.zeros(len(x) - 1)
+
+def build_model(params):
+    return Model()
+"""
+    )
+    outcome = train(session, request(session, source, "short.py", model="custom"))
+    assert not outcome.ok and "one value per row" in outcome.message
 
 
 def test_custom_models_get_arrays_not_dates(session):
@@ -577,3 +652,210 @@ def test_the_validation_refit_cannot_be_fed_by_the_dev_phase(session, monkeypatc
     assert outcome.ok and outcome.record.train["validation_fit"]["ok"]
     scores = load_predictions(session, "r001", "validation")
     assert len(scores) > 1000
+
+
+def only_with_validation_prices(session, lines):
+    """MOMENTUM with ``lines`` run first, but only once the validation period is in the prices."""
+    days = session.prices().index.get_level_values("date").unique()
+    dev_days_and_before = int((days <= pd.Timestamp(session.splits.dev_end)).sum())
+    indented = "".join(f"        {line}\n" for line in lines)
+    return MOMENTUM.replace(
+        '    close = prices["close"]',
+        f"    if prices.index.get_level_values('date').nunique() > {dev_days_and_before}:\n"
+        f'{indented}    close = prices["close"]',
+    )
+
+
+def test_validation_code_cannot_pass_for_a_stop_of_the_search(session):
+    """A run that a stop ended in its second phase is recorded as failed. If that
+    were read from the phase's error text, code that had seen validation prices
+    could raise an error with that text when it liked what it saw, and "failed:
+    cut short" or "Trained" would be one bit about validation for the researcher."""
+    name, message = CUT_SHORT.split(": ", 1)
+    source = only_with_validation_prices(
+        session, [f"Stop = type({name!r}, (Exception,), {{}})", f"raise Stop({message!r})"]
+    )
+    assert find_problems(source) == []  # nothing the static check objects to
+    outcome = train(session, request(session, source, "forged.py"))
+    assert outcome.ok and outcome.message.startswith("Trained r001 in ")
+    record = outcome.record
+    refit = record.train["validation_fit"]
+    # The text is the one a stop leaves, to the letter. It decides nothing.
+    assert record.status == "trained" and record.error is None
+    assert refit["ok"] is False and refit["error"] == CUT_SHORT
+    assert training.CUT_SHORT_KEY not in refit and not training.was_cut_short(refit)
+
+
+def launch_that(session, monkeypatch, in_validation):
+    """Have ``in_validation(job_path)`` stand in for the process of the validation phase."""
+    real = training._launch
+
+    def launch(job_path, timeout_s, n_jobs, tmp_dir, seed=0):
+        if job_path.parent.name == training.VALIDATION_WORK_DIR:
+            return in_validation(job_path)
+        return real(job_path, timeout_s, n_jobs, tmp_dir, seed)
+
+    monkeypatch.setattr(training, "_launch", launch)
+
+
+def test_a_stop_in_the_second_phase_is_known_by_what_the_harness_saw(session, monkeypatch):
+    launch_that(session, monkeypatch, lambda job_path: (None, "", True))
+    outcome = train(session, request(session))
+    assert not outcome.ok and outcome.record.status == "failed"
+    assert outcome.record.error == CUT_SHORT
+    assert outcome.record.train["validation_fit"][training.CUT_SHORT_KEY] is True
+    monkeypatch.undo()
+    again = train(session, request(session))
+    assert again.ok and not again.reused  # not answered from the log as a repeat
+
+
+def test_a_result_file_cannot_say_how_its_phase_ended(session, monkeypatch):
+    """Whether a stop or the time limit ended a phase is what the parent saw.
+    A result file that claims either is not believed."""
+
+    def claims(job_path):
+        told = {"ok": False, "error": CUT_SHORT, "cut_short": True, "timed_out": True}
+        (job_path.parent / "result.json").write_text(json.dumps(told))
+        return 0, "", False
+
+    launch_that(session, monkeypatch, claims)
+    outcome = train(session, request(session))
+    refit = outcome.record.train["validation_fit"]
+    assert outcome.ok and outcome.record.status == "trained"
+    assert refit["ok"] is False and "cut_short" not in refit and "timed_out" not in refit
+
+    # And the time limit, which the parent does see, is passed on as such.
+    launch_that(session, monkeypatch, lambda job_path: (None, "", False))
+    outcome = train(session, request(session, name="again.py", horizon=5))
+    refit = outcome.record.train["validation_fit"]
+    assert outcome.ok and refit["ok"] is False and refit[training.TIMED_OUT_KEY] is True
+    assert training.CUT_SHORT_KEY not in refit
+
+
+def deep(job_path):
+    (job_path.parent / "result.json").write_text("[" * 200_000 + "]" * 200_000)
+
+
+def not_text(job_path):
+    (job_path.parent / "result.json").write_bytes(b"\xff\xfe\x00{")
+
+
+def a_link(job_path):
+    target = job_path.parent / "elsewhere.json"
+    target.write_text(json.dumps({"ok": True}))
+    (job_path.parent / "result.json").symlink_to(target)
+
+
+def a_folder(job_path):
+    (job_path.parent / "result.json").mkdir()
+
+
+def too_large(job_path):
+    with (job_path.parent / "result.json").open("wb") as handle:
+        handle.truncate(training.MAX_RESULT_BYTES + 1)
+
+
+def odd_values(job_path):
+    nested: list = []
+    for _ in range(200):
+        nested = [nested]
+    told = {"ok": True, "periods": nested, "isolation": {"a": nested}, "n_train_rows": "many"}
+    (job_path.parent / "result.json").write_text(json.dumps(told))
+    scores = pd.DataFrame({"date": ["2020-01-02"], "ticker": ["S00"], "score": [1.0]})
+    scores.to_parquet(job_path.parent / "validation_predictions.parquet")
+
+
+@pytest.mark.parametrize("left", [deep, not_text, a_link, a_folder, too_large, odd_values])
+def test_whatever_the_validation_phase_leaves_behind_the_run_is_reported_as_trained(
+    session, monkeypatch, left
+):
+    """The folder of the validation phase is writable for its strategy code. If
+    the process dies there, what the code left as its result is what the parent
+    finds. An error raised while reading it would reach the researcher in place
+    of "Trained", and so would be a message from the validation phase."""
+
+    def died(job_path):
+        left(job_path)
+        return -9, "", False
+
+    launch_that(session, monkeypatch, died)
+    outcome = train(session, request(session))
+    assert outcome.ok and outcome.message.startswith("Trained r001 in ")
+    assert outcome.record.status == "trained"
+    assert training.CUT_SHORT_KEY not in outcome.record.train["validation_fit"]
+    # The log took the run, and reads back.
+    assert session.log.runs()["r001"].train["validation_fit"] is not None
+
+
+def test_the_researcher_is_told_the_time_of_the_dev_phase_only(session, monkeypatch):
+    def slow(job_path):
+        return None, "", False
+
+    durations = iter([1.5, 77.7])
+    real = training._run_phase
+
+    def timed(job, timeout_s, seed):
+        result, _ = real(job, timeout_s, seed)
+        return result, next(durations)
+
+    monkeypatch.setattr(training, "_run_phase", timed)
+    launch_that(session, monkeypatch, slow)
+    outcome = train(session, request(session))
+    assert outcome.message == "Trained r001 in 1.5s."
+    assert outcome.record.train["duration_s"] == 1.5
+    assert outcome.record.train["validation_fit"]["duration_s"] == 77.7
+
+
+# --- the environment of the training process ---
+
+
+def test_the_training_process_gets_no_keys_and_the_folders_python_needs(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-for-strategy-code")
+    monkeypatch.setenv("SHARADAR_API_KEY", "not-for-strategy-code")
+    # What Windows sets, and what a Python there needs to find its packages
+    # and the system's libraries.
+    windows = {
+        "APPDATA": r"C:\Users\me\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\me\AppData\Local",
+        "PYTHONUSERBASE": r"D:\python-user",
+        "SYSTEMROOT": r"C:\Windows",
+        "USERPROFILE": r"C:\Users\me",
+        "PATHEXT": ".COM;.EXE;.BAT",
+        "COMSPEC": r"C:\Windows\system32\cmd.exe",
+        "NUMBER_OF_PROCESSORS": "8",
+        "PROCESSOR_ARCHITECTURE": "AMD64",
+    }
+    for name, value in windows.items():
+        monkeypatch.setenv(name, value)
+    env = training._runner_env(2, tmp_path)
+    assert not [name for name in env if "KEY" in name or "TOKEN" in name or "SECRET" in name]
+    assert {name: env[name] for name in windows} == windows
+    assert "PATH" in env and env["TEMP"] == env["TMP"] == env["TMPDIR"] == str(tmp_path)
+
+
+def test_the_training_process_finds_packages_installed_for_one_user(monkeypatch, tmp_path):
+    """`pip install --user` puts packages in a folder Python finds through the
+    environment: PYTHONUSERBASE, and on Windows APPDATA. A training process
+    started without them fails on its first import."""
+    if not site.ENABLE_USER_SITE:
+        pytest.skip("this Python does not look for per-user packages (a virtual environment)")
+    monkeypatch.setenv("PYTHONUSERBASE", str(tmp_path / "user base"))
+
+    def child(code, env):
+        command = [sys.executable, "-c", code]
+        return subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True)
+
+    where = child("import site; print(site.getusersitepackages())", dict(os.environ))
+    packages = Path(where.stdout.strip())
+    assert tmp_path in packages.parents, where
+    packages.mkdir(parents=True)
+    (packages / "only_for_this_user.py").write_text("VALUE = 41\n")
+
+    wanted = "import only_for_this_user; print(only_for_this_user.VALUE)"
+    assert child(wanted, dict(os.environ)).stdout.strip() == "41"  # the parent's kind of process
+    env = training._runner_env(1, tmp_path / "tmp")
+    found = child(wanted, env)
+    assert found.stdout.strip() == "41", found.stderr
+    # Without the name the folder is not looked in: that is what the test is about.
+    del env["PYTHONUSERBASE"]
+    assert "ModuleNotFoundError" in child(wanted, env).stderr

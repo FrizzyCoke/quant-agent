@@ -43,6 +43,9 @@ def make_config(tmp_path: Path, **overrides) -> AgentConfig:
         demo=True,
         tickers=TICKERS,
         start="2015-01-01",
+        # The tests written before a session had a book are about the
+        # long-short one. Buy-only sessions have tests of their own.
+        book="long_short",
         max_runs=5,
         budget_usd=1.0,
         quiet=True,

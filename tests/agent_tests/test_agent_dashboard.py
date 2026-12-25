@@ -338,6 +338,62 @@ def test_each_dataset_a_workspace_has_used_is_shown_on_its_own(tmp_path):
     assert "refits" not in new["periods"]
 
 
+def test_runs_are_ranked_by_the_metric_their_shortlist_was_chosen_by(tmp_path):
+    """Also when the shortlist was scored by a session that trained nothing, as it usually is."""
+    workdir = tmp_path / "ws"
+    log = hand_log(workdir)
+    recorded = {"universe": "stocks", "rank_by": "cagr"}
+    log.append("session", event="start", model="m", goal="g", data=recorded)
+    add_run(log, "r001", 0.2, baseline=True, cagr=0.01, ic=0.01)
+    add_run(log, "r002", 0.9, cagr=0.02, ic=0.03)
+    add_run(log, "r003", 0.5, cagr=0.08, ic=0.02)
+
+    def study():
+        (found,) = build_data([workdir])[0]["studies"]
+        return found["metric"], found["runs"][0]["id"]
+
+    # No shortlist yet: what the session that made the runs recorded when it started.
+    assert study() == ("cagr", "r003")
+    # The end of a search that keeps going, --finish, --score-shortlist: a
+    # session of its own that made none of the runs it lists.
+    finisher = ResearchLog(log.path, session="finisher")
+    finisher.append("shortlist", metric="ic", shortlist=["r002"], baseline="r001")
+    assert study() == ("ic", "r002")
+    # A shortlist of runs that are not this study's says nothing about it.
+    finisher.append("shortlist", metric="sharpe", shortlist=["r900"], baseline=None)
+    assert study() == ("ic", "r002")
+    # A log from before sessions recorded how they ranked: sharpe, as before.
+    old = tmp_path / "old"
+    add_run(hand_log(old), "r001", 0.2)
+    assert build_data([old])[0]["studies"][0]["metric"] == "sharpe"
+
+
+def test_what_a_session_cost_is_counted_as_the_budget_and_the_report_count_it(tmp_path):
+    """The larger of the estimate and Claude Code's own total (agent.keepgoing.spend_of)."""
+    from agent.budget import BudgetTracker
+    from agent.keepgoing import spend_of
+
+    workdir = tmp_path / "ws"
+    log = hand_log(workdir)
+    log.append("session", event="start", model="m", goal="g")
+    add_run(log, "r001", 0.2)
+    end = {"estimated_usd": 0.8, "reported_usd": 0.5}
+    log.append("session", event="end", stop_reason="the agent finished", **end)
+    (study,) = build_data([workdir])[0]["studies"]
+    assert study["spent_usd"] == spend_of(end) == 0.8
+    budget = BudgetTracker(max_runs=1, max_usd=5.0)
+    budget.record_reported_cost(0.5)
+    assert budget.spent_usd == 0.5  # the same rule: the larger, with no estimate here
+
+    # A session that recorded neither figure has no known cost, which is not zero.
+    silent = tmp_path / "silent"
+    log = hand_log(silent)
+    log.append("session", event="start", model="m", goal="g")
+    add_run(log, "r001", 0.2)
+    log.append("session", event="end", stop_reason="the agent finished")
+    assert build_data([silent])[0]["studies"][0]["spent_usd"] is None
+
+
 def test_the_periods_of_a_walked_dev_are_read_from_the_session(tmp_path):
     """Since dev is walked through in periods the session describes its boundaries
     another way, and prices that begin late lose the first dev periods."""

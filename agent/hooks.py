@@ -3,11 +3,12 @@
 A ``PreToolUse`` hook sees every tool call before it runs. The policy here is
 an allowlist:
 
-* only the five research tools and five file tools exist;
+* only the seven research tools and five file tools exist;
 * file tools may only touch the sandbox directory;
 * nothing may name a split other than dev (validation is scored by the harness
   for a shortlist, the test split is sealed) or a date inside the test period;
-* no new training once the run or dollar budget is used up.
+* no new training, no new blend and no new trade rules once the run or dollar
+  budget is used up.
 
 The research tools repeat the same checks themselves, so a mistake in one
 layer is caught by the other. A ``Stop`` hook keeps the agent working while
@@ -61,7 +62,11 @@ class GuardPolicy:
         reason = self._check_sealed(tool_input)
         if reason:
             return reason
-        if tool_name == mcp_tool_name("train_model"):
+        if tool_name in (
+            mcp_tool_name("train_model"),
+            mcp_tool_name("blend"),
+            mcp_tool_name("trade_rules"),
+        ):
             return self.budget.training_blocked_reason()
         return None
 

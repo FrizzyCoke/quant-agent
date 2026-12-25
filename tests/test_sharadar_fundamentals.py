@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import urllib.error
 import urllib.parse
 import zipfile
@@ -387,6 +388,63 @@ def test_adding_financials_leaves_the_prices_untouched(prices_only, cache_dir, t
         load_fundamentals(include_test=True)
 
 
+def test_financials_can_be_added_to_a_cache_built_before_dollar_volume_was_stored(
+    prices_only, raw, cache_dir, tmp_path, monkeypatch
+):
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    # The cache as an earlier version of the build wrote it: the same rows and
+    # prices, volume adjusted for splits only, no dollar_volume column, and a
+    # meta.json that says nothing about either.
+    old, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(old.drop(columns=store.DOLLAR_VOLUME_COLUMN), cache_dir)
+    meta = store.read_meta()
+    for name in ("volume", "dollar_volume_least_traded", "dollar_volume_middle"):
+        del meta[name]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    assert add(folder) == 0
+    assert price_files(cache_dir) == before
+    assert store.DOLLAR_VOLUME_COLUMN not in load_prices().columns
+    added = load_fundamentals()
+
+    other = tmp_path / "other_cache"
+    monkeypatch.setenv(store.DATA_DIR_ENV_VAR, str(other))
+    assert run(raw, "--fundamentals") == 0
+    pd.testing.assert_frame_equal(load_fundamentals(), added)
+
+
+def test_a_cache_with_dollar_volume_that_does_not_state_its_volume_is_refused(
+    prices_only, raw, cache_dir, tmp_path, capsys
+):
+    """A cache of an unfinished version: the column is there, volume is on the old basis."""
+    folder = with_reports(prices_only, tmp_path)
+    assert run(folder) == 0
+    half, _ = sharadar.build(
+        folder, start=START, size=SIZE, watchlist=WATCHLIST, dividend_adjusted_volume=False
+    )
+    store.save_prices(half, cache_dir)
+    meta = store.read_meta()
+    del meta["volume"]
+    (cache_dir / store.META_FILE).write_text(json.dumps(meta))
+    assert store.has_dollar_volume() and not store.volume_matches_prices()
+    before = price_files(cache_dir)
+    write_fundamentals(folder)
+    capsys.readouterr()
+    assert add(folder) == 2
+    said = capsys.readouterr().err
+    assert "unfinished version" in said and "downloaded again" not in said
+    # The command it names builds this cache again, with its own first day.
+    rebuild = (
+        f"--skip-download --fundamentals --start {START} --size {SIZE} --watchlist {WATCHLIST}"
+    )
+    assert rebuild in said
+    assert price_files(cache_dir) == before and not store.has_fundamentals()
+
+
 def test_adding_and_building_together_give_the_same_tables(
     prices_only, raw, cache_dir, tmp_path, monkeypatch
 ):
@@ -417,6 +475,8 @@ def test_financials_are_not_added_to_prices_from_other_files(
     assert add(folder) == 2
     err = capsys.readouterr().err
     assert "do not give the prices that are in the cache" in err and "nothing was written" in err
+    # The way out keeps the list the cache was built with, whatever today's default is.
+    assert f"--fundamentals --start {START} --size {SIZE} --watchlist {WATCHLIST}" in err
     assert not store.has_fundamentals() and price_files(cache_dir) == before
     assert "fundamentals" not in store.read_meta()
 
@@ -455,6 +515,32 @@ def test_rebuilding_the_prices_rebuilds_or_removes_the_financials(
     assert run(prices_only) == 0  # no fundamentals file: stale financials must not stay
     assert not store.has_fundamentals() and "fundamentals" not in store.read_meta()
     assert "were removed" in capsys.readouterr().out
+
+
+def test_financials_built_from_a_file_older_than_the_prices_come_with_a_notice(
+    raw, cache_dir, tmp_path, capsys
+):
+    """Prices downloaded again without --fundamentals: the old file is used, and it is said."""
+    folder = with_reports(raw, tmp_path)
+    assert run(folder) == 0
+    assert "NOTE" not in capsys.readouterr().out  # files of one download
+
+    reports = sharadar.find_raw(folder, sharadar.FUNDAMENTALS_TABLE)
+    downloaded = sharadar.find_raw(folder, "stocks").stat().st_mtime
+    three_days = 3 * 86400
+    os.utime(reports, (downloaded - three_days, downloaded - three_days))
+    assert run(folder) == 0
+    out = capsys.readouterr().out
+    assert "NOTE: the 'fundamentals' file" in out and "3 days before the price file" in out
+    assert f"python -m data.sharadar --add-fundamentals --raw-dir {folder}" in out
+    assert store.has_fundamentals()  # built all the same
+
+    # Adding from the old file says it too; within a day of the prices nothing is said.
+    assert add(folder) == 0
+    assert "NOTE: the 'fundamentals' file" in capsys.readouterr().out
+    os.utime(reports, (downloaded - 3600, downloaded - 3600))
+    assert run(folder) == 0
+    assert "NOTE" not in capsys.readouterr().out
 
 
 def test_a_fundamentals_file_that_cannot_be_read_does_not_stop_a_prices_build(

@@ -6,6 +6,9 @@ Run:  python -m data.sharadar                  download the files, then build th
                                                add company financials to the cache that is
                                                there, without changing its prices
       python -m data.sharadar --fundamentals   download and build prices and financials
+      python -m data.sharadar --add-events     add company events and insider trades to the
+                                               cache that is there, likewise
+      python -m data.sharadar --events         download and build prices and company events
 
 The Yahoo cache (data/download.py) holds 40 companies that are large today. A
 list picked that way has survivorship bias: every company on it is known, with
@@ -18,18 +21,30 @@ What this builds
 ----------------
 * **A tradable list that changes over time.** On the last trading day of each
   month, every US common stock is ranked by its median daily dollar volume
-  (close x volume) over the year before. The top ``--size`` (default 500) are
-  the tradable universe for the following month. Only data up to the ranking
-  day is used, so the list for a month is known before the month begins.
-* **A watchlist, for history.** A stock that enters the top 500 needs earlier
+  (close x volume) over the year before. The top ``--size`` (default 1,500)
+  are the tradable universe for the following month. Only data up to the
+  ranking day is used, so the list for a month is known before the month
+  begins. The largest 500 or so are the companies everyone follows; the next
+  thousand are smaller, followed by fewer people, and cost more to trade.
+* **A watchlist, for history.** A stock that enters the list needs earlier
   prices for its features. Showing all of its earlier prices would leak: a row
   would be in the table because of what the stock did later. So a ticker comes
   into view the day after it first ranks in the top ``--watchlist`` (default
-  twice the size), stays in view until it stops trading, and is tradable only
-  while it is in the top ``--size``. Everything in the table on a given day is
-  there because of data from before that day.
+  500 more than the size), stays in view until it stops trading, and is
+  tradable only while it is in the top ``--size``. Everything in the table on
+  a given day is there because of data from before that day.
+* **How much each stock is traded.** The number each ranking used is kept in
+  the column ``dollar_volume``: the median dollars traded per day over the
+  year before the last month end. It is the same all month and known before
+  the month begins. The referee's trading costs depend on it
+  (referee/costs.py): a trade in a thinly traded stock costs more.
 * **Total-return prices.** Open, high, low and close are adjusted for splits,
-  cash dividends and spinoffs; volume for splits.
+  cash dividends and spinoffs. Volume is adjusted the opposite way by the same
+  factor, so that close x volume is the dollars that changed hands on the day.
+  (Adjusting volume for splits only, as earlier versions did, leaves close x
+  volume short by every dividend the stock paid afterwards. Set against a
+  number in true dollars, such as ``dollar_volume``, that would tell a
+  strategy on any day how much the stock was going to pay out.)
 * **A final loss for companies that failed.** A stock that stops trading is
   marked at its last price, which is right for a takeover. For a bankruptcy
   the last exchange price overstates what holders got, so one more bar is added
@@ -38,9 +53,9 @@ What this builds
   Shumway (1997, "The Delisting Bias in CRSP Data") for such delistings; it is
   a convention, not an observed price.
 
-The result is written to the usual cache (``data.store``), with one more
-column, ``in_universe``. The loader, the referee and the research agent read
-it from there.
+The result is written to the usual cache (``data.store``), with two more
+columns, ``in_universe`` and ``dollar_volume``. The loader, the referee and
+the research agent read it from there.
 
 Company financials
 ------------------
@@ -60,6 +75,18 @@ identity, and results made on it stay comparable. It needs the price files
 the cache was built from: if they were downloaded again since, the prices
 differ and the command says so.
 
+Company events and insider trades
+---------------------------------
+Sharadar's events table (in the Fundamentals and Bundle plans) lists the
+reports of material events each company filed, by day and kind, and its
+insiders table (Investors and Bundle plans) the trades of directors and
+officers in their own company's shares. ``--add-events`` and ``--events`` turn
+both, with the industry of each company from the ticker list, into a daily
+table next to the prices, the same way as the financials: ``data.events`` has
+the rules and the columns, ``data.sharadar_events`` reads the files.
+``--add-events`` leaves the prices alone and needs the price files the cache
+was built from.
+
 The data is licensed for personal use. It must not be committed or shared
 (data/raw and data/cache are in .gitignore), and under Sharadar's terms a
 subscriber who paid for less than twelve months deletes both folders within 30
@@ -72,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -112,16 +140,32 @@ SPLIT_CLOSE = "split_close"
 # A report's own market value (Sharadar's, on the filing day) and ours may
 # differ by this much before the report counts as a mismatch.
 MARKETCAP_TOLERANCE = 0.05
+# The plans that include each table that is not in the Prices plan, for the
+# message when Sharadar refuses a download.
+TABLE_PLANS = {
+    FUNDAMENTALS_TABLE: "Fundamentals or Bundle",
+    "events": "Fundamentals or Bundle",
+    "insiders": "Investors or Bundle",
+}
 PAGE_ROWS = 100_000  # the most rows Sharadar's query interface returns at a time
 _MAX_PAGES = 20
 SOURCE = "Sharadar"
 
 DEFAULT_START = "2007-01-01"  # three years before the first split, for long lookbacks
-DEFAULT_SIZE = 500
-WATCHLIST_FACTOR = 2
+DEFAULT_SIZE = 1500
+# The watchlist is this many ranks longer than the list. A longer one adds
+# rows (the whole panel is in memory in every training run) and hardly any
+# history: a stock that climbs onto the list was near it for months before,
+# and a newly listed one has no earlier prices whatever the watchlist.
+WATCHLIST_EXTRA = 500
 # Raw prices are read from this long before ``start``: a year to rank on, and
 # a year in which the watchlist fills up.
 LEAD_IN = pd.Timedelta(days=730)
+
+# How the cache's ``volume`` is adjusted, as meta.json records it. A cache
+# without the entry was written before it existed, on the split-only basis.
+VOLUME_BASIS = store.VOLUME_BASIS
+SPLIT_VOLUME_BASIS = "adjusted for splits only"
 
 RANK_WINDOW = 252  # trading days of dollar volume behind each ranking
 RANK_MIN_DAYS = 126  # a stock needs this many of them to be ranked
@@ -138,8 +182,14 @@ CATEGORIES = ("Domestic Common Stock", "Domestic Common Stock Primary Class")
 DELISTING_RETURNS = {"bankruptcyliquidation": -1.0, "regulatorydelisting": -0.30}
 # A price cannot be zero, so a total loss is stored as this share of the last price.
 TOTAL_LOSS_FACTOR = 1e-4
-# An action counts as the end of a stock when it is dated no earlier than this
-# many days before the stock's last bar.
+# An action counts as the end of a stock when it is dated within this many days
+# of the stock's last bar, before or after. Before: a delisting is announced
+# while the stock still trades. After: it is recorded once trading has stopped,
+# some days later for one forced by the exchange. The window is closed on both
+# sides: the ticker's next action may be years later and about something else
+# (a ticker that is used again, a liquidation long after a takeover), and
+# without an end such a record, even one dated in the sealed test period, would
+# rewrite the last return of a stock that ended long before.
 DELISTING_MATCH_DAYS = 31
 
 CHUNK_ROWS = 1_000_000
@@ -174,8 +224,14 @@ def read_key(env_file: Path = ENV_FILE) -> str | None:
             # Windows editors and PowerShell's ">" may write a byte order mark,
             # or UTF-16. Either would otherwise hide the first line, or all of them.
             utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
-            lines = raw.decode("utf-16" if utf16 else "utf-8-sig").splitlines()
-        except (OSError, UnicodeDecodeError):
+            try:
+                text = raw.decode("utf-16" if utf16 else "utf-8-sig")
+            except UnicodeDecodeError:
+                # The machine's own code page (PowerShell's Set-Content, with an accent
+                # somewhere in the file). Plain letters are the same bytes in all of them.
+                text = raw.decode("latin-1")
+            lines = text.splitlines()
+        except OSError:
             lines = []
         for line in lines:
             name, _, value = line.strip().partition("=")
@@ -190,12 +246,30 @@ def _scrub(text: str, key: str) -> str:
     return text.replace(key, "<key>") if key else text
 
 
+def _cut_off(table: str, how_far: str = "") -> SharadarError:
+    """What to say when a download ended before the whole answer had arrived."""
+    return SharadarError(
+        f"the '{table}' download was cut off{how_far}; run the same command again. Nothing of "
+        "the unfinished file is kept, and the files already downloaded are."
+    )
+
+
+def _stated_length(response) -> int | None:
+    """The number of bytes the server said its answer has, when it said."""
+    try:
+        return int(response.headers.get("Content-Length"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 @contextlib.contextmanager
 def _response(table: str, key: str, query: dict, opener) -> Iterator:
     """Sharadar's answer to one request, open for reading.
 
     The request holds the key in its address, so nothing of an error is passed
-    on except its status and the server's own words.
+    on except its status and the server's own words. Errors while the answer
+    is read are turned into messages here too: they are raised inside the
+    ``with`` block of the caller.
     """
     opener = urllib.request.urlopen if opener is None else opener
     address = f"{API_URL.format(table=table)}?{urllib.parse.urlencode({'api_key': key, **query})}"
@@ -210,12 +284,16 @@ def _response(table: str, key: str, query: dict, opener) -> Iterator:
             said = ""
         hint = ""
         if error.code in (401, 403):
-            plan = "Fundamentals or Bundle" if table == FUNDAMENTALS_TABLE else "Prices or Bundle"
+            plan = TABLE_PLANS.get(table, "Prices or Bundle")
             hint = f" Check the key, and that the plan is {plan} with full history."
         raise SharadarError(
             f"Sharadar refused the '{table}' download (HTTP {error.code}). "
             f"{_scrub(said, key)}{hint}".strip()
         ) from None
+    except http.client.HTTPException:
+        # The connection closed before the answer was complete. Python reports
+        # that as an IncompleteRead, which is not an OSError.
+        raise _cut_off(table) from None
     except (urllib.error.URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         raise SharadarError(
@@ -243,23 +321,34 @@ def download_table(table: str, key: str, directory: Path, *, opener=None) -> Pat
     Sharadar answers a request for a whole table with a redirect to a zipped
     CSV (https://sharadar.com/docs/bulk). It needs the key of a paid plan. The
     file is written under a temporary name and renamed when complete, so a
-    download that is cut off never leaves something that looks finished.
+    download that is cut off never leaves something that looks finished, and
+    an older finished file stays as it was.
     """
     directory.mkdir(parents=True, exist_ok=True)
     part = directory / f"{table}.part"
     try:
+        written, shown = 0, 0
         with _response(table, key, {"years": "full"}, opener) as response, part.open("wb") as out:
-            written, shown = 0, 0
+            expected = _stated_length(response)
             while block := response.read(1024 * 1024):
                 out.write(block)
                 written += len(block)
                 if written - shown >= _PROGRESS_BYTES:
                     shown = written
                     print(f"  {table}: {written / 1e6:,.0f} MB", flush=True)
+        # A connection that is closed early ends the reading above without an
+        # error, like the end of the file. The size the server gave tells them apart.
+        if expected is not None and written < expected:
+            raise _cut_off(table, f" after {written:,} of {expected:,} bytes")
         if zipfile.is_zipfile(part):
             return _keep(part, directory / f"{table}.csv.zip")
         with part.open("rb") as handle:
-            head = handle.read(300).decode("utf-8", "replace")
+            start = handle.read(300)
+        if start.startswith(b"PK\x03\x04"):
+            # It begins as a zip file and has no end: the same, from a server
+            # that gave no size.
+            raise _cut_off(table)
+        head = start.decode("utf-8", "replace")
         first_line = head.strip().splitlines()[0].lower() if head.strip() else ""
         if "ticker" not in first_line:
             raise SharadarError(
@@ -362,6 +451,17 @@ _TEXT_COLUMNS = frozenset(
         "datekey",
         "reportperiod",
         "calendardate",
+        # The events and insiders tables, and the industry of a company.
+        "eventcodes",
+        "ownername",
+        "isdirector",
+        "isofficer",
+        "transactiondate",
+        "securityadcode",
+        "transactioncode",
+        "siccode",
+        "sector",
+        "famaindustry",
     }
 )
 
@@ -488,6 +588,53 @@ def month_end_positions(calendar: pd.DatetimeIndex) -> np.ndarray:
     return np.flatnonzero(months[1:] != months[:-1])
 
 
+def _rank_month_ends(
+    dollar_volume: pd.DataFrame, window: int, min_days: int, alive_days: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The month-end rankings: their positions in the calendar, and what each ranks on.
+
+    The second value has one row per ranking and one column per ticker: the
+    ticker's median dollar volume over the ``window`` days up to the ranking
+    day, NaN for a ticker that is not ranked that month.
+    """
+    values = dollar_volume.to_numpy(dtype="float32")
+    ends = month_end_positions(dollar_volume.index)
+    medians = np.full((len(ends), values.shape[1]), np.nan)
+    for k, end in enumerate(ends):
+        block = values[max(0, end - window + 1) : end + 1]
+        present = np.isfinite(block)
+        ranked = (present.sum(axis=0) >= min_days) & present[-alive_days:].any(axis=0)
+        if ranked.any():
+            medians[k, ranked] = np.nanmedian(block[:, ranked], axis=0)
+    return ends, medians
+
+
+def _lists(
+    ends: np.ndarray, medians: np.ndarray, n_days: int, size: int, watchlist: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``member`` and ``in_view`` of ``point_in_time_universe``, as arrays."""
+    n_tickers = medians.shape[1]
+    member = np.zeros((n_days, n_tickers), dtype=bool)
+    in_view = np.zeros((n_days, n_tickers), dtype=bool)
+    seen = np.zeros(n_tickers, dtype=bool)
+    for k, end in enumerate(ends):
+        ranked = np.isfinite(medians[k])
+        if ranked.any():
+            median = np.where(ranked, medians[k], -np.inf)
+            # Stable sort: equal volumes are ordered by ticker, so a rebuild
+            # from the same files gives the same list.
+            rank = np.empty(n_tickers, dtype=np.int64)
+            rank[np.argsort(-median, kind="stable")] = np.arange(n_tickers)
+            seen |= ranked & (rank < watchlist)
+            top = ranked & (rank < size)
+        else:
+            top = np.zeros(n_tickers, dtype=bool)
+        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
+        member[end + 1 : until + 1] = top
+        in_view[end + 1 : until + 1] = seen
+    return member, in_view
+
+
 def point_in_time_universe(
     dollar_volume: pd.DataFrame,
     size: int,
@@ -515,35 +662,45 @@ def point_in_time_universe(
     """
     if not 1 <= size <= watchlist:
         raise ValueError(f"need 1 <= size <= watchlist, got size={size}, watchlist={watchlist}")
-    values = dollar_volume.to_numpy(dtype="float32")
-    n_days, n_tickers = values.shape
-    member = np.zeros((n_days, n_tickers), dtype=bool)
-    in_view = np.zeros((n_days, n_tickers), dtype=bool)
-    seen = np.zeros(n_tickers, dtype=bool)
-    ends = month_end_positions(dollar_volume.index)
-    for k, end in enumerate(ends):
-        block = values[max(0, end - window + 1) : end + 1]
-        present = np.isfinite(block)
-        ranked = (present.sum(axis=0) >= min_days) & present[-alive_days:].any(axis=0)
-        if ranked.any():
-            median = np.full(n_tickers, -np.inf)
-            median[ranked] = np.nanmedian(block[:, ranked], axis=0)
-            # Stable sort: equal volumes are ordered by ticker, so a rebuild
-            # from the same files gives the same list.
-            rank = np.empty(n_tickers, dtype=np.int64)
-            rank[np.argsort(-median, kind="stable")] = np.arange(n_tickers)
-            seen |= ranked & (rank < watchlist)
-            top = ranked & (rank < size)
-        else:
-            top = np.zeros(n_tickers, dtype=bool)
-        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
-        member[end + 1 : until + 1] = top
-        in_view[end + 1 : until + 1] = seen
+    ends, medians = _rank_month_ends(dollar_volume, window, min_days, alive_days)
+    member, in_view = _lists(ends, medians, len(dollar_volume), size, watchlist)
 
     def frame(table: np.ndarray) -> pd.DataFrame:
         return pd.DataFrame(table, index=dollar_volume.index, columns=dollar_volume.columns)
 
     return frame(member), frame(in_view)
+
+
+def ranked_dollar_volume(
+    dollar_volume: pd.DataFrame,
+    *,
+    window: int = RANK_WINDOW,
+    min_days: int = RANK_MIN_DAYS,
+    alive_days: int = ALIVE_DAYS,
+) -> pd.DataFrame:
+    """How much each ticker is traded, as it was known on each day: dates x tickers.
+
+    The value on a day is the number the last ranking before it used: the
+    ticker's median daily dollar volume over the ``window`` days up to the
+    last trading day of the month before (see ``point_in_time_universe``). So
+    it is the same all month and depends only on data dated before the day.
+    NaN where the ticker was not ranked that month, and before the first
+    ranking.
+    """
+    ends, medians = _rank_month_ends(dollar_volume, window, min_days, alive_days)
+    return _spread_over_days(ends, medians, dollar_volume.index, dollar_volume.columns)
+
+
+def _spread_over_days(
+    ends: np.ndarray, medians: np.ndarray, calendar: pd.DatetimeIndex, tickers: pd.Index
+) -> pd.DataFrame:
+    """The rankings' medians as a dates x tickers table: each day has its last ranking's."""
+    n_days = len(calendar)
+    table = np.full((n_days, len(tickers)), np.nan, dtype="float32")
+    for k, end in enumerate(ends):
+        until = ends[k + 1] if k + 1 < len(ends) else n_days - 1
+        table[end + 1 : until + 1] = medians[k]
+    return pd.DataFrame(table, index=calendar, columns=tickers)
 
 
 # --- the price panel ------------------------------------------------------------
@@ -554,6 +711,8 @@ def read_bars(
     start: pd.Timestamp,
     *,
     split_close: bool = False,
+    known_volume: pd.DataFrame | None = None,
+    dividend_adjusted_volume: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
     """Adjusted daily bars of every (day, ticker) that is in view, from ``start`` on.
 
@@ -561,12 +720,23 @@ def read_bars(
     ``in_universe``, and counts of the rows that were repaired or dropped.
     With ``split_close`` the table has one more column, ``SPLIT_CLOSE``: the
     close adjusted for splits only, which the financials need and the cache
-    does not store.
+    does not store. With ``known_volume`` (the table of
+    ``ranked_dollar_volume``, on the days of ``in_view`` and with a column for
+    every ticker that is ever in view) it has the column ``dollar_volume``.
+
+    Volume is divided by the factor the prices are multiplied by, so that
+    close x volume is the dollars traded. ``dividend_adjusted_volume=False``
+    gives the volume of earlier versions, adjusted for splits only; it is
+    there to rebuild a cache those versions wrote.
     """
     calendar = in_view.index
     kept = in_view.columns[in_view.to_numpy().any(axis=0)]
     in_view_at = in_view[kept].to_numpy()
     member_at = member[kept].to_numpy()
+    if known_volume is not None:
+        if not known_volume.index.equals(calendar) or kept.difference(known_volume.columns).size:
+            raise ValueError("known_volume must cover the days and tickers of the stock list")
+        volume_at = known_volume.reindex(columns=kept).to_numpy()
     start_day = np.datetime64(pd.Timestamp(start).date(), "D")
     notes = {"rows_without_price": 0, "rows_off_calendar": 0, "open_high_low_filled": 0}
     pieces = []
@@ -599,8 +769,16 @@ def read_bars(
             notes["open_high_low_filled"] += int(unusable.sum())
             bars[name] = np.where(unusable, adjusted, value)
         bars["close"] = adjusted
-        bars["volume"] = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
+        shares = np.nan_to_num(_numbers(chunk["volume"]), nan=0.0).clip(min=0.0)
+        if dividend_adjusted_volume:
+            # The inverse of the price factor: close x volume stays the day's
+            # true dollars, whatever the stock paid out later.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                shares = np.where(priced, shares / factor, 0.0)
+        bars["volume"] = shares
         bars[store.UNIVERSE_COLUMN] = member_at[position, code]
+        if known_volume is not None:
+            bars[store.DOLLAR_VOLUME_COLUMN] = volume_at[position, code].astype("float64")
         if split_close:
             bars[SPLIT_CLOSE] = close.astype("float32")
         piece = pd.DataFrame(bars)
@@ -638,17 +816,19 @@ def add_delisting_bars(
 
     ``delistings`` has the columns date, ticker and action. A stock gets a
     bar when its last price is before the end of the data and an action named
-    in ``DELISTING_RETURNS`` is dated within ``DELISTING_MATCH_DAYS`` before
-    that last price, or after it. With several such actions the largest loss
-    counts. The bar is dated on the next trading day, is flat (open = high =
-    low = close), has no volume and is not tradable.
+    in ``DELISTING_RETURNS`` is dated within ``DELISTING_MATCH_DAYS`` of that
+    last price, before or after it. With several such actions the largest
+    loss counts. The bar is dated on the next trading day, is flat (open =
+    high = low = close), has no volume and is not tradable.
 
     Returns the prices with the bars added, and one row per added bar:
     ticker, last_bar, action, delisting_return, bar_date.
     """
     table_columns = ["ticker", "last_bar", "action", "delisting_return", "bar_date"]
+    has_volume = store.DOLLAR_VOLUME_COLUMN in prices.columns
+    carried = ["close", store.DOLLAR_VOLUME_COLUMN] if has_volume else ["close"]
     last = (
-        prices["close"]
+        prices[carried]
         .reset_index()
         .sort_values(["ticker", "date"])
         .groupby("ticker", sort=False)
@@ -657,8 +837,10 @@ def add_delisting_bars(
     )
     last = last[last["last_bar"] < calendar[-1]]
     ended = last.merge(delistings, on="ticker")
+    window = pd.Timedelta(days=DELISTING_MATCH_DAYS)
     ended = ended[
-        ended["date"] >= ended["last_bar"] - pd.Timedelta(days=DELISTING_MATCH_DAYS)
+        (ended["date"] >= ended["last_bar"] - window)
+        & (ended["date"] <= ended["last_bar"] + window)
     ].copy()
     if ended.empty:
         return prices, pd.DataFrame(columns=table_columns)
@@ -679,6 +861,11 @@ def add_delisting_bars(
             [pd.DatetimeIndex(ended["bar_date"]), ended["ticker"]], names=store.INDEX_NAMES
         ),
     )
+    if has_volume:
+        # What was known of the stock on its last real bar. The loss is in
+        # the bar's price; closing the position pays the stock's usual rate
+        # (referee/costs.py), as it does for a stock that just stops trading.
+        bars[store.DOLLAR_VOLUME_COLUMN] = ended[store.DOLLAR_VOLUME_COLUMN].to_numpy()
     # A helper column the prices may carry (``SPLIT_CLOSE``) is missing on these
     # bars. Same types on both sides, so that the missing column decides none.
     bars = bars.reindex(columns=prices.columns).astype(prices.dtypes.to_dict())
@@ -694,31 +881,58 @@ def build(
     watchlist: int | None = None,
     categories: tuple[str, ...] = CATEGORIES,
     split_close: bool = False,
+    dividend_adjusted_volume: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
     """Build the price panel from the downloaded files in ``directory``.
 
     Returns the long (date, ticker) table, ready for ``store.save_prices``,
     and a summary of how it was made. With ``split_close`` the table carries
     the helper column ``SPLIT_CLOSE`` (see ``read_bars``), to be taken off
-    before it is saved.
+    before it is saved. ``dividend_adjusted_volume=False`` builds the volume
+    as earlier versions did (see ``read_bars``).
     """
     start_stamp = pd.Timestamp(start)
-    watchlist = WATCHLIST_FACTOR * size if watchlist is None else watchlist
+    watchlist = size + WATCHLIST_EXTRA if watchlist is None else watchlist
     stocks = find_raw(directory, "stocks")
     tickers = eligible_tickers(find_raw(directory, "tickers"), categories)
     print(f"ranking {len(tickers):,} US common stocks by dollar volume ...", flush=True)
     volume = daily_dollar_volume(stocks, tickers, start_stamp - LEAD_IN)
     volume = volume.loc[trading_days(volume)]
-    member, in_view = point_in_time_universe(volume, size, watchlist)
+    if not 1 <= size <= watchlist:
+        raise ValueError(f"need 1 <= size <= watchlist, got size={size}, watchlist={watchlist}")
+    # One pass over the month ends gives the two lists and the dollar volume
+    # each ranking used, which is stored with the prices.
+    calendar, names = volume.index, volume.columns
+    ends, medians = _rank_month_ends(volume, RANK_WINDOW, RANK_MIN_DAYS, ALIVE_DAYS)
     del volume
+    lists = _lists(ends, medians, len(calendar), size, watchlist)
+    member, in_view = (pd.DataFrame(table, index=calendar, columns=names) for table in lists)
+    # Only for the tickers that are ever in view: a third of them, or fewer.
+    ever = lists[1].any(axis=0)
+    known_volume = _spread_over_days(ends, medians[:, ever], calendar, names[ever])
+    del medians, lists
     print("reading the prices of the stocks in view ...", flush=True)
-    prices, notes = read_bars(stocks, member, in_view, start_stamp, split_close=split_close)
-    calendar = member.index
+    prices, notes = read_bars(
+        stocks,
+        member,
+        in_view,
+        start_stamp,
+        split_close=split_close,
+        known_volume=known_volume,
+        dividend_adjusted_volume=dividend_adjusted_volume,
+    )
+    del known_volume
     delistings = read_delistings(find_raw(directory, "actions"), prices.index.unique("ticker"))
     prices, losses = add_delisting_bars(prices, delistings, calendar)
 
     dates = prices.index.get_level_values("date")
     tradable_per_day = prices[store.UNIVERSE_COLUMN].groupby(level="date").sum()
+    # How much the stocks on the list are traded, before the test period: per
+    # day the least and the middle one, then the median of those over the days.
+    on_list = prices.loc[
+        prices[store.UNIVERSE_COLUMN].to_numpy() & (dates < TEST_START), store.DOLLAR_VOLUME_COLUMN
+    ]
+    per_day = on_list.groupby(level="date").agg(["min", "median"]).median()
     # Details are given for the open period only, as in data/download.py: a
     # build must not show anyone what happened in the sealed test period.
     open_losses = losses[losses["bar_date"] < TEST_START]
@@ -733,6 +947,9 @@ def build(
         "tickers_before_test": int(prices[dates < TEST_START].index.unique("ticker").size),
         "tradable_per_day_median": float(tradable_per_day.median()),
         "tradable_per_day_min": int(tradable_per_day.min()),
+        "volume": VOLUME_BASIS if dividend_adjusted_volume else SPLIT_VOLUME_BASIS,
+        "dollar_volume_least_traded": _dollars(per_day["min"]),
+        "dollar_volume_middle": _dollars(per_day["median"]),
         "delisting_returns": dict(DELISTING_RETURNS),
         "final_losses_before_test": {
             action: sorted(group["ticker"])
@@ -741,6 +958,11 @@ def build(
         "repairs": notes,
     }
     return prices, summary
+
+
+def _dollars(value) -> float | None:
+    """A dollar amount for meta.json: a plain number, or None when there is none."""
+    return float(value) if np.isfinite(value) else None
 
 
 # --- company financials ---------------------------------------------------------
@@ -988,10 +1210,10 @@ def same_prices(built: pd.DataFrame, cached: pd.DataFrame) -> bool:
     )
 
 
-def _add_to_meta(directory: Path, summary: dict) -> None:
-    """Record the financials in meta.json, next to what it says about the prices."""
+def add_to_meta(directory: Path, summary: dict, key: str = "fundamentals") -> None:
+    """Record a table built next to the prices in meta.json, under ``key``."""
     meta = store.read_meta(directory)
-    meta["fundamentals"] = {
+    meta[key] = {
         "built_at_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
         **summary,
     }
@@ -1009,33 +1231,145 @@ def _download_fundamentals(raw: Path) -> bool:
     return True
 
 
-def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
-    """Add the financials to the cache in ``directory`` without changing its prices."""
+# A table's file written more than this many days before the price file was
+# not downloaded with it.
+OLDER_FILE_DAYS = 1.0
+
+
+def _raw_dir_flag(raw: Path | None) -> str:
+    """The --raw-dir a printed command needs, or "" for the default folder.
+
+    In quotes when the path has a space in it, as a Windows user folder may.
+    """
+    if raw is None or raw.resolve() == raw_dir().resolve():
+        return ""
+    return f' --raw-dir "{raw}"' if " " in str(raw) else f" --raw-dir {raw}"
+
+
+def older_file_notice(raw: Path, table: str, refresh: str) -> str | None:
+    """What to say when the file of ``table`` was downloaded well before the price file.
+
+    A build joins whatever files are in the folder, and a table is downloaded
+    only when its flag is given. So after a download of the prices alone, the
+    table built next to them is made from the older file, and without this
+    nothing would say so. ``refresh`` is the flag that downloads the table
+    again. None when the files are of the same download, or one is missing.
+    """
+    try:
+        newer = find_raw(raw, PRICE_TABLE).stat().st_mtime - find_raw(raw, table).stat().st_mtime
+    except (SharadarError, OSError):
+        return None
+    days = newer / 86400
+    if days <= OLDER_FILE_DAYS:
+        return None
+    age = "a day" if round(days) <= 1 else f"{round(days)} days"
+    folder = _raw_dir_flag(raw)
+    return (
+        f"NOTE: the '{table}' file in {raw} was downloaded {age} before the price file, and "
+        "not again since. What is built from it has nothing that was filed after that "
+        "download, so its latest rows show older reports than the prices next to them. To "
+        f"download the table again and build from it: python -m data.sharadar {refresh}{folder}"
+    )
+
+
+def is_sharadar_cache(directory: Path) -> bool:
+    """Whether ``directory`` holds a price cache built by this module, with how it was built."""
     meta = store.read_meta(directory)
     settings = [meta.get(name) for name in ("start", "universe_size", "watchlist_size")]
-    if (
-        not str(meta.get("source", "")).startswith(SOURCE)
-        or not (directory / store.PRICES_FILE).is_file()
-        or any(value is None for value in settings)
-    ):
+    return (
+        str(meta.get("source", "")).startswith(SOURCE)
+        and (directory / store.PRICES_FILE).is_file()
+        and all(value is not None for value in settings)
+    )
+
+
+def rebuild_command(meta: dict, insist: str = "", raw: Path | None = None) -> str:
+    """The command that builds everything again with the stock list the cache has.
+
+    ``meta`` is the cache's meta.json, which records the start, the size and
+    the watchlist it was built with: without them the command would build the
+    default list, which for a cache made with other values is another set of
+    stocks. ``insist`` is the flag of the table that was being added
+    (``--fundamentals``, ``--events``), so that the way out builds that table
+    too or says why not. ``raw`` is the folder of the downloaded files, when
+    it is known.
+    """
+    flag = f" {insist}" if insist else ""
+    # A cache that begins on another day than the default is another dataset.
+    start = str(meta.get("start") or DEFAULT_START)[:10]
+    since = "" if start == DEFAULT_START else f" --start {start}"
+    return (
+        f"`python -m data.sharadar --skip-download{flag}{since} --size "
+        f"{meta.get('universe_size')} --watchlist {meta.get('watchlist_size')}{_raw_dir_flag(raw)}`"
+    )
+
+
+def unfinished_volume_cache(directory: Path, insist: str = "") -> bool:
+    """Whether the cache has `dollar_volume` without the marker that its volume fits its prices.
+
+    Such a cache was built by an unfinished version of this loader: on it,
+    ``close * volume / dollar_volume`` shows which stocks paid dividends
+    later. Nothing is added to it. Says so, with what to do, when true.
+    """
+    if not store.has_dollar_volume(directory) or store.volume_matches_prices(directory):
+        return False
+    meta = store.read_meta(directory)
+    print(
+        f"The price cache in {directory} has a `dollar_volume` column but does not say "
+        "that its volume goes with its prices: it was built by an unfinished version of "
+        "this loader and should not be used. Build it again from the files you have: "
+        f"{rebuild_command(meta, insist)}.",
+        file=sys.stderr,
+    )
+    return True
+
+
+def rebuild_cached_prices(
+    raw: Path, directory: Path, *, split_close: bool = False, insist: str = ""
+) -> pd.DataFrame | None:
+    """The whole price panel of the cache in ``directory``, built again from the files in ``raw``.
+
+    A table that goes next to the prices (financials, company events) needs
+    one row per price row, the sealed test period included, and the sealed
+    file is not read for that. So the panel is built again in memory, the way
+    meta.json says the cache was built, and compared with the cache: the open
+    period row by row, the sealed period by the row count and the last day
+    recorded at the time. The prices on disk are not touched.
+
+    Returns the panel as ``build`` gives it (with the ``SPLIT_CLOSE`` helper
+    column when asked). Returns None, with the reason printed, when
+    ``directory`` holds no Sharadar cache, or when the files in ``raw`` no
+    longer give the prices that are in it. ``insist`` is the flag of the
+    table being added, for the command the message proposes.
+    """
+    if not is_sharadar_cache(directory):
         print(
-            f"There is no Sharadar price cache in {directory} to add the financials to. Build "
-            "prices and financials together: `python -m data.sharadar --fundamentals`.",
+            f"There is no Sharadar price cache in {directory} to add to. Build the prices "
+            "first, or together with what you want to add: `python -m data.sharadar "
+            "--fundamentals` or `python -m data.sharadar --events`.",
             file=sys.stderr,
         )
-        return 2
-    if download and not _download_fundamentals(raw):
-        return 2
-    print("building the prices again in memory, to line the financials up with them ...")
+        return None
+    if unfinished_volume_cache(directory, insist):
+        return None
+    meta = store.read_meta(directory)
     prices, rebuilt = build(
         raw,
         start=str(meta["start"]),
         size=int(meta["universe_size"]),
         watchlist=int(meta["watchlist_size"]),
         categories=tuple(meta.get("categories") or CATEGORIES),
-        split_close=True,
+        split_close=split_close,
+        # A cache built before `dollar_volume` existed has volume on the old
+        # basis (split-adjusted only), and is rebuilt the way it was made.
+        dividend_adjusted_volume=meta.get("volume") == VOLUME_BASIS,
     )
-    split_close = prices.pop(SPLIT_CLOSE)
+    cached = store.read_open_prices()
+    helper = [SPLIT_CLOSE] if split_close else []
+    # A cache written before a column existed (`dollar_volume`, say) is still
+    # the same prices, and what is added does not use such a column.
+    newer = [name for name in prices.columns if name not in cached.columns and name not in helper]
+    compared = prices.drop(columns=[*newer, *helper])
     before_test = prices.index.get_level_values("date") < TEST_START
     # The open period is compared row by row. The sealed period is not read
     # here; the row count and the last day recorded when the cache was built
@@ -1043,21 +1377,43 @@ def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
     same_shape = all(
         meta.get(name) in (None, rebuilt[name]) for name in ("rows", "first_date", "last_date")
     )
-    if not same_shape or not same_prices(prices[before_test], store.read_open_prices()):
+    if not same_shape or not same_prices(compared[before_test], cached):
         print(
             f"The price files in {raw} do not give the prices that are in the cache: they "
-            "were downloaded again, or changed, since the cache was built. The financials "
+            "were downloaded again, or changed, since the cache was built. What is added "
             "must line up with the prices row for row, so nothing was written.\n"
-            "To build both from the files you have now: `python -m data.sharadar "
-            "--skip-download --fundamentals`. That gives a new dataset: results made on the "
-            "old cache are kept, and ranked apart from new ones.",
+            "To build everything from the files you have now, with the list as it is in the "
+            f"cache: {rebuild_command(meta, insist, raw)}. Financials and company events are built "
+            "with the prices whenever their files are there. That gives a new dataset: "
+            "results made on the old cache are kept, and ranked apart from new ones.",
             file=sys.stderr,
         )
+        return None
+    return prices.drop(columns=newer)
+
+
+def add_fundamentals(raw: Path, directory: Path, *, download: bool) -> int:
+    """Add the financials to the cache in ``directory`` without changing its prices."""
+    if not is_sharadar_cache(directory):
+        rebuild_cached_prices(raw, directory)  # says why not
         return 2
+    if unfinished_volume_cache(directory, "--fundamentals"):
+        return 2
+    if download and not _download_fundamentals(raw):
+        return 2
+    print("building the prices again in memory, to line the financials up with them ...")
+    prices = rebuild_cached_prices(raw, directory, split_close=True, insist="--fundamentals")
+    if prices is None:
+        return 2
+    split_close = prices.pop(SPLIT_CLOSE)
     panel, summary = build_fundamentals(raw, prices, split_close)
     store.save_fundamentals(panel, directory)
-    _add_to_meta(directory, summary)
+    add_to_meta(directory, summary)
     print(format_fundamentals_summary(summary))
+    # Only with --skip-download: otherwise the file was downloaded just now.
+    notice = older_file_notice(raw, FUNDAMENTALS_TABLE, "--add-fundamentals")
+    if notice:
+        print(notice)
     print(f"saved to {directory}. The prices were not changed.")
     return 0
 
@@ -1090,6 +1446,12 @@ def format_summary(summary: dict, max_names: int = 12) -> str:
         f"tradable stocks per day: median {summary['tradable_per_day_median']:.0f}, "
         f"fewest {summary['tradable_per_day_min']}",
     ]
+    least, middle = summary["dollar_volume_least_traded"], summary["dollar_volume_middle"]
+    if least is not None and middle is not None:
+        lines.append(
+            f"dollars traded a day, on a typical day before the test period: ${least:,.0f} for "
+            f"the least traded stock on the list, ${middle:,.0f} for the one in the middle"
+        )
     for action, names in summary["final_losses_before_test"].items():
         shown = ", ".join(names[:max_names]) + (", ..." if len(names) > max_names else "")
         lines.append(
@@ -1110,13 +1472,16 @@ def main(argv=None) -> int:
         "--start", default=DEFAULT_START, help=f"first date (default {DEFAULT_START})"
     )
     parser.add_argument(
-        "--size", type=int, default=DEFAULT_SIZE, help=f"tradable stocks (default {DEFAULT_SIZE})"
+        "--size",
+        type=int,
+        default=DEFAULT_SIZE,
+        help=f"tradable stocks (default {DEFAULT_SIZE:,}; 500 is the list of earlier versions)",
     )
     parser.add_argument(
         "--watchlist",
         type=int,
         default=None,
-        help=f"stocks kept in view for their history (default {WATCHLIST_FACTOR} x size)",
+        help=f"stocks kept in view for their history (default size + {WATCHLIST_EXTRA})",
     )
     parser.add_argument(
         "--raw-dir", type=Path, default=None, help="where the downloaded files are kept"
@@ -1138,15 +1503,35 @@ def main(argv=None) -> int:
         help="download only the fundamentals table and add the company financials to the "
         "cache that is there. The prices are not downloaded again and do not change",
     )
+    parser.add_argument(
+        "--events",
+        action="store_true",
+        help="also download the events and insiders tables (Bundle plan) and build the "
+        "company events and insider trades with the prices",
+    )
+    parser.add_argument(
+        "--add-events",
+        action="store_true",
+        help="download only the events and insiders tables and add the company events to the "
+        "cache that is there. The prices are not downloaded again and do not change",
+    )
     args = parser.parse_args(argv)
     if args.size < 1 or (args.watchlist is not None and args.watchlist < args.size):
         parser.error("--size must be at least 1 and --watchlist at least --size")
     raw = raw_dir() if args.raw_dir is None else args.raw_dir
     directory = store.data_dir()
 
-    if args.add_fundamentals:
+    # Imported here: it builds on this module.
+    from data import sharadar_events
+
+    if args.add_fundamentals or args.add_events:
         try:
-            return add_fundamentals(raw, directory, download=not args.skip_download)
+            # Both at once: the tables are downloaded once more for the second, never the prices.
+            if args.add_fundamentals:
+                code = add_fundamentals(raw, directory, download=not args.skip_download)
+                if code or not args.add_events:
+                    return code
+            return sharadar_events.add_events(raw, directory, download=not args.skip_download)
         except SharadarError as error:
             print(error, file=sys.stderr)
             return 2
@@ -1159,9 +1544,10 @@ def main(argv=None) -> int:
                 return 2
             print("downloading the ticker list from Sharadar ...", flush=True)
             download_tickers(key, raw)
-            # The fundamentals table before the large price table, so that a
-            # plan without it fails early.
+            # The fundamentals, events and insiders tables before the large
+            # price table, so that a plan without them fails early.
             extra = (FUNDAMENTALS_TABLE,) if args.fundamentals else ()
+            extra += sharadar_events.TABLES if args.events else ()
             for table in (WHOLE_TABLES[0], *extra, *WHOLE_TABLES[1:]):
                 print(f"downloading the '{table}' table from Sharadar ...", flush=True)
                 download_table(table, key, raw)
@@ -1189,6 +1575,18 @@ def main(argv=None) -> int:
                 # Nobody asked for financials in this run: a file that cannot be
                 # read must not stand between the user and their prices.
                 skipped = error
+        # The same for the company events: built whenever their files are there.
+        events_panel, events_skipped = None, None
+        if args.events or all(has_raw(raw, table) for table in sharadar_events.TABLES):
+            try:
+                events_panel, events_summary = sharadar_events.build_events(raw, prices)
+            except SharadarError as error:
+                if args.events:
+                    raise SharadarError(
+                        f"{error}\nNothing was written. To build the prices without the "
+                        "company events, run the command again without --events."
+                    ) from error
+                events_skipped = error
     except SharadarError as error:
         print(error, file=sys.stderr)
         return 2
@@ -1199,6 +1597,8 @@ def main(argv=None) -> int:
     report = check_prices(prices)
     # Financials belong to one set of prices: the old ones go before the new prices come.
     removed = store.remove_fundamentals(directory)
+    removed_events = store.remove_events(directory)
+    removed_announcements = store.remove_announcements(directory)
     store.save_prices(prices, directory)
     _write_meta(summary, bool(report["ok"]), directory)
 
@@ -1207,8 +1607,14 @@ def main(argv=None) -> int:
     print(format_report(open_report))
     if panel is not None:
         store.save_fundamentals(panel, directory)
-        _add_to_meta(directory, fundamentals_summary)
+        add_to_meta(directory, fundamentals_summary)
         print(format_fundamentals_summary(fundamentals_summary))
+        # The events and insiders files need no such notice: their build
+        # warns from their content whenever they end too early for the last
+        # day of the prices (``sharadar_events.format_events_summary``).
+        notice = older_file_notice(raw, FUNDAMENTALS_TABLE, "--add-fundamentals")
+        if notice:
+            print(notice)
     elif skipped is not None:
         print(f"The company financials were NOT built: {skipped}")
         print("The prices are complete without them.")
@@ -1218,6 +1624,28 @@ def main(argv=None) -> int:
         print(
             "The company financials that were in the cache were built for the old prices and "
             "were removed. To have them again: `python -m data.sharadar --add-fundamentals`."
+        )
+    if events_panel is not None:
+        store.save_events(events_panel, directory)
+        add_to_meta(directory, events_summary, "events")
+        print(sharadar_events.format_events_summary(events_summary))
+    elif events_skipped is not None:
+        print(f"The company events were NOT built: {events_skipped}")
+        print("The prices are complete without them.")
+        if removed_events:
+            print(
+                "The company events that were in the cache, built for the old prices, were removed."
+            )
+    elif removed_events:
+        print(
+            "The company events that were in the cache were built for the old prices and "
+            "were removed. To have them again: `python -m data.sharadar --add-events`."
+        )
+    if removed_announcements:
+        print(
+            "The announcement scores that were in the cache were built for the old prices and "
+            "were removed. The downloaded texts and their scores are kept: `python -m "
+            "data.edgar` fetches what the new prices need, then `python -m data.edgar --build`."
         )
     print(f"saved to {directory}")
     if open_report["ok"] and not report["ok"]:
@@ -1232,4 +1660,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the imported module, not this copy of it: data.sharadar_events
+    # imports data.sharadar, and an error it raises must be the SharadarError
+    # that ``main`` catches.
+    from data.sharadar import main as _main
+
+    sys.exit(_main())

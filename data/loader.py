@@ -1,6 +1,6 @@
-"""Load cached prices, and company financials when the cache has them.
+"""Load cached prices, and the financials, events and announcement scores a cache may hold.
 
-This is the only way research code should read either.
+This is the only way research code should read any of them.
 """
 
 from __future__ import annotations
@@ -24,6 +24,15 @@ def load_prices(tickers=None, start=None, end=None, *, include_test: bool = Fals
     into view, which is decided from data before that day, and they include
     days on which it may not be traded. Use ``tradable`` to get the flag as a
     table.
+
+    Such a cache may also have a ``dollar_volume`` column: the median dollars
+    of the stock traded per day over the year before the last month end. It
+    is the number the stock list is ranked on, it is fixed for the month and
+    it uses only earlier data. It is missing only in a month after the stock
+    was suspended or hardly traded (a stock that is too new to be ranked has
+    no rows yet). The referee's trading costs depend on it
+    (referee/costs.py). In such a cache close x volume is the dollars traded
+    on the day: volume is adjusted by the inverse of the price adjustment.
 
     Parameters
     ----------
@@ -67,6 +76,79 @@ def load_fundamentals(
         start,
         end,
         include_test,
+    )
+
+
+def load_events(tickers=None, start=None, end=None, *, include_test: bool = False) -> pd.DataFrame:
+    """Return company events and insider trades as known on each day, indexed by (date, ticker).
+
+    One row per row of ``load_prices``, with the columns described in
+    ``data.events.COLUMNS``. A row dated t counts only filings made before
+    t, so it can be used like a price of that day. The arguments, and the
+    seal on the test period, are those of ``load_prices``. Raises
+    ``FileNotFoundError`` when the cache has no company events.
+    """
+    return _select(
+        store.read_open_events,
+        lambda: store.read_sealed_events("load test-period company events"),
+        tickers,
+        start,
+        end,
+        include_test,
+    )
+
+
+def load_announcements(
+    tickers=None, start=None, end=None, *, include_test: bool = False
+) -> pd.DataFrame:
+    """Return the scores of company announcements known on each day, indexed by (date, ticker).
+
+    One row per row of ``load_prices``, with the columns of
+    ``data.announcements.COLUMNS`` for the kinds that were scored. A row
+    dated t knows only of announcements filed with the SEC before t. The
+    scores were made by a language model that may know what happened later:
+    read ``data.announcements`` on what that means for a backtest. The
+    arguments, and the seal on the test period, are those of ``load_prices``.
+    Raises ``FileNotFoundError`` when the cache has no announcement scores.
+    """
+    return _select(
+        store.read_open_announcements,
+        lambda: store.read_sealed_announcements("load test-period announcements"),
+        tickers,
+        start,
+        end,
+        include_test,
+    )
+
+
+# The tables ``load_recent`` can read, with the function that reads the open part of each.
+_OPEN_READERS = {
+    "prices": store.read_open_prices,
+    "fundamentals": store.read_open_fundamentals,
+    "events": store.read_open_events,
+    "announcements": store.read_open_announcements,
+}
+RECENT_TABLES = tuple(_OPEN_READERS)
+
+
+def load_recent(table: str = "prices", tickers=None, start=None) -> pd.DataFrame:
+    """A cached table up to its latest day, test period included, as inputs for predictions.
+
+    ``table`` is one of ``RECENT_TABLES``; the result has the shape the
+    table's own loader returns (``load_prices`` and so on), and runs from
+    ``start`` to the last day in the cache.
+
+    This is not a way to score anything. It exists for one use: a model that
+    is followed day by day (``agent/predict.py``) must see the latest prices
+    to say what it would hold next, and they lie in the sealed test period.
+    The rows of that period are read through ``store.read_sealed_inputs``,
+    which leaves the seal in place and writes every read to the access log.
+    Research code uses ``load_prices``, which never returns them.
+    """
+    if table not in _OPEN_READERS:
+        raise ValueError(f"table must be one of {RECENT_TABLES}, got {table!r}")
+    return _select(
+        _OPEN_READERS[table], lambda: store.read_sealed_inputs(table), tickers, start, None, True
     )
 
 

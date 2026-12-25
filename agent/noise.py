@@ -55,13 +55,20 @@ def expected_best_of(n_tries: int) -> float:
     return float((integrand[:-1] + integrand[1:]).sum() * step / 2.0)
 
 
-def luck_allowance(n_tries: int, n_days: int | None) -> float | None:
+def luck_allowance(n_tries: int, n_days: int | None, error: float | None = None) -> float | None:
     """Sharpe by which the best of ``n_tries`` no-edge strategies beats the typical one.
 
     A lead smaller than this, over the baseline or over the other tries, is
     what luck alone produces.
+
+    ``error`` is the standard error of one try's lead, when it is known
+    better than from the day count: buy-only books all move with the market,
+    so their Sharpe ratios differ from the market's, and from each other's,
+    by far less than the Sharpe ratios of unrelated strategies do. The paired
+    test of a run against the baseline measures that error.
     """
-    error = sharpe_standard_error(n_days or 0)
     if error is None:
+        error = sharpe_standard_error(n_days or 0)
+    if error is None or not error > 0:
         return None
     return expected_best_of(n_tries) * error

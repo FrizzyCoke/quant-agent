@@ -17,17 +17,36 @@ import anyio
 import numpy as np
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from .blend import (
+    asked_for_text,
+    check_lines,
+    composition_lines,
+    is_blend,
+    make_blend,
+)
+from .blendmath import (
+    DEFAULT_MAX_CORRELATION,
+    MAX_MEMBERS,
+    MIN_MEMBERS,
+    NORMALISE_CHOICES,
+    SELECT_CHOICES,
+    WEIGHT_CHOICES,
+    parse_recipe,
+)
+from .book import baseline_label, is_market, rules_text
 from .config import MAX_HORIZON, MCP_SERVER, MODEL_CHOICES, TARGET_CHOICES
 from .interfaces import BackendError, SealedTestError
 from .library import earlier_search
 from .modelspec import ALLOWED_PARAMS
 from .noise import luck_allowance
-from .paired import lead_test
+from .paired import lead_test, typical_lead_error
 from .periods import summary_lines
 from .research_log import RunRecord, latest_baseline, on_data, ranked, summarize
 from .runner import UNIVERSE_COLUMN, hide_tickers
 from .session import Session
 from .strategy_check import StrategyError
+from .traderules import apply_rules, book_lines, same_scores_lines
+from .traderules import schema as trade_rules_schema
 from .training import (
     MAX_SMOOTH_HALFLIFE,
     RequestError,
@@ -40,6 +59,7 @@ from .training import (
 MAX_NOTE_CHARS = 2000
 VERDICTS = ("supported", "refuted", "inconclusive")
 MAX_PREVIEW_ROWS = 20
+DOLLAR_VOLUME_COLUMN = "dollar_volume"  # as in data/store.py
 
 LOAD_DATA_SCHEMA = {
     "type": "object",
@@ -122,6 +142,82 @@ EVALUATE_SCHEMA = {
         "run_id": {"type": "string", "description": "A run id returned by train_model, e.g. r003."}
     },
     "required": ["run_id"],
+    "additionalProperties": False,
+}
+
+BLEND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "members": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": MIN_MEMBERS,
+            "maxItems": MAX_MEMBERS,
+            "description": (
+                "The pool: run ids of runs you have trained, e.g. ['r003', 'r007', 'r009']. "
+                "Not blends."
+            ),
+        },
+        "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                "Keep only the best k of the pool. The harness picks them again before each "
+                "period, from the periods before it. Omit to keep every member."
+            ),
+        },
+        "select_by": {
+            "type": "string",
+            "enum": list(SELECT_CHOICES),
+            "description": (
+                "With top_k, what ranks the pool: the mean of a member's Sharpe over earlier "
+                "periods (mean, default), or that mean less its standard deviation across "
+                "them (mean_minus_std), which prefers a member that did evenly."
+            ),
+        },
+        "max_correlation": {
+            "type": "number",
+            "description": (
+                "With top_k: a member whose daily returns correlate above this with one "
+                f"already kept is passed over. Default {DEFAULT_MAX_CORRELATION}; 1 turns it off."
+            ),
+        },
+        "weights": {
+            "anyOf": [
+                {"type": "string", "enum": list(WEIGHT_CHOICES)},
+                {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+            ],
+            "description": (
+                "equal (default): every kept member the same. fit: weights fitted before each "
+                "period to the kept members' daily returns in earlier periods, none negative, "
+                "pulled half-way to equal. Or an object giving your own weight for each "
+                "member, e.g. {'r003': 2, 'r007': 1}; each needs at least half of an equal "
+                "share, and a run you do not want is left out of members."
+            ),
+        },
+        "normalise": {
+            "type": "string",
+            "enum": list(NORMALISE_CHOICES),
+            "description": (
+                "How each member's scores are put on one scale, day by day, before they are "
+                "averaged: rank (default) or zscore."
+            ),
+        },
+        "smooth_halflife": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": MAX_SMOOTH_HALFLIFE,
+            "description": (
+                "Half-life in days of an exponential average applied to the blended scores "
+                "of each ticker. 0 (default) means none. The members keep their own smoothing."
+            ),
+        },
+        "hypothesis": {
+            "type": "string",
+            "description": "One or two sentences: why these members, and what you expect.",
+        },
+    },
+    "required": ["members", "hypothesis"],
     "additionalProperties": False,
 }
 
@@ -235,6 +331,10 @@ class ResearchTools:
     def _budget(self) -> str:
         return "\n" + self.session.budget.status_line()
 
+    def busy(self) -> bool:
+        """Whether a training run or a scoring is in flight right now."""
+        return self._lock.locked()
+
     async def _guarded(self, work: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
         """Turn expected failures into error results the LLM can read."""
         try:
@@ -284,14 +384,14 @@ class ResearchTools:
         view_dates = view.index.get_level_values("date")
         n_tickers = view.index.get_level_values("ticker").nunique()
         daily = view["close"].groupby(level="ticker").pct_change()
-        # The company financials, when the session has them, are described
-        # in a block of their own below.
-        financials = [
-            col
-            for col in view.columns
-            if session.config.fundamentals and col in backend.fundamentals_columns
+        # The groups of columns the session has besides the prices (company
+        # financials, company events) are described in blocks of their own below.
+        groups = [
+            (group, [col for col in view.columns if col in group.columns])
+            for group in session.column_groups()
         ]
-        price_columns = [col for col in view.columns if col not in financials]
+        added = {col for _, columns in groups for col in columns}
+        price_columns = [col for col in view.columns if col not in added]
         missing = {col: int(view[col].isna().sum()) for col in price_columns}
         lines = [
             f"Source: {backend.name}",
@@ -331,20 +431,35 @@ class ResearchTools:
                 "scores, tradable rows only, and a ticker has no rows before it first came "
                 "into view or after it stopped trading."
             )
-        if financials:
-            tradable = view
+        if DOLLAR_VOLUME_COLUMN in view.columns:
+            traded = view[DOLLAR_VOLUME_COLUMN]
             if UNIVERSE_COLUMN in view.columns:
-                tradable = view[view[UNIVERSE_COLUMN].astype(bool)]
-            filled = tradable[financials].notna().mean() if len(tradable) else {}
+                traded = traded[view[UNIVERSE_COLUMN].astype(bool)]
+            low, middle = traded.quantile(0.05), traded.median()
+            costs = backend.cost_note or "the referee charges more for thinly traded stocks"
             lines.append(
-                f"Company financials: {len(financials)} more columns on the same rows. "
-                f"{backend.fundamentals_rule}. Source: {backend.fundamentals_source.rstrip('.')}. "
-                "Money is in US dollars. Each column, with the share of tradable rows in this "
+                "dollar_volume: the median dollars of the stock traded per day over the year "
+                "before the last month end; the same all month, known before each day. Among "
+                f"tradable rows the middle one is ${middle:,.0f} and one in twenty is below "
+                f"${low:,.0f}. Trading costs depend on it: {costs}."
+            )
+        tradable = view
+        if groups and UNIVERSE_COLUMN in view.columns:
+            tradable = view[view[UNIVERSE_COLUMN].astype(bool)]
+        for group, columns in groups:
+            filled = tradable[columns].notna().mean() if len(tradable) else {}
+            label = group.spec.label
+            note = f"{group.spec.note} " if group.spec.note else ""
+            if group.spec.caution:
+                note += f"{group.spec.caution} "
+            lines.append(
+                f"{label[0].upper()}{label[1:]}: {len(columns)} more columns on the same rows. "
+                f"{group.rule}. Source: {group.source.rstrip('.')}. "
+                f"{note}Each column, with the share of tradable rows in this "
                 "selection that have a value:"
             )
             lines += [
-                f"  {col}: {backend.fundamentals_columns[col]} ({filled.get(col, 0.0):.0%})"
-                for col in financials
+                f"  {col}: {group.columns[col]} ({filled.get(col, 0.0):.0%})" for col in columns
             ]
         return _result("\n".join(lines))
 
@@ -425,10 +540,17 @@ class ResearchTools:
         return await self._guarded(work)
 
     def _evaluate(self, args: dict[str, Any]) -> dict[str, Any]:
-        session = self.session
         run_id = str(args.get("run_id", "")).strip()
         with self._lock:
-            record, cached = evaluate_run(session, run_id)
+            record, cached = evaluate_run(self.session, run_id)
+        lines = self._dev_lines(record, cached)
+        if is_blend(record):
+            lines += check_lines(record)
+        return _result("\n".join(lines) + self._budget())
+
+    def _dev_lines(self, record: RunRecord, cached: bool) -> list[str]:
+        """A run's dev result as the researcher reads it. Dev only, every line of it."""
+        session = self.session
         metrics = record.metrics or {}
         splits = session.splits
         n_periods = len(session.dev_periods())
@@ -452,13 +574,20 @@ class ResearchTools:
         metric = session.config.rank_by
         order = ranked(runs, metric)
         baseline = latest_baseline(runs)
+        test = None
         if record.valid:
             # Dev only, like everything else shown here.
             lines += summary_lines(
                 session, record, None if record.baseline else baseline, metric, "dev"
             )
+            # How the scores were traded and, buy-only, how that did against the market.
+            lines += book_lines(session, record, baseline, "dev")
+            lines += same_scores_lines(session, record)
         if baseline is not None and baseline.run_id != record.run_id:
-            lines.append(f"Baseline {baseline.run_id} (12-1 momentum): {format_metrics(baseline)}")
+            lines.append(
+                f"Baseline {baseline.run_id} ({baseline_label(baseline)}): "
+                f"{format_metrics(baseline)}"
+            )
             # Dev only, like everything else shown here.
             test = lead_test(session, record, baseline, "dev")
             if test is not None:
@@ -468,12 +597,23 @@ class ResearchTools:
                     f"{test['tstat']:.2f}. Below a t of about 1.6 a lead cannot be told from "
                     "luck, and the bar rises with every configuration you try."
                 )
-        others = {r.run_id: r for r in ([baseline] if baseline else []) + order[:1]}
+        # The market gives every stock the same score: there is no ranking to
+        # be alike. In a buy-only session the comparison is with the best run
+        # the researcher trained, also while the market is still ahead of all.
+        ranking = baseline is not None and not is_market(baseline)
+        trained = [r for r in order if not is_market(r)][:1]
+        others = {r.run_id: r for r in ([baseline] if ranking else []) + trained}
         others.pop(record.run_id, None)
         for other in others.values():
             similarity = prediction_similarity(session, record.run_id, other.run_id)
             if similarity is not None:
-                label = "the baseline" if other.baseline else "the best run so far"
+                label = (
+                    "the baseline"
+                    if other.baseline
+                    else "the best run so far"
+                    if ranking
+                    else "the best run you have trained so far"
+                )
                 lines.append(
                     f"Daily rank correlation of these scores with {label} ({other.run_id}): "
                     f"{similarity:.2f}" + (" (nearly the same bet)" if similarity > 0.9 else "")
@@ -489,10 +629,20 @@ class ResearchTools:
         # they are its own. One that starts from scratch is told nothing of them.
         search = earlier_search(session, metrics.get("n_days"))
         before = search.earlier if search is not None and search.shown else 0
-        allowance = luck_allowance(len(order) + before, metrics.get("n_days"))
+        # Buy-only books all move with the market, so their leads over it are
+        # measured far more sharply than a Sharpe ratio on its own. One figure
+        # for the search, the same in the auditor's brief and the report.
+        lead_error = typical_lead_error(session, order, baseline)
+        tries = sum(1 for r in order if not r.baseline)  # as the auditor counts them
+        allowance = luck_allowance(tries + before, metrics.get("n_days"), lead_error)
+        over = (
+            "over the market"
+            if lead_error is not None
+            else "over the baseline or over your other runs"
+        )
         luck = (
             f" With this many tries on this much data, a Sharpe lead of about {allowance:.2f} "
-            "over the baseline or over your other runs is what luck alone produces."
+            f"{over} is what luck alone produces."
             if allowance
             else ""
         )
@@ -506,10 +656,76 @@ class ResearchTools:
             f"the more you try, the more the best one is flattered by luck.{luck}"
         )
         if session.config.shortlist:
+            when = (
+                "When the person ends the search (not at the end of this round)"
+                if session.config.keep_going
+                else "When the session ends"
+            )
             lines.append(
-                f"When the session ends, the harness takes the best {session.config.shortlist} "
+                f"{when}, the harness takes the best {session.config.shortlist} "
                 "distinct configurations that beat the baseline on dev and scores them on "
                 "validation. You will not see those results."
+            )
+        return lines
+
+    # ------------------------------------------------------------------
+    async def blend(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._blend, args)
+
+        return await self._guarded(work)
+
+    def _blend(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        recipe = parse_recipe(args, MAX_SMOOTH_HALFLIFE)
+        with self._lock:
+            outcome = make_blend(session, recipe, str(args.get("hypothesis", "")))
+        record = outcome.record
+        if not outcome.ok or record is None:
+            return _result(outcome.message + self._budget(), is_error=True)
+        lines = [
+            outcome.message,
+            f"Asked for: {asked_for_text(record)}.",
+            "Who is in it. Members and weights are settled before each period, from the "
+            "periods before it, and for validation from all of dev:",
+            *composition_lines(record),
+            *self._dev_lines(record, cached=outcome.reused),
+            *check_lines(record),
+        ]
+        if not outcome.reused:
+            lines.append(
+                "A blend is a configuration like any other: it used a training run and it "
+                "counts as a try."
+            )
+        return _result("\n".join(lines) + self._budget())
+
+    # ------------------------------------------------------------------
+    async def trade_rules(self, args: dict[str, Any]) -> dict[str, Any]:
+        async def work() -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(self._trade_rules, args)
+
+        return await self._guarded(work)
+
+    def _trade_rules(self, args: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        run_id = str(args.get("run_id", "")).strip()
+        with self._lock:
+            outcome = apply_rules(session, run_id, args, str(args.get("hypothesis", "")))
+        record = outcome.record
+        if not outcome.ok or record is None:
+            return _result(outcome.message + self._budget(), is_error=True)
+        lines = [
+            outcome.message,
+            f"Its rules: {rules_text(session.config.book, record.trade_rules)}.",
+            *self._dev_lines(record, cached=outcome.reused),
+        ]
+        if record.blend is not None:
+            # Made from a blend: how it stands against the members under these rules.
+            lines += check_lines(record)
+        if not outcome.reused:
+            lines.append(
+                "Other trade rules are a configuration like any other: this used a training "
+                "run and it counts as a try."
             )
         return _result("\n".join(lines) + self._budget())
 
@@ -586,6 +802,36 @@ def build_server(session: Session):
             "split cannot be scored from here at all.",
             EVALUATE_SCHEMA,
         )(tools.evaluate),
+        tool(
+            "blend",
+            "Combine trained runs into one: their stored dev scores are put on one scale day "
+            "by day and averaged, and the result is scored on dev like any run. You name the "
+            "pool and how to combine it (all or the best top_k, equal, fitted or your own "
+            "weights, the smoothing). Whatever depends on results is settled by the harness "
+            "before each period from earlier periods only. Two checks on the last dev period "
+            "follow: a recipe that is not ahead of the plain mean of its pool there is "
+            "replaced by the plain mean, and a blend that is not ahead of its best member "
+            "there takes no place on the shortlist. Uses one training run from the budget "
+            f"and counts as a try. Needs {MIN_MEMBERS} to {MAX_MEMBERS} members.",
+            BLEND_SCHEMA,
+        )(tools.blend),
+        tool(
+            "trade_rules",
+            "Trade the stored scores of a trained run by other rules, and score the result on "
+            "dev: which share of the ranking is held, how the money is spread over it, and "
+            "how readily the book is changed. Nothing is trained; the result is a new run "
+            f"with a run_id of its own. A run starts with the standard rules "
+            f"({rules_text(session.config.book, None)}). Settings you leave out keep their "
+            "standard value. Uses one training run from the budget and counts as a try."
+            + (
+                # Said where the tool is described, so that no call is spent finding out.
+                " NOT AVAILABLE IN THIS SESSION: it ranks by ic, which is a property of the "
+                "scores and the same under any trade rules, so the tool refuses every call."
+                if session.config.rank_by == "ic"
+                else ""
+            ),
+            trade_rules_schema(session.config.book),
+        )(tools.trade_rules),
         tool(
             "read_research_log",
             "Read the research log: every configuration tried so far (including in earlier "

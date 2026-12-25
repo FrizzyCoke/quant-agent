@@ -12,11 +12,22 @@ dist/
 data/cache/
 # Files downloaded from Sharadar (`python -m data.sharadar`). Licensed data: never commit it.
 data/raw/
+# The latest prices daily predictions are made from (`python -m agent.predict --update`).
+# The same licensed data, downloaded again: never commit it.
+data/live/
 
 # API key for the research agent (copy .env.example to .env). Never commit it.
 .env
 .env.*
 !.env.example
+
+# Research workspaces (`python -m agent.run --workdir runs/...`) and the sanity
+# check's folder. They hold daily returns and scores made from the licensed price
+# data, and in a finished search the validation results: never commit them.
+/runs/
+/agent_workspace/
+/demo_workspace/
+/sanity_check/
 
 # The library of all research (agent/library.py): generated code and results.
 research_memory/

@@ -11,6 +11,10 @@ is what they switch on.
 * ``--references`` copies the reading list in ``agent/references/`` into
   ``references/`` in the sandbox.
 
+Every session also gets ``examples/``: the example strategy files in
+``agent/examples/``, which show how a model of the researcher's own is
+written. They say nothing about any result.
+
 Everything here is made from the library, which holds dev results and no
 validation results, so nothing a session is shown can carry one. Both folders
 are the harness's: they are made afresh for every session, and cleared away
@@ -23,11 +27,14 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .config import RECALL_FOLDER, REFERENCES_FOLDER
+from .book import baseline_label
+from .config import BLEND_MODEL, EXAMPLES_FOLDER, RECALL_FOLDER, REFERENCES_FOLDER
 from .library import (
     MAX_ERROR_CHARS,
     Memory,
     Past,
+    book_of_dataset,
+    book_words,
     dataset_line,
     earlier_way_note,
     finite,
@@ -36,6 +43,7 @@ from .library import (
     settings_line,
     sources,
 )
+from .modelspec import missing_packages
 from .session import Session
 
 # How much of the library one session's researcher is shown.
@@ -44,6 +52,20 @@ MAX_NOTES_SHOWN = 80
 MAX_DIGEST_ROWS = 8
 
 REFERENCES_SOURCE = Path(__file__).resolve().parent / "references"
+EXAMPLES_SOURCE = Path(__file__).resolve().parent / "examples"
+
+
+def example_files() -> list[Path]:
+    """The example strategy files that can run here, by name.
+
+    One that imports a package that is not installed (PyTorch is optional) is
+    left out: the researcher could not train it.
+    """
+    usable = []
+    for source in sorted(EXAMPLES_SOURCE.glob("*.py")):
+        if not missing_packages(source.read_text(encoding="utf-8")):
+            usable.append(source)
+    return usable
 
 
 def code_file(past: Past) -> str:
@@ -62,8 +84,31 @@ def _groups(memory: Memory) -> list[tuple[str, dict[str, Any], bool, list[Past]]
     ]
 
 
+# What to make of results from the other kind of book, by the book they were made with.
+OTHER_BOOK = {
+    "long_short": (
+        "These runs were traded as a long-short book: the upper half of the ranking bought, "
+        "the lower half sold short, the market's own move cancelled out. Yours is a buy-only "
+        "book, which carries the market's rise, so a Sharpe ratio there and one here are on "
+        "different scales. Read each lead over its own baseline as evidence about the idea."
+    ),
+    "long_only": (
+        "These runs were traded as a buy-only book, which carries the market's own rise. "
+        "Yours is a long-short book, where that is cancelled out, so a Sharpe ratio there "
+        "and one here are on different scales. Read each lead over its own baseline (there: "
+        "the market) as evidence about the idea."
+    ),
+}
+
+
 def _where(same_data: bool) -> str:
     return "the same data as this session's" if same_data else "other data than this session's"
+
+
+def _code_cell(past: Past) -> str:
+    if past.run.get("code"):
+        return code_file(past)
+    return "none: a blend of other runs" if past.run.get("model") == BLEND_MODEL else "not kept"
 
 
 def render_tried(memory: Memory) -> str:
@@ -82,6 +127,8 @@ def render_tried(memory: Memory) -> str:
         lines += ["Nothing is on file yet.", ""]
     for label, dataset, same_data, group in _groups(memory):
         lines += [f"## {label}: {_where(same_data)}", "", f"Data: {dataset_line(dataset)}.", ""]
+        if group[0].other_book:
+            lines += [OTHER_BOOK[book_of_dataset(dataset)], ""]
         if group[0].earlier_way:
             lines += [
                 "These runs were " + earlier_way_note(dataset) + ". That window is the last "
@@ -93,7 +140,8 @@ def render_tried(memory: Memory) -> str:
         baseline = memory.baseline_of(group[0])
         if baseline is not None:
             lines += [
-                f"The 12-1 momentum baseline there ({baseline.run_id}): dev {metric} "
+                f"The baseline there ({baseline_label(baseline.run)}, {baseline.run_id}): dev "
+                f"{metric} "
                 f"{fmt(baseline.metric(metric))}.",
                 "",
             ]
@@ -115,7 +163,7 @@ def render_tried(memory: Memory) -> str:
                 f"{fmt(past.metric('turnover'), 1)} | {flat(settings_line(past.run), 200)} | "
                 f"{flat(past.run.get('hypothesis'), 300)} | "
                 f"{verdicts.get((past.workspace, past.run_id), 'not said')} | "
-                f"{code_file(past) if past.run.get('code') else 'not kept'} |"
+                f"{_code_cell(past)} |"
             )
         if len(tries) > MAX_TRIED_ROWS:
             lines.append(f"(and {len(tries) - MAX_TRIED_ROWS} lower-ranked configurations)")
@@ -174,18 +222,27 @@ def digest(session: Session) -> str:
         f"({sources(memory) or 'none'}). Best there by dev {metric}, with the lead over the "
         "baseline of its own data:"
     ]
-    best = sorted(scored, key=lambda p: p.metric(metric), reverse=True)
+    # Runs of this session's kind of book first: the others' numbers are on another scale.
+    best = sorted(scored, key=lambda p: (not p.other_book, p.metric(metric)), reverse=True)
     for past in best[:MAX_DIGEST_ROWS]:
         baseline = memory.baseline_of(past)
         base = baseline.metric(metric) if baseline is not None else None
         lead = f", lead {fmt(past.metric(metric) - base, 2, True)}" if base is not None else ""
         test = finite((past.run.get("dev_test") or {}).get("tstat"))
         how = ", scored the earlier way" if past.earlier_way else ""
+        if past.other_book:
+            how += f", {book_words(book_of_dataset(past.dataset))}"
         lines.append(
             f"- {past.label} {past.run_id} ({'this' if past.same_data else 'other'} data{how}): "
             f"{flat(settings_line(past.run), 80)}, {metric} {fmt(past.metric(metric))}{lead}"
             + (f", paired t {test:.2f}" if test is not None else "")
             + f" | {flat(past.run.get('hypothesis'), 160)}"
+        )
+    others = [p for p in scored if p.other_book]
+    if others:
+        lines.append(
+            f"{len(others)} of these runs were made with the other kind of book. "
+            + OTHER_BOOK[book_of_dataset(others[0].dataset)]
         )
     older = memory.scored_the_earlier_way()
     if older:
@@ -226,11 +283,11 @@ def _claim(folder: Path) -> None:
 
 
 def prepare_sandbox(session: Session) -> list[str]:
-    """Write, or clear away, the folders the researcher reads earlier research from.
+    """Write, or clear away, the folders the harness keeps in the sandbox.
 
-    Both folders are the harness's and are made afresh for every session, so
-    that a session started without ``--recall`` does not find what an earlier
-    one in the same workspace was shown. Returns what was written, for the console.
+    They are the harness's and are made afresh for every session, so that a
+    session started without ``--recall`` does not find what an earlier one in
+    the same workspace was shown. Returns what was written, for the console.
     """
     cfg = session.config
     written = []
@@ -256,4 +313,12 @@ def prepare_sandbox(session: Session) -> list[str]:
             shutil.copyfile(source, references_dir / source.name)
             names.append(source.name)
         written.append(f"{REFERENCES_FOLDER}/ ({', '.join(names) or 'empty'})")
+    examples_dir = cfg.sandbox_dir / EXAMPLES_FOLDER
+    examples = example_files()
+    _clear(examples_dir)
+    if examples:
+        _claim(examples_dir)
+        for source in examples:
+            shutil.copyfile(source, examples_dir / source.name)
+        written.append(f"{EXAMPLES_FOLDER}/ ({', '.join(source.name for source in examples)})")
     return written
