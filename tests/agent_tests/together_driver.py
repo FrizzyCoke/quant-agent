@@ -401,6 +401,9 @@ def main() -> None:
     finally:
         mock.stop()
 
+    if not mock.requests:
+        raise SystemExit(f"the session never reached the model: {outcome}")
+
     # What the search logged is read before the daily predictions are made,
     # which must add nothing to it.
     log_before = cfg.log_path.read_bytes()

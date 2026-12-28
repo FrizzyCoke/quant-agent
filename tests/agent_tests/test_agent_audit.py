@@ -1,6 +1,7 @@
 """The independent audit of the shortlist: the case file, the verdict, the session's limits."""
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -708,7 +709,8 @@ def test_the_auditor_gets_one_tool_and_no_way_to_anything_else(session, tmp_path
     # None of the researcher's tools, by name or through its server.
     for name in RESEARCH_TOOLS:
         assert mcp_tool_name(name) not in options.allowed_tools
-    prompt = options.system_prompt
+    prompt = Path(options.system_prompt["path"]).read_text(encoding="utf-8")
+    assert options.system_prompt["type"] == "file" and prompt == system_prompt(session)
     assert "leakage" in prompt and "snooping" in prompt and "bugs" in prompt
     assert session.splits.validation_start in prompt and "submit_verdict" in prompt
 

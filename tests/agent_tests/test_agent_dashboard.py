@@ -196,7 +196,9 @@ def test_a_place_the_training_sandbox_does_not_wall_off_gets_a_note(
     workspace, tmp_path, monkeypatch, capsys
 ):
     """Strategy code is kept out of the repository and the home folder, not out of anywhere."""
-    assert main(["--no-open"]) == 0  # a temporary folder is neither
+    # On Windows the temporary folder lies in the home folder, so neither is named here.
+    monkeypatch.setattr(dashboard, "_private_dirs", lambda: [tmp_path / "home"])
+    assert main(["--no-open"]) == 0
     assert "outside the repository and your home folder" in capsys.readouterr().out
     monkeypatch.setattr(dashboard, "_private_dirs", lambda: [tmp_path])
     assert main(["--no-open"]) == 0
@@ -441,7 +443,7 @@ def test_workspaces_are_found_in_the_folders_named(tmp_path, monkeypatch, capsys
     assert only["label"] == "elsewhere/c"
     capsys.readouterr()
     assert main(["--no-open", "elsewhere", "runs/not_a_workspace"]) == 0
-    assert "no workspace in runs/not_a_workspace" in capsys.readouterr().err
+    assert f"no workspace in {Path('runs/not_a_workspace')}" in capsys.readouterr().err
     assert main(["--no-open", "nowhere"]) == 2
     assert "not a folder" in capsys.readouterr().err
 

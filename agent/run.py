@@ -117,7 +117,7 @@ def build_options(session: Session, server: Any) -> ClaudeAgentOptions:
     policy = GuardPolicy(cfg.sandbox_dir, session.splits.test_start, session.budget)
     return ClaudeAgentOptions(
         model=cfg.model,
-        system_prompt=system_prompt(session),
+        system_prompt=session.prompt_file("researcher", system_prompt(session)),
         # Only these built-in tools exist; no shell, no web, no sub-agents.
         tools=list(FILE_TOOLS),
         disallowed_tools=list(NEVER_TOOLS),

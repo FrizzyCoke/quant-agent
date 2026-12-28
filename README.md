@@ -329,10 +329,10 @@ python -m data.edgar --build
 ```
 
 **6. Is the pipeline sound?** First on simulated prices. This needs no downloaded data and
-calls no language model, and took about a minute here on Linux (Windows starts processes more
-slowly, and it has not been timed there). It is the first time the worker processes that
-compute a strategy's features are started on your machine, so on Windows it is the first
-thing to try:
+calls no language model, and took about a minute on Linux and a minute and a half on a Windows
+machine. A check that prints nothing for five minutes is stuck: stop it with Ctrl+C. It is the
+first time the worker processes that compute a strategy's features are started on your
+machine, so on Windows it is the first thing to try:
 
 ```powershell
 python -m agent.sanity --demo --models ridge

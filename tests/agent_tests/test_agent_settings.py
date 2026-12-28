@@ -9,6 +9,7 @@ import pytest
 import agent.run
 import agent.settings
 from agent.config import AgentConfig
+from agent.prompts import system_prompt
 from agent.run import build_options, config_from, main, parse_args, tool_timeout_ms
 from agent.runner import SandboxGuard
 from agent.session import Session
@@ -346,3 +347,19 @@ def test_the_session_is_started_with_that_wait(tmp_path):
     session = Session.create(make_config(tmp_path, train_timeout_s=77))
     options = build_options(session, server=None)
     assert options.env["MCP_TOOL_TIMEOUT"] == str((77 + 77 + 120) * 1000)
+
+
+def test_the_instructions_are_handed_over_in_a_file_and_not_on_the_command_line(tmp_path):
+    """Windows starts no command longer than 32,767 characters."""
+    session = Session.create(
+        make_config(tmp_path, book="long_only", keep_going=True, fundamentals=True, events=True)
+    )
+    text = system_prompt(session)
+    assert len(text) > 32_767  # as text it could not even be passed on there
+    given = build_options(session, server=None).system_prompt
+    assert given["type"] == "file" and len(given["path"]) < 1000
+    path = Path(given["path"])
+    assert path.is_absolute() and path.read_text(encoding="utf-8") == text
+    # Out of reach of the researcher's file tools and of strategy code.
+    assert session.config.state_dir.resolve() in path.parents
+    assert session.config.sandbox_dir.resolve() not in path.parents

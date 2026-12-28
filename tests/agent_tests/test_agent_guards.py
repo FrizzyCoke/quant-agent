@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -658,7 +659,34 @@ def all_specs(panel):
     ]
 
 
+def program(path: Path, *said: str, code: int = 0, hangs: bool = False) -> Path:
+    """A program that says something on standard error and ends, or never does."""
+    if sys.platform == "win32":
+        path = path.with_suffix(".cmd")
+        lines = ["@echo off", *(f"echo {line}>&2" for line in said)]
+        # A loop, not a wait: a second process would outlive this one.
+        lines += [":again", "goto again"] if hangs else [f"exit {code}"]
+    else:
+        lines = ["#!/bin/sh", *(f"echo '{line}' >&2" for line in said)]
+        lines += ["sleep 30"] if hangs else [f"exit {code}"]
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o755)
+    return path
+
+
 def gone(pid: int) -> bool:
+    if sys.platform == "win32":
+        # Not os.kill(pid, 0): on Windows signal 0 is a Ctrl+C for the whole console.
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x1000, False, pid)  # may ask for its exit code
+        except OSError:
+            return True
+        try:
+            return _winapi.GetExitCodeProcess(handle) != _winapi.STILL_ACTIVE
+        finally:
+            _winapi.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -784,7 +812,9 @@ def test_a_worker_that_dies_is_an_error_and_workers_not_needed_are_ended(prices,
         os.kill(pids[0], 9)
         if first.process is not None:
             first.process.wait()
-        with pytest.raises(RuntimeError, match=r"ended without an answer \(exit code -9\).*memory"):
+        # Windows has no signals: a process ended from outside just has an exit code.
+        code = r"9\)" if sys.platform == "win32" else r"-9\).*memory"
+        with pytest.raises(RuntimeError, match=r"ended without an answer \(exit code " + code):
             there.full()
     finally:
         there.close()
@@ -811,7 +841,8 @@ there.full()   # never answers
 NEVER_ENDS = "while True: pass"
 # One call of compiled code, during which no other thread of the worker gets
 # a turn: about half a minute, or far longer than any test waits.
-LONG_CALL = "sum(range(3_000_000_000))"
+# (Windows adds up large numbers several times slower.)
+LONG_CALL = f"sum(range({5 if sys.platform == 'win32' else 30}00_000_000))"
 ENDLESS_CALL = "sum(range(10**13))"
 
 
@@ -869,6 +900,53 @@ def test_a_worker_that_has_answered_ends_cleanly_and_at_once(prices, mode, tmp_p
         there.close()
     assert [worker.exit_code for worker in started] == [0] * 5
     assert not list(tmp_path.iterdir())
+
+
+# A part of scikit-learn that only the strategy's own import loads: compiled
+# code that starts up in the middle of the computation, while the worker
+# watches the pipe for the runner to go. On Windows a library that asks what
+# standard input is waited for ever when that watching was a waiting read.
+LOADS_A_LIBRARY_LATE = """
+import pandas as pd
+from sklearn.tree import DecisionTreeRegressor
+
+def build_features(prices):
+    rows = prices[["open", "close"]].iloc[:200]
+    DecisionTreeRegressor(max_depth=2).fit(rows, rows["close"])
+    return prices[["close"]].groupby(level="ticker").pct_change()
+"""
+
+
+@pytest.mark.parametrize("mode", STARTS)
+def test_a_library_can_be_loaded_while_the_computation_runs(prices, mode, tmp_path):
+    specs = [{"kind": "full"}]
+    there = isolated.Isolated(
+        prices, LOADS_A_LIBRARY_LATE, specs, mode=mode, out_dir=tmp_path, protected=[], private=[]
+    )
+    process = next(iter(there._workers.values()))
+    answer: list = []
+    asking = threading.Thread(target=lambda: answer.append(there.full()), daemon=True)
+    asking.start()
+    asking.join(120)
+    if asking.is_alive() and process.process is not None:
+        process.process.kill()  # lets the thread and the folder go
+    assert answer, "the worker never answered"
+    assert len(answer[0]) == len(prices)
+    there.close()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="reads /proc")
+def test_the_standard_input_of_a_spawned_worker_is_not_its_pipe_to_the_runner(prices, tmp_path):
+    there = workers(prices, PLAIN, [{"kind": "full"}], "spawn", tmp_path)
+    try:
+        (worker,) = there._workers.values()  # it has said hello, so it is set up
+        for standard in (0, 1):
+            assert os.readlink(f"/proc/{worker.pid or worker.process.pid}/fd/{standard}") == (
+                os.devnull
+            )
+        assert len(there.full()) == len(prices)
+    finally:
+        there.close()
 
 
 def loaded(pid: int, library: str) -> bool:
@@ -1079,17 +1157,13 @@ def test_when_workers_cannot_be_started_the_features_are_computed_here_and_that_
     assert not list(tmp_path.glob("workers-*")) and not list(tmp_path.glob("build-*"))
 
     # Something starts and is not a worker: it never says hello.
-    silent = tmp_path / "silent"
-    silent.write_text("#!/bin/sh\nexit 0\n")
-    silent.chmod(0o755)
+    silent = program(tmp_path / "silent")
     monkeypatch.setattr(sys, "executable", str(silent))
     fallback = started(isolation="spawn")
     assert isinstance(fallback, runner.InProcess) and "could not be" in fallback.isolation
 
     # Something starts and hangs.
-    stuck = tmp_path / "stuck"
-    stuck.write_text("#!/bin/sh\nsleep 30\n")
-    stuck.chmod(0o755)
+    stuck = program(tmp_path / "stuck", hangs=True)
     monkeypatch.setattr(sys, "executable", str(stuck))
     monkeypatch.setattr(isolated, "HELLO_TIMEOUT_S", 0.5)
     began = time.monotonic()
@@ -1949,9 +2023,7 @@ print(sorted(path.name for path in run_dir.iterdir()))
 
 @pytest.mark.parametrize("mode", STARTS)
 def test_the_last_words_of_a_worker_reach_the_error_with_the_sandbox_on(mode, tmp_path):
-    no_worker = tmp_path / "no-worker"
-    no_worker.write_text("#!/bin/sh\necho 'the real reason, said at start' >&2\nexit 3\n")
-    no_worker.chmod(0o755)
+    no_worker = program(tmp_path / "no-worker", "the real reason, said at start", code=3)
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     done = subprocess.run(
@@ -1979,12 +2051,12 @@ def test_a_first_worker_that_cannot_start_says_why_in_the_note_of_the_run(
     prices, tmp_path, monkeypatch
 ):
     source = source_of(PLAIN)
-    broken = tmp_path / "broken"
-    broken.write_text(
-        "#!/bin/sh\necho 'Traceback (most recent call last):' >&2\n"
-        "echo 'ImportError: DLL load failed while importing lib' >&2\nexit 1\n"
+    broken = program(
+        tmp_path / "broken",
+        "Traceback (most recent call last):",
+        "ImportError: DLL load failed while importing lib",
+        code=1,
     )
-    broken.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(broken))
     fallback = runner.start_builds(
         prices,
